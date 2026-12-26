@@ -499,17 +499,20 @@ pub fn splice(base: &[u8], external: &[u8], offset: u64, file_offset: u64, lengt
     Some(out)
 }
 
-/// Where the files made by partial patches are written while a conversion runs (`set_work`): the conversion copies
-/// them into the mod. Without one, a folder of this process under the system's temporary folder.
-static SPLICED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// Where the files made by partial patches are written while a conversion runs (`set_work`): the conversion copies
+    /// them into the mod. Without one, a folder of this process under the system's temporary folder. A conversion runs
+    /// in one thread, and each has its own: one that ends takes its folder with it, and no other's.
+    static SPLICED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
 
 /// The folder for the files partial patches make, for this conversion (None after it).
 pub fn set_work(folder: Option<PathBuf>) {
-    *SPLICED.lock().unwrap_or_else(|e| e.into_inner()) = folder;
+    SPLICED.set(folder);
 }
 
 fn spliced_file(disc: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let root = SPLICED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| std::env::temp_dir().join(format!("lumalink-spliced-{}", std::process::id())));
+    let root = SPLICED.with_borrow(Clone::clone).unwrap_or_else(|| std::env::temp_dir().join(format!("lumalink-spliced-{}", std::process::id())));
     let relative = crate::source::safe_relative(disc.trim_start_matches('/')).with_context(|| say!("LumaLink.Convert.NotAPlace", path = disc))?;
     let file = root.join(relative);
     fs::create_dir_all(file.parent().unwrap_or(&root)).with_context(|| say!("LumaLink.CannotMake", path = root.display()))?;
@@ -1470,6 +1473,19 @@ mod tests {
             && id.starts_with(|c: char| c.is_ascii_lowercase())
             && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
             && !id.contains("..")
+    }
+
+    /// Two conversions at once: the files one makes for its partial patches lie in its own folder, not in the other's,
+    /// which goes away with the other.
+    #[test]
+    fn a_conversion_keeps_its_own_work_folder() {
+        let (mine, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        set_work(Some(mine.path().into()));
+        let folder = other.path().to_path_buf();
+        std::thread::spawn(move || set_work(Some(folder))).join().unwrap();
+        let file = spliced_file("/StageData/Part.bin", b"bytes").unwrap();
+        set_work(None);
+        assert!(file.starts_with(mine.path()), "{}", file.display());
     }
 
     #[test]
