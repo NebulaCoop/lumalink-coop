@@ -1021,19 +1021,19 @@ mod hidden {
             // SAFETY: the pseudo handle of this process.
             let (id, when) = unsafe { (GetCurrentProcessId(), super::created(GetCurrentProcess()).unwrap()) };
             // A game that ended after it handed over to this (running) process: followed, so not ended.
-            let child = std::process::Command::new("cmd").args(["/d", "/c", "exit"]).spawn().unwrap();
+            let mut child = std::process::Command::new("cmd").args(["/d", "/c", "exit"]).spawn().unwrap();
+            child.wait().unwrap();
             let mut game = crate::jobs::Game { process: crate::jobs::GameProcess::Child(child), hand_over: Some(file.clone()) };
             std::fs::write(&file, format!("{id} {when}\n")).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(!game.ended(), "the game goes on in the process it handed over to");
             assert!(!file.exists(), "the record is taken once");
             // The same id with another creation time is another process: not followed.
             std::fs::write(&file, format!("{id} {}\n", when + 1)).unwrap();
             assert!(super::handed_over_to(&file).is_none());
             // No record: a game that ended has ended.
-            let child = std::process::Command::new("cmd").args(["/d", "/c", "exit"]).spawn().unwrap();
+            let mut child = std::process::Command::new("cmd").args(["/d", "/c", "exit"]).spawn().unwrap();
+            child.wait().unwrap();
             let mut game = crate::jobs::Game { process: crate::jobs::GameProcess::Child(child), hand_over: Some(file.clone()) };
-            std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(game.ended());
         }
 
