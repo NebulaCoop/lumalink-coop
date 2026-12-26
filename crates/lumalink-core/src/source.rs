@@ -4,6 +4,7 @@
 
 use crate::say;
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -260,37 +261,41 @@ fn is_extracted_disc(path: &Path) -> bool {
         || path.join("DATA").join("sys").join("main.dol").is_file() && path.join("DATA").join("files").is_dir()
 }
 
-/// The game as a disc or a folder: to compare a mod that's a whole changed game with.
-static BASE_GAME: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+// A conversion runs in one thread, and each has its own of these: two at once never read each other's game.
+thread_local! {
+    /// The game as a disc or a folder: to compare a mod that's a whole changed game with.
+    static BASE_GAME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 
-/// The imported game, whose record of the disc's files (DiscFiles.tsv) a whole changed game is read against.
-static STORE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    /// The imported game, whose record of the disc's files (DiscFiles.tsv) a whole changed game is read against.
+    static STORE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 
 /// The disc files Setup keeps beside the imported game, as the base when none was named.
 pub fn base_from_store(store: &Path) {
-    *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.to_path_buf());
+    STORE.set(Some(store.to_path_buf()));
     let inputs = store.parent().map(|p| p.join("game-inputs"));
     if let Some(inputs) = inputs.filter(|p| p.join("sys").join("main.dol").is_file()) {
-        let mut base = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner());
-        if base.is_none() {
-            *base = Some(inputs);
-        }
+        BASE_GAME.with_borrow_mut(|base| {
+            base.get_or_insert(inputs);
+        });
     }
 }
 
-/// The imported game (`store`) and the disc named (`base`) forgotten after a conversion that set them.
+/// The imported game (`store`) and the disc named (`base`) forgotten after a conversion that set them, and the program
+/// copied out of either, which lay in the conversion's own folder.
 pub fn clear_base(store: bool, base: bool) {
+    crate::plan::set_base_program(None);
     if base || store {
-        *BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        BASE_GAME.set(None);
     }
     if store {
-        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        STORE.set(None);
     }
 }
 
 /// Whether `--base` named a game for this conversion.
 pub fn base_game_given() -> bool {
-    BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    BASE_GAME.with_borrow(Option::is_some)
 }
 
 /// The disc or extracted game `--base` names, opened once before anything is converted: a path that isn't there or
@@ -309,12 +314,12 @@ pub fn check_base_game(path: &Path) -> Result<()> {
 
 /// What `--base` names, when it's a whole game.
 pub fn set_base_game(path: Option<PathBuf>) {
-    *BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    BASE_GAME.set(path);
 }
 
 /// The id and program (main.dol) of the disc `--base` names, when it opens as the game.
 pub fn base_program() -> Option<(String, Vec<u8>)> {
-    let base = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let base = BASE_GAME.with_borrow(Clone::clone)?;
     nebula_import::ChangedGame::open(&base).ok().map(|game| (game.game_id, game.dol))
 }
 
@@ -322,12 +327,12 @@ pub fn base_program() -> Option<(String, Vec<u8>)> {
 /// before Nebula kept one, the game's own disc named with --base, read once.
 pub(crate) fn original_files() -> Result<std::collections::HashMap<String, (u64, u64)>> {
     use nebula_import::cook;
-    if let Some(store) = STORE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(store) = STORE.with_borrow(Clone::clone) {
         if let Ok(text) = cook::store::read_file(&store, cook::DISC_FILES_PATH) {
             return Ok(cook::read_disc_files(&String::from_utf8_lossy(&text)));
         }
     }
-    let Some(base) = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    let Some(base) = BASE_GAME.with_borrow(Clone::clone) else {
         bail!(say!("LumaLink.Source.WholeGame"));
     };
     let mut game = nebula_import::ChangedGame::open(&base).with_context(|| say!("LumaLink.Source.NotThisGame", path = base.display()))?;
@@ -361,7 +366,7 @@ fn find_any_case(root: &Path, relative: &str) -> Option<PathBuf> {
 pub fn original_file(path: &str) -> Result<Option<Vec<u8>>> {
     use nebula_import::cook;
     let wanted = path.trim_start_matches('/').to_string();
-    if let Some(base) = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(base) = BASE_GAME.with_borrow(Clone::clone) {
         if base.is_dir() {
             let data = if base.join("DATA").join("files").is_dir() { base.join("DATA") } else { base.clone() };
             return Ok(find_any_case(&data.join("files"), &wanted).map(fs::read).transpose()?);
@@ -382,7 +387,7 @@ pub fn original_file(path: &str) -> Result<Option<Vec<u8>>> {
             _ => return Ok(found),
         }
     }
-    let Some(store) = STORE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    let Some(store) = STORE.with_borrow(Clone::clone) else {
         return Ok(None);
     };
     let Ok(record) = original_files() else {
@@ -425,7 +430,7 @@ fn changes_from_game(input: &Path, work: &Path) -> Result<PathBuf> {
     if !same("sys/main.dol", &changed.dol) {
         fs::write(into.join("main.dol"), &changed.dol)?;
         // The program it's compared with: the game's own disc when named, else the one Setup keeps (plan::base_program).
-        if let Some(base) = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(base) = BASE_GAME.with_borrow(Clone::clone) {
             if let Ok(game) = nebula_import::ChangedGame::open(&base) {
                 let kept = work.join("original.dol");
                 fs::write(&kept, &game.dol)?;
