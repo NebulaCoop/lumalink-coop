@@ -10,7 +10,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use lumalink_gui::chrome::Mark;
-use lumalink_gui::{look, sky, words};
+use lumalink_gui::{look, opening, sky, words};
 use updates::Update;
 use luma_validate::{Finding, Level, Report};
 use lumalink_core::targets::{self, Session};
@@ -24,6 +24,7 @@ mod updates;
 
 use sky::{AMBER, BLUE_INK, GREEN, INK, RED, SOFT};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -1058,37 +1059,43 @@ impl eframe::App for Window {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> ExitCode {
     text::set_language(words::language());
+    opening::whole("LumaLink", false, || {
+        let ended = opening::begin("LumaLink", lumalink_core::update::VERSION).map_or_else(window, Err);
+        let Err(why) = ended else { return ExitCode::SUCCESS };
+        opening::tell("LumaLink", &format!("{}\n\n{}", say!("LumaLink.Opening.Failed", why = why), opening::help()), false);
+        ExitCode::FAILURE
+    })
+}
+
+/// The window, until it is closed; why, when it did not open or did not last.
+fn window() -> Result<(), String> {
     #[cfg(debug_assertions)]
     let size = shot::size().unwrap_or([1024.0, 700.0]);
     #[cfg(not(debug_assertions))]
     let size = [1024.0, 700.0];
     let viewport = egui::ViewportBuilder::default().with_title("LumaLink").with_app_id(look::APP_ID).with_inner_size(size).with_min_inner_size([480.0, 420.0]).with_drag_and_drop(true).with_icon(look::icon());
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
-        "LumaLink",
-        options,
-        Box::new(|creation| {
-            look::setup(&creation.egui_ctx);
-            // Paths given to the program (a file dropped on its icon, "Open with") are added as dropped ones are.
-            // The chosen target, else the newest (a LUMALINK_TARGET that names none is the command line's to refuse).
-            let session = Session::find(None).unwrap_or_else(|_| Session::of(targets::all().remove(0), lumalink_core::installed::Installed::find()));
-            // The tiles of the last start first (MODQA-061), then the paths given.
-            let mut app = App::with(session, std::iter::empty());
-            if let Some(folder) = lumalink_core::update::data_folder() {
-                app.restore(folder);
-            }
-            app.open_given(std::env::args_os().skip(1).map(PathBuf::from));
-            app.add_stopped(lumalink_core::running::left_over(lumalink_core::update::data_folder().as_deref()));
-            app.update = Update::at_start();
-            Ok(Box::new(Window {
-                app,
-                #[cfg(debug_assertions)]
-                shot: shot::asked(),
-            }))
-        }),
-    )
+    opening::window("LumaLink", options, |ctx| {
+        look::setup(ctx);
+        // Paths given to the program (a file dropped on its icon, "Open with") are added as dropped ones are.
+        // The chosen target, else the newest (a LUMALINK_TARGET that names none is the command line's to refuse).
+        let session = Session::find(None).unwrap_or_else(|_| Session::of(targets::all().remove(0), lumalink_core::installed::Installed::find()));
+        // The tiles of the last start first (MODQA-061), then the paths given.
+        let mut app = App::with(session, std::iter::empty());
+        if let Some(folder) = lumalink_core::update::data_folder() {
+            app.restore(folder);
+        }
+        app.open_given(std::env::args_os().skip(1).map(PathBuf::from));
+        app.add_stopped(lumalink_core::running::left_over(lumalink_core::update::data_folder().as_deref()));
+        app.update = Update::at_start();
+        Box::new(Window {
+            app,
+            #[cfg(debug_assertions)]
+            shot: shot::asked(),
+        })
+    })
 }
 
 #[cfg(test)]

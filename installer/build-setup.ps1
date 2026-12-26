@@ -88,7 +88,9 @@ try {
     $nebula = (Get-Item -LiteralPath (Join-Path $repo 'nebula')).FullName
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
     $remaps = @(@($cargoHome, 'cargo'), @($rustupHome, 'rustup'), @($nebula, 'nebula'), @($repo, 'lumalink'))
-    $env:CARGO_ENCODED_RUSTFLAGS = ($remaps | ForEach-Object { "--remap-path-prefix=$($_[0])=$($_[1])" }) -join [char]0x1f
+    # The C runtime is in the programs: a new PC has no VCRUNTIME140.dll, and without it Windows starts none of them.
+    $flags = @($remaps | ForEach-Object { "--remap-path-prefix=$($_[0])=$($_[1])" }) + @('-C', 'target-feature=+crt-static')
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
     Push-Location $repo
     try { Invoke-Checked cargo @('build', '--release', '--locked', '-p', 'lumalink', '-p', 'lumalink-gui') }
     finally { Pop-Location }
@@ -135,6 +137,7 @@ try {
     # Through a pipe: PowerShell runs a Windows (not console) program without one and would get nothing back.
     $marked = (& $setup --version | Out-String).Trim()
     if ($marked -ne "LumaLink Setup $version") { throw "The Setup says '$marked', not LumaLink Setup $version" }
+    Invoke-Checked python @((Join-Path $installer 'payload.py'), 'starts', $setup)
 
     Remove-Item -LiteralPath "$setup.sig" -ErrorAction SilentlyContinue
     if ($SigningKey -and (Test-Path -LiteralPath $SigningKey)) {

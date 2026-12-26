@@ -2268,12 +2268,15 @@ dependencies = [
  "crc32fast",
  "eframe",
  "jiff",
+ "libc",
+ "log",
  "luma-validate",
  "lumalink-core",
  "miniz_oxide 0.8.9",
  "rfd",
  "sys-locale",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
