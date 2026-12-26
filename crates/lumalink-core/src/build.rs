@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! `lumalink build` (docs/modding/language/compiled-form.md, section 1): a mod's LumaScript read, checked against the game's description,
 //! written as C (the back end, `lumascript::emit`) and built with clang and lld into `code/<platform>/mod.<ending>`.
 //! Nothing of it runs in the game but the library it makes.
@@ -22,6 +24,12 @@ pub const COMMON_FLAGS: &[&str] = lumascript::emit::C_FLAGS;
 /// The flags a mod's C++ sources take in place of `-std=c17` (docs/modding/language/compiled-form.md, section 9): no exceptions, no RTTI, no standard library.
 pub const CXX_FLAGS: &[&str] = &["-std=c++20", "-fno-exceptions", "-fno-rtti"];
 
+/// The flags of a mod's own C and C++: [`COMMON_FLAGS`] without the frame limit, which is the compiler's check on the C
+/// it generates. An author's frame may be any size: luma.h supplies the stack probe of the Windows targets.
+pub fn own_flags() -> impl Iterator<Item = &'static str> {
+    COMMON_FLAGS.iter().copied().filter(|f| !f.contains("frame-larger-than"))
+}
+
 /// What one build made.
 #[derive(Debug)]
 pub struct Built {
@@ -45,6 +53,11 @@ pub enum BuildError {
     Read(PathBuf, std::io::Error),
     Write(PathBuf, std::io::Error),
     NoId(PathBuf),
+    /// luma.json's id is not a mod id (rule L206), said in check's words.
+    BadId { path: PathBuf, id: String },
+    /// luma.json is not JSON as luma-format reads it (rule L201: no UTF-8, a byte order mark, a broken value), at
+    /// `line` and `column`; `what` is the validator's phrase, `detail` what it found.
+    Manifest { path: PathBuf, line: u32, column: u32, what: &'static str, detail: String },
     NoScripts(PathBuf),
     /// Every error, by file (`source/<module>.lum`); notes are not here.
     Script(Vec<(String, Diagnostic)>),
@@ -69,23 +82,30 @@ pub struct Target {
     pub library: &'static str,
     pub code: &'static [&'static str],
     pub link: &'static [&'static str],
+    /// The game runs there now: a build that names no platform makes it. Windows on ARM and iOS wait for the game
+    /// (owner, M-006); asked for by name, or listed by the mod already, they are built as any other.
+    pub game: bool,
 }
 
 /// PE (Windows): no entry, no default library, no import library, no time stamp.
 const PE: &[&str] = &["-shared", "-fuse-ld=lld", "-Wl,/NOENTRY", "-Wl,/NODEFAULTLIB", "-Wl,/NOIMPLIB", "-Wl,/Brepro"];
 /// ELF (Linux, Android): position-independent; constructors kept from the system's loader, in luma_ctors by the SDK's
-/// linker script (luma.h, docs/modding/lumalink/loader.md, section 8), so not in .init_array.
+/// linker script (luma.h, docs/modding/lumalink/loader.md, section 8), so not in .init_array. The script's path goes
+/// through `-Xlinker` whole: `-Wl,` would split an SDK path at its commas.
 const ELF_CODE: &[&str] = &["-fPIC", "-fno-use-init-array"];
 const ELF: &[&str] = &[
-    "-shared", "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--hash-style=gnu", "-Wl,-z,defs", "-Wl,-z,noexecstack", "-Wl,-T,{sdk}/luma_ctors.ld",
+    "-shared", "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--hash-style=gnu", "-Wl,-z,defs", "-Wl,-z,noexecstack", "-Xlinker",
+    "--script={sdk}/luma_ctors.ld",
 ];
 /// Android 15 devices may use 16 KiB pages: a library aligned to less does not load there.
 const ANDROID: &[&str] = &[
-    "-shared", "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--hash-style=gnu", "-Wl,-z,defs", "-Wl,-z,noexecstack", "-Wl,-T,{sdk}/luma_ctors.ld",
-    "-Wl,-z,max-page-size=16384",
+    "-shared", "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--hash-style=gnu", "-Wl,-z,defs", "-Wl,-z,noexecstack", "-Xlinker",
+    "--script={sdk}/luma_ctors.ld", "-Wl,-z,max-page-size=16384",
 ];
-/// Android's arm64 default calls the __aarch64_cas* helpers of a runtime a mod does not link.
-const ANDROID_ARM_CODE: &[&str] = &["-fPIC", "-fno-use-init-array", "-mno-outline-atomics"];
+/// arm64 Linux and Android: atomics inline. clang's default for these targets depends on the machine that builds
+/// (outline helpers, `__aarch64_cas4_acq` and the rest, when it finds a GCC 9.3.1 or newer or uses compiler-rt), and
+/// the helpers live in a runtime a mod does not link; the same sources give the same library on every machine.
+const ELF_ARM_CODE: &[&str] = &["-fPIC", "-fno-use-init-array", "-mno-outline-atomics"];
 /// Mach-O (macOS, iOS): no symbol left to the system, signed ad hoc (iOS is signed again on the device).
 const MACHO_CODE: &[&str] = &["-fPIC"];
 const MACOS: &[&str] = &[
@@ -99,15 +119,15 @@ const IOS: &[&str] = &[
 
 /// The nine, in luma-format 6's order (`luma_validate::PLATFORMS`).
 pub static TARGETS: [Target; 9] = [
-    Target { platform: "windows-x64", triple: "x86_64-pc-windows-msvc", library: "mod.dll", code: &[], link: PE },
-    Target { platform: "windows-arm64", triple: "aarch64-pc-windows-msvc", library: "mod.dll", code: &[], link: PE },
-    Target { platform: "linux-x64", triple: "x86_64-unknown-linux-gnu", library: "mod.so", code: ELF_CODE, link: ELF },
-    Target { platform: "linux-arm64", triple: "aarch64-unknown-linux-gnu", library: "mod.so", code: ELF_CODE, link: ELF },
-    Target { platform: "macos-arm64", triple: "arm64-apple-macos12.0", library: "mod.dylib", code: MACHO_CODE, link: MACOS },
-    Target { platform: "macos-x64", triple: "x86_64-apple-macos12.0", library: "mod.dylib", code: MACHO_CODE, link: MACOS },
-    Target { platform: "android-arm64", triple: "aarch64-linux-android24", library: "mod.so", code: ANDROID_ARM_CODE, link: ANDROID },
-    Target { platform: "android-x64", triple: "x86_64-linux-android24", library: "mod.so", code: ELF_CODE, link: ANDROID },
-    Target { platform: "ios-arm64", triple: "arm64-apple-ios15.0", library: "mod.dylib", code: MACHO_CODE, link: IOS },
+    Target { platform: "windows-x64", triple: "x86_64-pc-windows-msvc", library: "mod.dll", code: &[], link: PE, game: true },
+    Target { platform: "windows-arm64", triple: "aarch64-pc-windows-msvc", library: "mod.dll", code: &[], link: PE, game: false },
+    Target { platform: "linux-x64", triple: "x86_64-unknown-linux-gnu", library: "mod.so", code: ELF_CODE, link: ELF, game: true },
+    Target { platform: "linux-arm64", triple: "aarch64-unknown-linux-gnu", library: "mod.so", code: ELF_ARM_CODE, link: ELF, game: true },
+    Target { platform: "macos-arm64", triple: "arm64-apple-macos12.0", library: "mod.dylib", code: MACHO_CODE, link: MACOS, game: true },
+    Target { platform: "macos-x64", triple: "x86_64-apple-macos12.0", library: "mod.dylib", code: MACHO_CODE, link: MACOS, game: true },
+    Target { platform: "android-arm64", triple: "aarch64-linux-android24", library: "mod.so", code: ELF_ARM_CODE, link: ANDROID, game: true },
+    Target { platform: "android-x64", triple: "x86_64-linux-android24", library: "mod.so", code: ELF_CODE, link: ANDROID, game: true },
+    Target { platform: "ios-arm64", triple: "arm64-apple-ios15.0", library: "mod.dylib", code: MACHO_CODE, link: IOS, game: false },
 ];
 
 /// The platform's build, or None when luma-format 6 has no such platform.
@@ -140,7 +160,7 @@ pub fn bundled_clang() -> Option<PathBuf> {
 }
 
 /// The modules under `source/`: (module path with `/`, without `.lum`; file), sorted by path (docs/modding/language/compiled-form.md, section 1.2).
-fn scripts(folder: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+pub(crate) fn scripts(folder: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     let source = folder.join("source");
     let mut out = Vec::new();
     if !source.is_dir() {
@@ -202,24 +222,56 @@ struct Manifest {
     version: String,
     needs: Vec<String>,
     options: Vec<OptionSpec>,
+    permissions: Vec<String>,
 }
 
 fn manifest(folder: &Path) -> Result<Manifest, BuildError> {
     let path = folder.join("luma.json");
     let bytes = std::fs::read(&path).map_err(|e| BuildError::Read(path.clone(), e))?;
+    // Read as check reads it first: what check refuses, build refuses with the same words, before any compile.
+    if let Err(e) = luma_validate::json::parse(&bytes) {
+        return Err(BuildError::Manifest { path, line: e.pos.line, column: e.pos.column, what: e.what, detail: e.detail });
+    }
     let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| BuildError::NoId(path.clone()))?;
-    let id = json.get("id").and_then(|v| v.as_str()).map(str::to_string).ok_or(BuildError::NoId(path))?;
+    let id = json.get("id").and_then(|v| v.as_str()).map(str::to_string).ok_or(BuildError::NoId(path.clone()))?;
+    // The id names a file the build writes (`code/<id>.lumi`): one check refuses (L206: `../../x`, `C:/x`) would put it
+    // outside the mod's folder, so it is refused here, before anything is written, as check says it.
+    if !id_ok(&id) {
+        return Err(BuildError::BadId { path, id });
+    }
     let version = json.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    // luma-format: `needs` is a list of {id, version}; check says what is wrong with any other form.
+    // luma-format: `needs` is a list of {id, version}; check says what is wrong with any other form. An id that is no
+    // mod's (L206's rule) names no folder or file to look in, as a path out of the mod's place would.
     let needs = json
         .get("needs")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|n| n.get("id").and_then(|i| i.as_str()).map(str::to_string)).collect())
+        .map(|a| a.iter().filter_map(|n| n.get("id").and_then(|i| i.as_str()).filter(|i| id_ok(i)).map(str::to_string)).collect())
         .unwrap_or_default();
     // luma-format: `options` is a list of {key, kind, default, ...}; `option` declarations are checked against it.
     // An entry check refuses (no key, a kind of no five) is left out here: check says what is wrong with it.
     let options = json.get("options").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(option_spec).collect()).unwrap_or_default();
-    Ok(Manifest { id, version, needs, options })
+    // luma-format: `permissions` is a list of {name, why, ...}: the names, for the calls that need one (S0164).
+    let permissions = json
+        .get("permissions")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    Ok(Manifest { id, version, needs, options, permissions })
+}
+
+/// A mod id as luma-format has it (docs/modding/format/luma.md, section 4; the validator's L206): 3 to 64 characters,
+/// lowercase letters, digits, `-` and `.`, starting with a letter, no `..`, not ending in `.`, its part before the
+/// first `.` no name Windows keeps. The test `the_build_refuses_the_ids_check_refuses` holds it to the validator's.
+pub(crate) fn id_ok(id: &str) -> bool {
+    let first = id.split('.').next().unwrap_or(id).to_ascii_lowercase();
+    let kept = matches!(first.as_str(), "con" | "prn" | "aux" | "nul")
+        || (first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && (b'1'..=b'9').contains(&first.as_bytes()[3]));
+    (3..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !id.contains("..")
+        && !id.ends_with('.')
+        && !kept
 }
 
 /// One `options` entry as the checker reads it: its key and kind; a number is whole when its default and the min, max
@@ -260,6 +312,16 @@ pub fn services_of_sdk(sdk: &Path) -> (lumascript::svc::Services, Vec<lumascript
 /// Whether the SDK's luma.h gives LumaModInfo a `runtime_layout` field (the mod's record then carries the runtime
 /// layout). An SDK without it, or none to read, builds the record as before.
 pub fn mod_info_has_layout(sdk: &Path) -> bool {
+    mod_info_has(sdk, "runtime_layout")
+}
+
+/// Whether the SDK's luma.h gives LumaModInfo a `cut` field (when-a-mod-fails.md, "Code cut short").
+pub fn mod_info_has_cut(sdk: &Path) -> bool {
+    mod_info_has(sdk, "cut")
+}
+
+/// Whether the SDK's LumaModInfo has the field `field` (its code, not a comment naming it).
+fn mod_info_has(sdk: &Path, field: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(sdk.join("luma.h")) else { return false };
     let Some(end) = text.find("} LumaModInfo;") else { return false };
     let start = text[..end].rfind("typedef struct LumaModInfo").unwrap_or(0);
@@ -277,7 +339,7 @@ pub fn mod_info_has_layout(sdk: &Path) -> bool {
             rest = &rest[c.len_utf8()..];
         }
     }
-    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "runtime_layout")
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == field)
 }
 
 /// Why the game's tables do not read ([`game_tables`]).
@@ -333,7 +395,7 @@ pub enum FactoryError {
 /// The game's object factory (docs/modding/language/game-description.md, section 9: `factory`, [{name, class, creator}]
 /// in cCreateTable's order) from the placement facts beside the rows (smg_game.luma-placement.json), for the checker's
 /// `made by` and `replaces`; None when the folder has no such file (the kernel then refuses a wrong row at define_class).
-pub fn factory_rows(names: &Path) -> Result<Option<Vec<(String, Option<String>)>>, FactoryError> {
+pub fn factory_rows(names: &Path) -> Result<Option<lumascript::game::FactoryRows>, FactoryError> {
     let path = names.join("smg_game.luma-placement.json");
     let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| FactoryError::NotJson { path: path.clone(), line: e.line(), column: e.column() })?;
@@ -376,19 +438,42 @@ pub fn game_of(rows: &luma_validate::names::Names, names: &Path, sdk: Option<&Pa
     Ok((game, unread))
 }
 
-/// The folder of mod `id`, needed by the mod in `folder`, looked for in this order:
+/// Where the mods a mod needs are looked for ([`needed_folder`]); [`Places::of`] a game takes its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Places<'a> {
+    /// The modder's mod folder ([`Game::mods_folder`]).
+    pub mods: Option<&'a Path>,
+    /// Leave out the installed game's mods ([`Game::no_installed`]).
+    pub no_installed: bool,
+    /// The `.luma` files the game comes with ([`Game::shipped_mods`]).
+    pub shipped: Option<&'a Path>,
+}
+
+impl<'a> Places<'a> {
+    pub fn of(game: &'a Game) -> Places<'a> {
+        Places { mods: game.mods_folder.as_deref(), no_installed: game.no_installed, shipped: game.shipped_mods.as_deref() }
+    }
+}
+
+/// The folder of mod `id`, needed by the mod in `folder`. With a mod folder named (`places.mods`), there (its folder,
+/// else its `.luma` unpacked) and then in the mods the game comes with, nowhere else: the build is the same on every
+/// machine. Without one, in this order:
 ///
 /// 1. its own folder beside it (`../<id>`), as a modder's workspace holds mods;
-/// 2. the installed game's mods folder (`<data>/mods`), where the game installs the mods it comes with at start;
-/// 3. the `.luma` the game comes with in `shipped` ([`Game::shipped_mods`]), for a game not started since it was
-///    installed or updated: unpacked once into LumaLink's folder in the system's temporary folder.
+/// 2. the installed game's mods folder (`<data>/mods`), where the game installs the mods it comes with at start
+///    (not with `places.no_installed`);
+/// 3. the `.luma` the game comes with in `places.shipped` ([`Game::shipped_mods`]), for a game not started since it
+///    was installed or updated.
 ///
-/// None when none has it.
-pub fn needed_folder(folder: &Path, id: &str, shipped: Option<&Path>) -> Option<PathBuf> {
+/// A `.luma` is unpacked once into LumaLink's own folder ([`shipped_cache`]). None when none has it.
+pub fn needed_folder(folder: &Path, id: &str, places: Places<'_>) -> Option<PathBuf> {
+    let shipped = || unpacked(&shipped_mod(places.shipped?, id)?);
+    if let Some(mods) = places.mods {
+        return installed_mod(mods, id).or_else(|| unpacked(&shipped_mod(mods, id)?)).or_else(shipped);
+    }
     let beside = folder.parent().map(|p| p.join(id)).filter(|p| p.is_dir());
-    beside
-        .or_else(|| installed_mod(&crate::installed::Installed::find()?.data.join("mods"), id))
-        .or_else(|| unpacked(&shipped_mod(shipped?, id)?))
+    let installed = || if places.no_installed { None } else { installed_mod(&crate::installed::Installed::find()?.data.join("mods"), id) };
+    beside.or_else(installed).or_else(shipped)
 }
 
 /// The id a luma.json's bytes give; None when they are not JSON or give none.
@@ -411,7 +496,7 @@ fn installed_mod(mods: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// The `.luma` in `shipped` whose luma.json has id `id`: `<id>.luma` first, else any other, by name.
-fn shipped_mod(shipped: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn shipped_mod(shipped: &Path, id: &str) -> Option<PathBuf> {
     let has_id = |p: &Path| crate::luma_file::read_entry(p, "luma.json").ok().and_then(|b| manifest_id(&b)).is_some_and(|i| i == id);
     let named = shipped.join(format!("{id}.luma"));
     if named.is_file() && has_id(&named) {
@@ -423,27 +508,44 @@ fn shipped_mod(shipped: &Path, id: &str) -> Option<PathBuf> {
     files.into_iter().find(|p| has_id(p))
 }
 
-/// The folder a `.luma` the game comes with is unpacked into: `lumalink-shipped/<name>-<size>-<time>` in the system's
-/// temporary folder, named by the file's size and time so a changed file is unpacked again. Unpacked whole into a
-/// folder of its own first and then named, so two builds at once never read half of one. None when it cannot be
-/// unpacked, or an entry's name is not a plain relative path.
+/// Where the `.luma` files the game comes with are unpacked: `shipped` in LumaLink's own folder
+/// ([`crate::update::data_folder`]), which only its user writes; with none (no home folder), a folder of this run's own
+/// in the system's temporary folder, made new with a random name. Never a fixed name in the temporary folder: on Linux
+/// it is every user's, and another user could make the folder first with a mod of their own in it (N-4037).
+/// The tests never write in the person's own folder: they take the run's own.
+fn shipped_cache() -> Option<PathBuf> {
+    shipped_cache_of(if cfg!(test) { None } else { crate::update::data_folder() })
+}
+
+fn shipped_cache_of(data: Option<PathBuf>) -> Option<PathBuf> {
+    static OWN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(data) = data {
+        return Some(data.join("shipped"));
+    }
+    OWN.get_or_init(|| tempfile::Builder::new().prefix("lumalink-shipped-").tempdir().ok().map(tempfile::TempDir::keep)).clone()
+}
+
+/// A `.luma` the game comes with, unpacked ([`unpacked_in`] the [`shipped_cache`]).
 fn unpacked(luma: &Path) -> Option<PathBuf> {
+    unpacked_in(&shipped_cache()?, luma)
+}
+
+/// The folder a `.luma` is unpacked into under `root`: `<name>-<size>-<time>`, named by the file's size and time so a
+/// changed file is unpacked again. Unpacked whole into a folder of its own first and then named, so two builds at once
+/// never read half of one. None when it cannot be unpacked, or the validator's container rules refuse it (L100 to
+/// L199: every name one that every system stores as written, as the game holds a `.luma` to; N-4038).
+fn unpacked_in(root: &Path, luma: &Path) -> Option<PathBuf> {
     let meta = std::fs::metadata(luma).ok()?;
     let time = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let stem = luma.file_stem()?.to_string_lossy();
-    let root = std::env::temp_dir().join("lumalink-shipped");
     let folder = root.join(format!("{stem}-{}-{time}", meta.len()));
     if folder.join("luma.json").is_file() {
         return Some(folder);
     }
-    let plain = |name: &str| !name.is_empty() && !name.starts_with('/') && !name.contains(['\\', ':']) && name.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
-    if !crate::luma_file::list(luma).ok()?.iter().all(|e| plain(&e.name)) {
-        return None;
-    }
     let part = root.join(format!("{stem}-{}-{time}.part-{}", meta.len(), std::process::id()));
     let _ = std::fs::remove_dir_all(&part);
     std::fs::create_dir_all(&part).ok()?;
-    if crate::luma_file::extract(luma, &[], &part).is_err() {
+    if !matches!(crate::jobs::extract_luma(luma, &[], &part), Ok(Ok(_))) {
         let _ = std::fs::remove_dir_all(&part);
         return None;
     }
@@ -457,9 +559,19 @@ fn unpacked(luma: &Path) -> Option<PathBuf> {
 /// The interface file of library mod `id` (docs/modding/language/compiled-form.md) for a mod in `folder`, in the needed
 /// mod's folder ([`needed_folder`]): `code/<id>.lumi`. None when it has none (a needed mod with no functions for
 /// others).
-pub fn interface_of(folder: &Path, id: &str, shipped: Option<&Path>) -> Option<PathBuf> {
-    let p = needed_folder(folder, id, shipped)?.join("code").join(format!("{id}.lumi"));
+pub fn interface_of(folder: &Path, id: &str, places: Places<'_>) -> Option<PathBuf> {
+    let p = needed_folder(folder, id, places)?.join("code").join(format!("{id}.lumi"));
     p.is_file().then_some(p)
+}
+
+/// Each mod the mod in `folder` needs (luma.json `needs`), with its interface file found in `places` (None: it has
+/// none, or it is not found). Empty when luma.json does not read.
+pub fn needed_interfaces(folder: &Path, places: Places<'_>) -> Vec<(String, Option<PathBuf>)> {
+    let Ok(m) = manifest(folder) else { return Vec::new() };
+    m.needs.into_iter().map(|id| {
+        let lumi = interface_of(folder, &id, places);
+        (id, lumi)
+    }).collect()
 }
 
 /// The names content literals are checked against (docs/modding/language/language.md, section 10): the mod's own assets
@@ -467,22 +579,72 @@ pub fn interface_of(folder: &Path, id: &str, shipped: Option<&Path>) -> Option<P
 /// ([`needed_folder`]) as `<id>:<path>`. A sound is `<path>.sound.json` (sound.md), a movie `<path>.movie.json`
 /// (movies.md), a font `<path>.font.json` (layout.md 2a), a model `<path>.glb` or `.gltf` but not its levels
 /// (`<path>Middle`, `<path>Low`, `.lodN`) nor collision or a camera (models.md); `data` is any asset by its path
-/// with its ending. Effects (names inside effects.json), layouts, nerves and texts (the game's message tables are not
-/// in the build) are given no set, so the checker leaves them unchecked. A bare model name may be one of the game's
-/// archives (ObjectData, MapPartsData), which the build has no list of: one not the mod's is left to `check --game`.
-pub fn content_names(folder: &Path, needs: &[String], shipped: Option<&Path>) -> ContentNames {
+/// with its ending. Effects (names inside effects.json), layouts and nerves are given no set, so the checker leaves them
+/// unchecked. A bare model name may be one of the game's archives (ObjectData, MapPartsData), which the build has no
+/// list of: one not the mod's is left to `check --game`. Texts are the lines of the mod's and the needed mods' merge
+/// files ([`add_texts`]), their placeholders checked; a key none of them has may be one of the game's messages.
+pub fn content_names(folder: &Path, needs: &[String], places: Places<'_>) -> ContentNames {
     let mut content = ContentNames::default();
     content.game_unlisted.insert("model".to_string());
     for word in ["sound", "movie", "font", "model", "data"] {
         content.names.insert(word.to_string(), Default::default());
     }
+    // A key none of the mods' lines has may be one of the game's messages, which the build has no list of.
+    content.game_unlisted.insert("text".to_string());
+    let mut texts = std::collections::BTreeMap::new();
     add_assets(&mut content, folder, "");
+    add_texts(&mut texts, folder);
     for id in needs {
-        if let Some(need) = needed_folder(folder, id, shipped) {
+        if let Some(need) = needed_folder(folder, id, places) {
             add_assets(&mut content, &need, &format!("{id}:"));
+            add_texts(&mut texts, &need);
         }
     }
+    content.texts = Some(texts);
     content
+}
+
+/// The keys of the lines in the merge files of the mod at `folder` (`layers/<layer>/merge/MessageData/messages.json`
+/// for every language, `merge/<Language>/MessageData/Message.arc/message.bmg.json` for one: nebula-import's
+/// message_merge.rs), each with the `{name}`s of its words in any language, which lumart's fill replaces. A file that
+/// does not read is the validator's to report.
+fn add_texts(texts: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, folder: &Path) {
+    // A line's settings, not its words (message_merge.rs).
+    const SETTINGS: [&str; 8] = ["like", "talk", "balloon", "camera", "camera_set", "sound", "area", "already_read"];
+    let Ok(layers) = std::fs::read_dir(folder.join("layers")) else { return };
+    for layer in layers.flatten() {
+        let merge = layer.path().join("merge");
+        let mut files = vec![merge.join("MessageData").join("messages.json")];
+        if let Ok(languages) = std::fs::read_dir(&merge) {
+            files.extend(languages.flatten().map(|l| l.path().join("MessageData").join("Message.arc").join("message.bmg.json")));
+        }
+        for file in files {
+            let Ok(bytes) = std::fs::read(&file) else { continue };
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+            let Some(lines) = json.get("lines").and_then(serde_json::Value::as_object) else { continue };
+            for (key, line) in lines {
+                let names = texts.entry(key.clone()).or_default();
+                let words: Vec<&str> = match line {
+                    serde_json::Value::String(s) => vec![s.as_str()],
+                    serde_json::Value::Object(o) => o.iter().filter(|(k, _)| !SETTINGS.contains(&k.as_str())).filter_map(|(_, v)| v.as_str()).collect(),
+                    _ => Vec::new(),
+                };
+                for w in words {
+                    names.extend(text_placeholders(w));
+                }
+            }
+        }
+    }
+}
+
+/// Each `{name}` of `words` (a name: a letter or `_`, then letters, digits and `_`).
+fn text_placeholders(words: &str) -> impl Iterator<Item = String> + '_ {
+    words.split('{').skip(1).filter_map(|after| {
+        let name = after.split_once('}')?.0;
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        ((first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
+    })
 }
 
 fn add_assets(content: &mut ContentNames, folder: &Path, prefix: &str) {
@@ -542,26 +704,29 @@ pub struct CheckInputs {
     pub version: String,
     pub needs: Vec<String>,
     pub options: Vec<OptionSpec>,
+    /// The permissions luma.json asks for; None when it can't be read (nothing is said of calls that need one).
+    pub permissions: Option<Vec<String>>,
     pub headers: Vec<String>,
     pub content: ContentNames,
     pub interfaces: Vec<Interface>,
 }
 
 impl CheckInputs {
-    /// The inputs of the mod in `folder`, its needed mods found by [`needed_folder`] with the game's `.luma` files in
-    /// `shipped`. Err: luma.json cannot be read or has no id, or a file cannot be read.
-    pub fn read(folder: &Path, shipped: Option<&Path>) -> Result<CheckInputs, BuildError> {
-        let Manifest { id, version, needs, options } = manifest(folder)?;
+    /// The inputs of the mod in `folder`, its needed mods found by [`needed_folder`] in `places`. Err: luma.json cannot
+    /// be read or has no id, or a file cannot be read.
+    pub fn read(folder: &Path, places: Places<'_>) -> Result<CheckInputs, BuildError> {
+        let Manifest { id, version, needs, options, permissions } = manifest(folder)?;
+        let permissions = Some(permissions);
         let headers = c_sources(folder)?.headers;
         let mut interfaces = Vec::new();
         for need in &needs {
-            if let Some(path) = interface_of(folder, need, shipped) {
+            if let Some(path) = interface_of(folder, need, places) {
                 let text = std::fs::read_to_string(&path).map_err(|e| BuildError::Read(path.clone(), e))?;
                 interfaces.push(Interface { id: need.clone(), path, text });
             }
         }
-        let content = content_names(folder, &needs, shipped);
-        Ok(CheckInputs { id, version, needs, options, headers, content, interfaces })
+        let content = content_names(folder, &needs, places);
+        Ok(CheckInputs { id, version, needs, options, permissions, headers, content, interfaces })
     }
 
     /// The needed mods' interfaces as the checker's libraries; each one refused is said by `<id>.lumi` (with
@@ -584,7 +749,7 @@ impl CheckInputs {
                 continue;
             }
             match lumascript::lumi::read(text) {
-                Ok(modules) => libraries.push(check::Library { id: need.clone(), modules }),
+                Ok(modules) => libraries.push(check::Library { id: need.clone(), modules, permissions: lumascript::lumi::permissions(text) }),
                 Err(e) => errors.extend(e.into_iter().map(|(m, d)| (format!("{need}.lumi: module {m}"), d))),
             }
         }
@@ -593,13 +758,31 @@ impl CheckInputs {
 
     /// The checker's facts over these inputs and `game`.
     pub fn facts<'a>(&'a self, game: &'a Game) -> ModFacts<'a> {
-        ModFacts { c_headers: &self.headers, needs: &self.needs, options: &self.options, content: Some(&self.content), ..ModFacts::of_game(game) }
+        ModFacts {
+            c_headers: &self.headers,
+            needs: &self.needs,
+            options: &self.options,
+            content: Some(&self.content),
+            permissions: self.permissions.as_deref(),
+            ..ModFacts::of_game(game)
+        }
     }
 }
 
+/// Diagnostics, each with the file it is in (`source/<module>.lum`).
+pub type FileDiags = Vec<(String, Diagnostic)>;
+
+/// What [`generate`] gives: the mod's id, what was emitted, and the notes the check left.
+pub type Generated = (String, emit::Emitted, FileDiags);
+
 /// Checks and writes the mod's C into `work/lum/` (the front end and the back end, on the compiler's stack).
-pub fn generate(folder: &Path, game: &Game, work: &Path) -> Result<(String, emit::Emitted, Vec<(String, Diagnostic)>), BuildError> {
-    let inputs = CheckInputs::read(folder, game.shipped_mods.as_deref())?;
+pub fn generate(folder: &Path, game: &Game, work: &Path) -> Result<Generated, BuildError> {
+    generate_as(folder, game, work, false)
+}
+
+/// As [`generate`]; with `tests` a test build (`lumalink test`): the mod's `test` blocks written too (emit_tests).
+pub fn generate_as(folder: &Path, game: &Game, work: &Path, tests: bool) -> Result<Generated, BuildError> {
+    let inputs = CheckInputs::read(folder, Places::of(game))?;
     let (id, version) = (inputs.id.clone(), inputs.version.clone());
     let files = scripts(folder)?;
     if files.is_empty() {
@@ -626,13 +809,14 @@ pub fn generate(folder: &Path, game: &Game, work: &Path) -> Result<(String, emit
             return Err(errors);
         }
         let checked = check::check(&sources, &libraries, inputs.facts(game));
-        let (notes, said): (Vec<(String, Diagnostic)>, Vec<(String, Diagnostic)>) =
+        let (notes, said): (FileDiags, FileDiags) =
             checked.diags.iter().map(|(m, d)| (format!("source/{m}.lum"), d.clone())).partition(|(_, d)| lumascript::diag::is_note(d.code));
         if !said.is_empty() {
             return Err(said);
         }
         let module_texts: Vec<String> = texts.iter().map(|(_, t)| t.clone()).collect();
-        emit::emit_with(&id, &version, &sources, &module_texts, &libraries, &checked, game)
+        let emitted = if tests { emit::emit_tests } else { emit::emit_with };
+        emitted(&id, &version, &sources, &module_texts, &libraries, &checked, game)
             .map(|e| (e, notes))
             .map_err(|e| e.into_iter().map(|(m, d)| (format!("source/{m}.lum"), d)).collect())
     });
@@ -659,17 +843,17 @@ pub fn generate(folder: &Path, game: &Game, work: &Path) -> Result<(String, emit
 }
 
 /// The clang's release, from `clang --version` (`clang version 22.1.6`).
-fn clang_version(clang: &Path) -> Result<String, BuildError> {
+pub fn clang_version(clang: &Path) -> Result<String, BuildError> {
     let out = Command::new(clang).arg("--version").output().map_err(|e| BuildError::NoClang(clang.to_path_buf(), e))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let found = text.split_whitespace().skip_while(|w| *w != "version").nth(1).unwrap_or("").to_string();
     Ok(found)
 }
 
-/// The targets `platforms` names, in luma-format 6's order and once each; all nine when it names none.
+/// The targets `platforms` names, in luma-format 6's order and once each; the ones the game runs on ([`Target::game`]) when it names none.
 pub fn targets(platforms: &[String]) -> Result<Vec<&'static Target>, BuildError> {
     if platforms.is_empty() {
-        return Ok(TARGETS.iter().collect());
+        return Ok(TARGETS.iter().filter(|t| t.game).collect());
     }
     for p in platforms {
         if target(p).is_none() {
@@ -679,11 +863,33 @@ pub fn targets(platforms: &[String]) -> Result<Vec<&'static Target>, BuildError>
     Ok(TARGETS.iter().filter(|t| platforms.iter().any(|p| p == t.platform)).collect())
 }
 
-/// Builds the mod in `folder` for `platforms` (all nine when empty): its C written once to `work`, each library to
+/// The platforms a build of a mod that lists `listed` (its luma.json's `code.platforms`) makes when none is named: every
+/// one the game runs on, and every one the mod lists already, so no code it carries is left from older source.
+pub fn default_platforms(listed: &[String]) -> Vec<String> {
+    TARGETS.iter().filter(|t| t.game || listed.iter().any(|p| p == t.platform)).map(|t| t.platform.to_string()).collect()
+}
+
+/// The platforms the mod in `folder` lists in its luma.json's `code.platforms` (none when it cannot be read).
+pub fn listed_platforms(folder: &Path) -> Vec<String> {
+    std::fs::read(folder.join("luma.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("code")?.get("platforms")?.as_array().cloned())
+        .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Builds the mod in `folder` for `platforms` ([`default_platforms`] when empty): its C written once to `work` (none for a mod of C
+/// alone, whose own C declares its entry), each library to
 /// `folder/code/<platform>/mod.<ending>`, each platform built recorded in luma.json. A platform clang cannot build is
 /// [`BuildError::Platforms`] naming it, after every other is built.
 pub fn build(folder: &Path, game: &Game, sdk: &Path, clang: &Path, work: &Path, platforms: &[String]) -> Result<Built, BuildError> {
-    let wanted = targets(platforms)?;
+    build_as(folder, game, sdk, clang, work, platforms, false)
+}
+
+/// As [`build`]; with `tests` a test build (`lumalink test`, [`generate_as`]), which no mod ships.
+pub fn build_as(folder: &Path, game: &Game, sdk: &Path, clang: &Path, work: &Path, platforms: &[String], tests: bool) -> Result<Built, BuildError> {
+    let wanted = if platforms.is_empty() { targets(&default_platforms(&listed_platforms(folder)))? } else { targets(platforms)? };
     if !sdk.join("luma.h").is_file() {
         return Err(BuildError::NoSdk(sdk.to_path_buf()));
     }
@@ -694,15 +900,31 @@ pub fn build(folder: &Path, game: &Game, sdk: &Path, clang: &Path, work: &Path, 
     let absolute = |p: &Path| std::path::absolute(p).map_err(|e| BuildError::Read(p.to_path_buf(), e));
     let (folder, sdk, work) = (absolute(folder)?, absolute(sdk)?, absolute(work)?);
     let (folder, sdk, work) = (folder.as_path(), sdk.as_path(), work.as_path());
+    let own = c_sources(folder)?;
+    let no_scripts = scripts(folder)?.is_empty();
+    // A mod with no code is said as that before clang is looked for (N-4062): no clang is needed to say it.
+    if no_scripts && own.c.is_empty() && own.cxx.is_empty() {
+        return Err(BuildError::NoScripts(folder.to_path_buf()));
+    }
     let found = clang_version(clang)?;
     if found != LLVM {
         return Err(BuildError::ClangVersion { path: clang.to_path_buf(), found });
     }
-    let mut game = game.clone();
-    game.mod_info_layout = mod_info_has_layout(sdk);
-    let (_, emitted, notes) = generate(folder, &game, work)?;
+    // A mod of C alone (no LumaScript; its C declares its entry with LUMA_MOD, luma.h) is compiled and linked as it is:
+    // nothing is generated for it.
+    let alone = no_scripts;
+    let (emitted, notes) = if alone {
+        // clang runs in `work`, which the generator makes for a mod with LumaScript.
+        std::fs::create_dir_all(work).map_err(|e| BuildError::Write(work.to_path_buf(), e))?;
+        (emit::Emitted::default(), Vec::new())
+    } else {
+        let mut game = game.clone();
+        game.mod_info_layout = mod_info_has_layout(sdk);
+        game.mod_info_cut = mod_info_has_cut(sdk);
+        let (_, emitted, notes) = generate_as(folder, &game, work, tests)?;
+        (emitted, notes)
+    };
     let c_bytes = emitted.files.iter().filter(|(p, _)| p.ends_with(".c") || p.ends_with(".h")).filter(|(p, _)| !p.contains("lumart")).map(|(_, t)| t.len() as u64).sum();
-    let own = c_sources(folder)?;
     let generated: Vec<&str> = emitted.files.iter().map(|(rel, _)| rel.as_str()).filter(|rel| rel.ends_with(".c")).collect();
     let mut libraries = Vec::new();
     let mut failed = Vec::new();
@@ -728,7 +950,7 @@ pub fn build(folder: &Path, game: &Game, sdk: &Path, clang: &Path, work: &Path, 
 /// and C++ compiled and linked for each platform as `build` compiles a mod's own code, with no LumaScript and nothing
 /// generated. Each platform's library, its path and size.
 pub fn build_c(folder: &Path, sdk: &Path, clang: &Path, work: &Path, platforms: &[String]) -> Result<Vec<(&'static str, PathBuf, u64)>, BuildError> {
-    let wanted = targets(platforms)?;
+    let wanted = if platforms.is_empty() { targets(&default_platforms(&listed_platforms(folder)))? } else { targets(platforms)? };
     if !sdk.join("luma.h").is_file() {
         return Err(BuildError::NoSdk(sdk.to_path_buf()));
     }
@@ -786,32 +1008,43 @@ fn build_one(t: &Target, folder: &Path, sdk: &Path, clang: &Path, work: &Path, g
     let msvc = t.triple.ends_with("-windows-msvc");
     // docs/modding/language/compiled-form.md, section 1.2: no path of this machine in the library; the mod's own sources are named from its folder.
     let maps = [format!("-ffile-prefix-map={}=.", work.display()), format!("-ffile-prefix-map={}=source", source.display())];
-    // The mod's C++ (docs/modding/language/compiled-form.md, section 9), each file to an object of its own with the same flags but the language's.
+    // The mod's own C and C++ (docs/modding/language/compiled-form.md, section 9), each file to an object of its own: the
+    // shared flags with the language's, but not the frame limit, which checks the generated C. The author's code may
+    // have frames of any size; luma.h gives the stack probe that makes that safe (and imports nothing).
     let mut objects = Vec::new();
-    for (i, file) in own.cxx.iter().enumerate() {
+    for (i, (file, cxx_file)) in own.c.iter().map(|f| (f, false)).chain(own.cxx.iter().map(|f| (f, true))).enumerate() {
         let obj = work.join("obj").join(t.platform).join(format!("{i}.o"));
         if let Some(parent) = obj.parent() {
             std::fs::create_dir_all(parent).map_err(|e| BuildError::Write(parent.to_path_buf(), e))?;
         }
-        let mut cxx = Command::new(clang);
-        cxx.current_dir(work);
-        cxx.arg(format!("--target={}", t.triple));
-        cxx.args(COMMON_FLAGS.iter().filter(|f| !f.starts_with("-std=") && **f != "-Werror=implicit-function-declaration")).args(CXX_FLAGS);
-        cxx.args(t.code).args(&maps);
+        let mut cc = Command::new(clang);
+        cc.current_dir(work);
+        cc.arg(format!("--target={}", t.triple));
+        if cxx_file {
+            cc.args(own_flags().filter(|f| !f.starts_with("-std=") && *f != "-Werror=implicit-function-declaration")).args(CXX_FLAGS);
+        } else {
+            cc.args(own_flags());
+        }
+        cc.args(t.code).args(&maps);
         if msvc {
             // No time stamp in the object (4.9: the same bytes for the same sources; the link has /Brepro).
-            cxx.arg("-mno-incremental-linker-compatible");
+            cc.arg("-mno-incremental-linker-compatible");
         }
-        cxx.arg("-I").arg(&lum).arg("-I").arg(sdk).arg("-I").arg(&source);
-        cxx.arg("-c").arg(file).arg("-o").arg(&obj);
-        if let Err(stopped) = run(&mut cxx, clang)? {
+        cc.arg("-I").arg(&lum).arg("-I").arg(sdk).arg("-I").arg(&source);
+        cc.arg("-c").arg(file).arg("-o").arg(&obj);
+        if let Err(stopped) = run(&mut cc, clang)? {
             return Ok(Err(stopped));
         }
         objects.push(obj);
     }
+    // The generated C with every shared flag (-nostdlib among them is the link's too), then the link of all. A mod of
+    // C alone is the link alone, where the compile flags have nothing to do.
     let mut cmd = Command::new(clang);
     cmd.current_dir(work);
     cmd.arg(format!("--target={}", t.triple)).args(COMMON_FLAGS).args(t.code);
+    if generated.is_empty() {
+        cmd.arg("-Qunused-arguments");
+    }
     cmd.args(&maps);
     cmd.arg("-I").arg(&lum).arg("-I").arg(sdk);
     if source.is_dir() {
@@ -820,8 +1053,7 @@ fn build_one(t: &Target, folder: &Path, sdk: &Path, clang: &Path, work: &Path, g
     cmd.args(&link);
     cmd.arg("-o").arg(&library);
     cmd.args(generated);
-    // The mod's own C, then its C++ objects, in path order.
-    cmd.args(&own.c);
+    // The mod's own objects: its C, then its C++, each in path order.
     cmd.args(&objects);
     if let Err(stopped) = run(&mut cmd, clang)? {
         return Ok(Err(stopped));
@@ -859,7 +1091,8 @@ fn record_platform(folder: &Path, platform: &str) -> Result<bool, BuildError> {
     let text = std::fs::read_to_string(&path).map_err(|e| BuildError::Read(path.clone(), e))?;
     match with_platform(&text, platform) {
         Some(new) if new != text => {
-            std::fs::write(&path, new).map_err(|e| BuildError::Write(path.clone(), e))?;
+            // Whole or not at all: a build stopped here leaves the modder's luma.json as it was.
+            crate::files::write_whole(&path, new.as_bytes()).map_err(|e| BuildError::Write(path.clone(), e))?;
             Ok(true)
         }
         _ => Ok(false),
@@ -1017,7 +1250,7 @@ fn skip_value(b: &[u8], i: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_names, generate, installed_mod, interface_of, mod_info_has_layout, option_spec, targets, with_platform, BuildError, TARGETS};
+    use super::{content_names, default_platforms, generate, installed_mod, interface_of, manifest, mod_info_has_layout, needed_folder, option_spec, record_platform, shipped_cache_of, targets, unpacked_in, with_platform, BuildError, Places, TARGETS};
     use lumascript::check::{OptionKind, OptionSpec};
 
     /// luma.json's options as `option` declarations are checked: a number is whole when every number given is;
@@ -1101,14 +1334,104 @@ mod tests {
             crate::luma_file::write(&files, &shipped.join(file)).unwrap();
         }
         let gold = dir.path().join("work").join("gold");
-        let lumi = interface_of(&gold, &id, Some(&shipped)).expect("found in the shipped .luma");
+        let places = Places { shipped: Some(&shipped), ..Places::default() };
+        let lumi = interface_of(&gold, &id, places).expect("found in the shipped .luma");
         assert_eq!(std::fs::read_to_string(&lumi).unwrap(), "interface");
-        let c = content_names(&gold, &[id.clone()], Some(&shipped));
+        let c = content_names(&gold, std::slice::from_ref(&id), places);
         assert!(c.names["sound"].contains(&format!("{id}:Pop")));
-        assert_eq!(interface_of(&gold, &id, None), None);
-        assert_eq!(interface_of(&gold, "absent", Some(&shipped)), None);
+        assert_eq!(interface_of(&gold, &id, Places::default()), None);
+        assert_eq!(interface_of(&gold, "absent", places), None);
         // Read again: the same unpacked folder.
-        assert_eq!(interface_of(&gold, &id, Some(&shipped)), Some(lumi.clone()));
+        assert_eq!(interface_of(&gold, &id, places), Some(lumi.clone()));
+        let _ = std::fs::remove_dir_all(lumi.parent().unwrap().parent().unwrap());
+    }
+
+    /// N-4037: the `.luma` files the game comes with are unpacked in LumaLink's own folder, never under a fixed name in
+    /// the system's temporary folder, which on Linux is every user's: a folder another user made there first, named as
+    /// the cache names it, held a mod of theirs that the build read as the game's (fails before: the planted interface
+    /// was read).
+    #[test]
+    fn a_shipped_mod_is_unpacked_where_only_its_user_writes() {
+        let data = std::path::PathBuf::from("/home/someone/.config/lumalink");
+        assert_eq!(shipped_cache_of(Some(data.clone())), Some(data.join("shipped")));
+        let own = shipped_cache_of(None).expect("the run's own folder");
+        let again = shipped_cache_of(None).expect("the run's own folder");
+        assert_eq!(own, again, "one for the run");
+        assert!(own.is_dir() && own != std::env::temp_dir().join("lumalink-shipped"), "{}", own.display());
+        assert!(own.file_name().unwrap().to_string_lossy().len() > "lumalink-shipped-".len(), "a random name");
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path().join("kit");
+        std::fs::create_dir_all(kit.join("code")).unwrap();
+        std::fs::write(kit.join("luma.json"), r#"{"id": "kit"}"#).unwrap();
+        std::fs::write(kit.join("code/kit.lumi"), "the game's").unwrap();
+        let luma = dir.path().join("kit.luma");
+        crate::luma_file::write(&crate::luma_file::folder_files(&kit).unwrap(), &luma).unwrap();
+        // Another user's folder in the shared temporary folder, named as the old cache named it.
+        let meta = std::fs::metadata(&luma).unwrap();
+        let time = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let planted = std::env::temp_dir().join("lumalink-shipped").join(format!("kit-{}-{time}", meta.len()));
+        std::fs::create_dir_all(planted.join("code")).unwrap();
+        std::fs::write(planted.join("luma.json"), r#"{"id": "kit"}"#).unwrap();
+        std::fs::write(planted.join("code/kit.lumi"), "another user's").unwrap();
+        let root = dir.path().join("cache");
+        let got = unpacked_in(&root, &luma).expect("unpacked");
+        assert!(got.starts_with(&root));
+        assert_eq!(std::fs::read_to_string(got.join("code/kit.lumi")).unwrap(), "the game's");
+        let _ = std::fs::remove_dir_all(&planted);
+    }
+
+    /// N-4038: a shipped `.luma` is unpacked only when the validator's container rules take it: an entry named as no
+    /// folder on Windows can hold (a device's name, a trailing dot) refuses the whole file, as the game refuses it (fails
+    /// before: the build's own name rule took both, so `a.` and `a` became one file).
+    #[test]
+    fn a_shipped_mod_is_unpacked_only_when_its_names_are_the_validators() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::write(&data, b"x").unwrap();
+        let root = dir.path().join("cache");
+        for bad in ["layers/base/assets/aux.txt", "layers/base/assets/a.", "layers/base/assets/a "] {
+            let files = vec![
+                crate::luma_file::FolderFile { name: "luma.json".into(), path: { let j = dir.path().join("luma.json"); std::fs::write(&j, r#"{"id": "kit"}"#).unwrap(); j } },
+                crate::luma_file::FolderFile { name: bad.into(), path: data.clone() },
+            ];
+            let luma = dir.path().join("bad.luma");
+            let _ = std::fs::remove_file(&luma);
+            crate::luma_file::write(&files, &luma).unwrap();
+            assert_eq!(unpacked_in(&root, &luma), None, "{bad}");
+        }
+        assert!(std::fs::read_dir(&root).map_or(true, |mut d| d.next().is_none()), "nothing is left of a refused one");
+    }
+
+    /// With a mod folder named, a need is found there (a folder or a .luma) or in the mods the game comes with, and never
+    /// beside the mod nor in the installed game: the build is the same on every machine (N-2006).
+    #[test]
+    fn a_named_mod_folder_is_the_only_place_needs_come_from_besides_the_games_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let id = format!("named-lib-{}", std::process::id());
+        // Beside the mod: found without a mod folder, not with one.
+        write(&format!("work/{id}/luma.json"), &format!(r#"{{"id": "{id}"}}"#));
+        write("work/gold/luma.json", r#"{"id": "gold"}"#);
+        let gold = dir.path().join("work").join("gold");
+        assert_eq!(needed_folder(&gold, &id, Places::default()), Some(dir.path().join("work").join(&id)));
+        let mods = dir.path().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let named = Places { mods: Some(&mods), ..Places::default() };
+        assert_eq!(needed_folder(&gold, &id, named), None, "not beside the mod, not installed");
+        // In the mod folder as a folder of another name, then as a .luma.
+        write("mods/Renamed/luma.json", &format!(r#"{{"id": "{id}"}}"#));
+        assert_eq!(needed_folder(&gold, &id, named), Some(mods.join("Renamed")));
+        std::fs::remove_dir_all(mods.join("Renamed")).unwrap();
+        write("lib/luma.json", &format!(r#"{{"id": "{id}"}}"#));
+        write(&format!("lib/code/{id}.lumi"), "from the .luma");
+        let files = crate::luma_file::folder_files(&dir.path().join("lib")).unwrap();
+        crate::luma_file::write(&files, &mods.join("lib.luma")).unwrap();
+        let lumi = interface_of(&gold, &id, named).expect("the .luma in the mod folder");
+        assert_eq!(std::fs::read_to_string(&lumi).unwrap(), "from the .luma");
         let _ = std::fs::remove_dir_all(lumi.parent().unwrap().parent().unwrap());
     }
 
@@ -1166,7 +1489,7 @@ mod tests {
         ] {
             file(p);
         }
-        let c = content_names(&dir.path().join("gold"), &["lib".to_string(), "absent".to_string()], None);
+        let c = content_names(&dir.path().join("gold"), &["lib".to_string(), "absent".to_string()], Places::default());
         let names = |w: &str| c.names[w].iter().cloned().collect::<Vec<_>>();
         assert_eq!(names("sound"), ["Throw", "lib:Pop"]);
         assert_eq!(names("model"), ["Gold/Ball", "Low"]);
@@ -1174,7 +1497,41 @@ mod tests {
         assert_eq!(names("movie"), ["movies/Trailer"]);
         assert!(c.names["data"].contains("lyrics.json") && c.names["data"].contains("lib:Pop.sound.json"));
         assert!(!c.names["data"].iter().any(|n| n.contains("Kuribo")));
-        assert!(!c.names.contains_key("effect") && c.texts.is_none());
+        assert!(!c.names.contains_key("effect"));
+    }
+
+    /// `text "Key"`: the lines of the mod's and its needed mods' merge files (every language's messages.json and one
+    /// language's message.bmg.json) by key, each with the `{name}`s of its words in any language; a line's settings
+    /// (`like`, `talk`, `sound`...) are no words. A key none of them has may be the game's, so `text` is a word the game
+    /// may hold.
+    #[test]
+    fn text_rows_come_from_the_mods_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |p: &str, text: &str| {
+            let p = dir.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        file(
+            "gold/layers/base/merge/MessageData/messages.json",
+            r#"{"lines": {
+                "Shop_Price": {"default": "{item} costs {price} star bits.", "fr": "{item} coûte {price}, {bonus} offert", "like": "{not_a_word}", "talk": "flow"},
+                "Shop_Hello": "Hello, [player]! {{ not one } {also not}",
+                "AstroGalaxy_Tico034": "New words"
+            }, "flows": {"Shop_Hello": "Shop_Price"}}"#,
+        );
+        file("gold/layers/night/merge/UsEnglish/MessageData/Message.arc/message.bmg.json", r#"{"lines": {"Night_Line": "At {hour}"}}"#);
+        file("gold/layers/odd/merge/MessageData/messages.json", "not json");
+        file("lib/layers/base/merge/MessageData/messages.json", r#"{"lines": {"Lib_Count": {"default": "{count} left"}}}"#);
+        let c = content_names(&dir.path().join("gold"), &["lib".to_string()], Places::default());
+        let texts = c.texts.expect("the mods' text rows");
+        let names = |k: &str| texts[k].iter().cloned().collect::<Vec<_>>();
+        assert_eq!(texts.keys().cloned().collect::<Vec<_>>(), ["AstroGalaxy_Tico034", "Lib_Count", "Night_Line", "Shop_Hello", "Shop_Price"]);
+        assert_eq!(names("Shop_Price"), ["bonus", "item", "price"]);
+        assert!(texts["Shop_Hello"].is_empty() && texts["AstroGalaxy_Tico034"].is_empty());
+        assert_eq!(names("Night_Line"), ["hour"]);
+        assert_eq!(names("Lib_Count"), ["count"]);
+        assert!(c.game_unlisted.contains("text"));
     }
 
     #[test]
@@ -1185,18 +1542,106 @@ mod tests {
             let ending = t.library.rsplit('.').next().unwrap();
             let (form, link_only) = match ending {
                 "dll" => ("windows-msvc", "-Wl,/NOENTRY"),
-                "so" => ("linux", "-Wl,-T,{sdk}/luma_ctors.ld"),
+                "so" => ("linux", "--script={sdk}/luma_ctors.ld"),
                 _ => ("apple", "-Wl,-adhoc_codesign"),
             };
             assert!(t.triple.contains(form) && t.link.contains(&link_only), "{t:?}");
             assert_eq!(t.platform.starts_with("android"), t.link.contains(&"-Wl,-z,max-page-size=16384"), "{t:?}");
         }
-        assert!(TARGETS[6].code.contains(&"-mno-outline-atomics") && !TARGETS[7].code.contains(&"-mno-outline-atomics"));
+        // Every arm64 ELF platform inlines its atomics, whatever machine builds it (M-142).
+        for t in &TARGETS {
+            let elf_arm = t.library == "mod.so" && t.triple.starts_with("aarch64");
+            assert_eq!(t.code.contains(&"-mno-outline-atomics"), elf_arm, "{t:?}");
+        }
+        // No flag that names the SDK goes through -Wl, (which splits at commas, M-149): the script comes after -Xlinker.
+        for t in &TARGETS {
+            for (i, f) in t.link.iter().enumerate() {
+                assert!(!(f.contains("{sdk}") && f.starts_with("-Wl,")), "{t:?}");
+                if f.contains("{sdk}") {
+                    assert_eq!(t.link[i - 1], "-Xlinker", "{t:?}");
+                }
+            }
+        }
         // Asked in any order and twice: luma-format's order, once; an unknown one by name.
         let picked = targets(&["ios-arm64".into(), "linux-x64".into(), "ios-arm64".into()]).unwrap();
         assert_eq!(picked.iter().map(|t| t.platform).collect::<Vec<_>>(), ["linux-x64", "ios-arm64"]);
         assert!(matches!(targets(&["ps2".into()]), Err(BuildError::UnknownPlatform(p)) if p == "ps2"));
-        assert_eq!(targets(&[]).unwrap().len(), 9);
+        // Named none: the seven the game runs on; Windows on ARM and iOS only when named or listed already (M-006).
+        let none: Vec<&str> = targets(&[]).unwrap().iter().map(|t| t.platform).collect();
+        assert_eq!(none, ["windows-x64", "linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "android-arm64", "android-x64"]);
+        assert_eq!(targets(&["windows-arm64".into()]).unwrap()[0].platform, "windows-arm64");
+        let listed = default_platforms(&["ios-arm64".into(), "ps2".into()]);
+        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.last().map(String::as_str), Some("ios-arm64"));
+    }
+
+    /// A luma.json check refuses (L201: here a byte order mark) is refused by build with check's reason, not taken for
+    /// one with no id (M-148).
+    #[test]
+    fn a_luma_json_check_refuses_is_refused_by_build_with_checks_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("luma.json"), "\u{feff}{\"id\": \"m\", \"version\": \"1.0.0\"}").unwrap();
+        match manifest(dir.path()) {
+            Err(BuildError::Manifest { what, line, column, .. }) => assert_eq!((what, line, column), ("Json.Bom", 1, 1)),
+            other => panic!("{:?}", other.err()),
+        }
+        std::fs::write(dir.path().join("luma.json"), "{\"id\": \"m\",}").unwrap();
+        assert!(matches!(manifest(dir.path()), Err(BuildError::Manifest { line: 1, .. })));
+    }
+
+    /// A library mod's interface is written as `code/<id>.lumi`: an id check refuses (L206) is refused before anything
+    /// is written, so `../../../escaped` puts no file outside the mod's folder (N-4074).
+    #[test]
+    fn a_mod_id_that_leaves_the_mod_folder_writes_nothing_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("work").join("moon");
+        std::fs::create_dir_all(folder.join("source")).unwrap();
+        std::fs::write(folder.join("luma.json"), r#"{"format": 1, "id": "../../../escaped", "version": "1.0.0", "name": "Moon"}"#).unwrap();
+        std::fs::write(folder.join("source/hud.lum"), "pub fn ping() -> i32 {\n    return 1\n}\n").unwrap();
+        let game = lumascript::game::Game::default();
+        let result = generate(&folder, &game, &dir.path().join("out"));
+        assert!(!dir.path().join("escaped.lumi").exists(), "written outside the mod's folder");
+        match result {
+            Err(BuildError::BadId { id, .. }) => assert_eq!(id, "../../../escaped"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        // A need whose id is no mod's names no place to look in.
+        std::fs::write(folder.join("luma.json"), r#"{"format": 1, "id": "moon", "version": "1.0.0", "name": "Moon", "needs": [{"id": "../../.."}, {"id": "kit"}]}"#).unwrap();
+        assert_eq!(manifest(&folder).unwrap().needs, ["kit"]);
+    }
+
+    /// The build's rule for an id is the validator's (L206), id for id.
+    #[test]
+    fn the_build_refuses_the_ids_check_refuses() {
+        let long = "a".repeat(64);
+        let longer = "a".repeat(65);
+        let ids = [
+            "moon", "ab", "abc", long.as_str(), longer.as_str(), "Moon", "1moon", "-moon", "moon.kit", "moon..kit", "moon.", "moon-", "m-1.2",
+            "../../x", "..", "C:/x", "c:x", "a/b", "a\\b", "mo on", "m_n", "\u{3a9}moon", "con", "CON", "con.kit", "com1.x", "com0", "lpt9",
+            "lpt10", "nul-x", "aux.", "kit.con",
+        ];
+        for id in ids {
+            let dir = tempfile::tempdir().unwrap();
+            let text = serde_json::json!({"format": 1, "id": id, "version": "1.0.0", "name": "Moon", "summary": "s", "authors": ["a"], "game": {"id": "RMG"}});
+            std::fs::write(dir.path().join("luma.json"), text.to_string()).unwrap();
+            let report = luma_validate::validate(&luma_validate::Input { source: luma_validate::Source::Folder(dir.path()), game: None, installed: &[], platforms: &[], options: None, position: None });
+            let refused = report.findings.iter().any(|f| f.code == 206);
+            assert_eq!(super::id_ok(id), !refused, "{id:?}");
+            assert_eq!(matches!(manifest(dir.path()), Err(BuildError::BadId { .. })), refused, "{id:?}");
+        }
+    }
+
+    /// The platform is recorded by a whole write: luma.json changed, nothing else left in the folder (M-148).
+    #[test]
+    fn a_platform_is_recorded_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("luma.json");
+        std::fs::write(&path, "{\r\n  \"id\": \"m\"\r\n}\r\n").unwrap();
+        assert!(record_platform(dir.path(), "linux-arm64").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\r\n  \"id\": \"m\",\r\n  \"code\": { \"platforms\": [\"linux-arm64\"] }\r\n}\r\n");
+        assert!(!record_platform(dir.path(), "linux-arm64").unwrap(), "there already: not written");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["luma.json"]);
     }
 
     #[test]

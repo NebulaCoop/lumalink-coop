@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The command line in the chosen language: the help of LumaLink and of every command (`LumaLink.Help.*` rows), and
 //! clap's headings and refusals (`LumaLink.Cli.*`). Option names and value names (`--game`, `<FILE>`) are what is
 //! typed, so they stay as they are.
@@ -255,7 +257,9 @@ mod tests {
         text.match_indices(word).any(|(at, _)| {
             let before = text[..at].chars().next_back();
             let after = text[at + word.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+            // An environment variable's name (LUMALINK_TARGET) is one word, not TARGET.
+            let in_word = |c: char| c.is_alphanumeric() || c == '_';
+            !before.is_some_and(in_word) && !after.is_some_and(in_word)
         })
     }
 

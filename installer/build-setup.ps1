@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 keepvaibin
+# SPDX-License-Identifier: GPL-3.0-only
+
 <#
 .SYNOPSIS
 Builds LumaLink-Setup.exe: LumaLink's command line and window, the C compiler mods are built with, and LumaKit, in
@@ -15,6 +18,10 @@ The installed files:
                                         other names (ld.lld.exe, lld-link.exe, ld64.lld.exe) as links
   toolchain\lib\clang\<major>\include   clang's own headers
   lumakit\                              LumaKit's source (Nebula ships it built, as lumakit.luma)
+  targets\<id>\                         the game target -TargetSdk (installer/export-target-sdk.py): the game's
+                                        self-description and SDK headers, which mods are checked, built and packed
+                                        against with no Nebula installed. None of the game: installer/payload.py
+                                        refuses a payload with a program, game module, shader or game files in it
   test\                                 the test kit `lumalink test` runs (the game ships no test parts): Nebula's
                                         runner, its test extension and the game half's source, built from nebula\ by
                                         its tools\test_driver\test_kit.py
@@ -22,20 +29,22 @@ The installed files:
                                         Settings > Add LumaScript to Visual Studio Code installs
   licenses\                             LLVM's licence, the window font's and the Rust crates' (rust-crates.txt,
                                         installer/rust_licenses.py)
-  LICENSE, README.md
+  LICENSE, NOTICE, README.md
 
 Output: <OutputDirectory>\LumaLink-Setup.exe and LumaLink-Setup.exe.sig (LumaLink-Beta-Setup.exe for a beta) on x64,
 LumaLink-Setup-windows-arm64.exe on Windows on ARM (update::package_name), the Windows files a release carries. The release workflow builds the Linux and macOS Setups (installer/build-setup.sh);
 installer/sign-release.ps1 signs them.
 
-Requires Rust (stable, MSVC target), Visual Studio 2022 with the C++ tools, Python 3, LLVM -Llvm installed, and nebula\
-(the Nebula tree at nebula.commit).
+Requires Rust (stable, MSVC target), Visual Studio 2022 with the C++ tools, Python 3, LLVM -Llvm installed, nebula\
+(the Nebula tree at nebula.commit) and -TargetSdk, that release's mod SDK (Nebula-<version>-ModSDK.zip, or its folder).
 The programs keep no build machine's folders (their panic texts name sources as cargo\..., rustup\..., lumalink\...).
 #>
 [CmdletBinding()]
 param(
     [string]$Llvm = 'C:\Program Files\LLVM',
     [string]$OutputDirectory = '',
+    # The Nebula release's mod SDK: Nebula-<version>-ModSDK.zip or its folder (installer/export-target-sdk.py).
+    [Parameter(Mandatory = $true)][string]$TargetSdk,
     # The release key's private half (RSA XML). The default is its usual place; -SigningKey '' builds an unsigned
     # Setup, which updates refuse.
     [string]$SigningKey = (Join-Path $env:USERPROFILE '.nebula-release-key\nebula-release-private.xml')
@@ -92,6 +101,10 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $stage "toolchain\lib\clang\$major") | Out-Null
     Copy-Item -LiteralPath $headers -Destination (Join-Path $stage "toolchain\lib\clang\$major\include") -Recurse
     Copy-Item -LiteralPath (Join-Path $repo 'lumakit') -Destination (Join-Path $stage 'lumakit') -Recurse
+    # LumaKit's source only: its kit schemas (code/lumakit.kit) stay, a library an earlier build left does not.
+    Get-ChildItem -LiteralPath (Join-Path $stage 'lumakit\code') -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'lumakit.kit' } | Remove-Item -Recurse -Force
+    Invoke-Checked python @((Join-Path $installer 'payload.py'), 'stage-target', $TargetSdk, $stage)
     # The test kit; on x64 its extension is built with the C++ library and Windows SDK of Visual Studio's x64
     # environment (the runner drives Windows x64 and Linux x64 only: on ARM the kit is the runner alone).
     $kitScript = Join-Path $nebula 'tools\test_driver\test_kit.py'
@@ -101,8 +114,11 @@ try {
     Invoke-Checked python @((Join-Path $installer 'vsix.py'), (Join-Path $stage 'editors\lumascript.vsix'))
     Copy-Into (Join-Path $installer 'licenses\LLVM.txt') (Join-Path $stage 'licenses\LLVM.txt')
     Copy-Into (Join-Path $repo 'crates\lumalink-gui\assets\MPLUSRounded1c-OFL.txt') (Join-Path $stage 'licenses\M PLUS Rounded 1c.txt')
-    foreach ($name in 'LICENSE', 'README.md') { Copy-Into (Join-Path $repo $name) (Join-Path $stage $name) }
+    foreach ($name in 'LICENSE', 'NOTICE', 'README.md') { Copy-Into (Join-Path $repo $name) (Join-Path $stage $name) }
     Invoke-Checked python @((Join-Path $installer 'rust_licenses.py'), $(if ($arm) { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }), (Join-Path $stage 'licenses\rust-crates.txt'), 'lumalink', 'lumalink-gui', 'lumalink-setup')
+
+    # LumaLink ships the target SDK and never the game.
+    Invoke-Checked python @((Join-Path $installer 'payload.py'), 'check', $stage)
 
     # The Setup, with the staged files packed in (Zstandard 19: a minute or two).
     $env:LUMALINK_SETUP_PAYLOAD = $stage

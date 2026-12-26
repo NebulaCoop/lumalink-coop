@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The parser (language appendix G; `ls_parse.py` was its first executable form and this follows it rule for rule).
 //! An error is said with its place and what was expected; the parser then skips to the end of that statement or item
 //! and goes on, so one run lists every error (9.1).
@@ -142,6 +144,34 @@ impl<'a> Parser<'a> {
 
     fn eof(&self) -> bool {
         self.peek(0).kind == Kind::Eof
+    }
+
+    /// Tokens `from..to` as written: a string whole from the file, the spaces between tokens on a line kept, a line
+    /// break one space; comments left out (the lexer gives none).
+    fn written(&self, from: usize, to: usize) -> String {
+        let mut out = String::new();
+        let mut end: Option<Pos> = None;
+        for t in self.t.get(from..to.min(self.t.len())).unwrap_or_default() {
+            if matches!(t.kind, Kind::Nl | Kind::Eof) {
+                continue;
+            }
+            let piece: String = match &t.string {
+                Some(s) if t.kind == Kind::Str => s.source[s.whole.clone()].iter().collect(),
+                _ => t.text.clone(),
+            };
+            match end {
+                Some(e) if e.line == t.at.line => out.extend(std::iter::repeat_n(' ', t.at.col.saturating_sub(e.col) as usize)),
+                Some(_) => out.push(' '),
+                None => {}
+            }
+            out.push_str(&piece);
+            // Where the token ends: a string may run over lines.
+            end = Some(match piece.rfind('\n') {
+                Some(nl) => Pos { line: t.at.line + piece.matches('\n').count() as u32, col: piece[nl + 1..].chars().count() as u32 + 1 },
+                None => Pos { line: t.at.line, col: t.at.col + piece.chars().count() as u32 },
+            });
+        }
+        out
     }
 
     /// Inside a list that `close` ends: neither at it nor at the end of the file.
@@ -788,7 +818,23 @@ impl<'a> Parser<'a> {
             OnEvent::Option(self.ident("Script.Want.Key")?)
         } else if word(self, "stage") {
             self.take();
-            OnEvent::Stage(self.string()?)
+            // `on stage ready`, `on stage ended`, `on stage "NAME"`.
+            if self.at_word("ready") {
+                self.take();
+                OnEvent::StageReady
+            } else if self.at_word("ended") {
+                self.take();
+                OnEvent::StageEnded
+            } else {
+                OnEvent::Stage(self.string()?)
+            }
+        } else if word(self, "play") {
+            self.take();
+            OnEvent::Play
+        } else if word(self, "player") && self.peek(1).text == "ready" {
+            self.take();
+            self.take();
+            OnEvent::PlayerReady
         } else if self.at_word("draw") && self.peek(1).kind == Kind::Id {
             // `on draw <point>`; `on draw.<event>` is an event of the module draw.
             self.take();
@@ -938,6 +984,12 @@ impl<'a> Parser<'a> {
         } else if self.at("ref") {
             self.take();
             TypeKind::Ref(self.type_args()?)
+        } else if self.at("task") {
+            // A task's handle, as `start` gives it: the keyword names its type.
+            let t = self.take();
+            // Arguments are read so a `task<T>` is refused by its count (TYPE_ARG_COUNT), not as a stray `<`.
+            let args = if self.at("<") { self.type_args()? } else { Vec::new() };
+            TypeKind::Named { parts: vec![Ident { name: t.text, at: t.at }], seps: Vec::new(), quoted: false, args }
         } else {
             let t = self.peek(0).clone();
             let (mut parts, mut seps, quoted) = (Vec::new(), Vec::new(), t.kind == Kind::Game);
@@ -964,6 +1016,11 @@ impl<'a> Parser<'a> {
 
     fn type_args(&mut self) -> R<Vec<Type>> {
         self.expect("<")?;
+        if self.at(">") {
+            // `pending<>`: no type (the resolver says which names take none).
+            self.take();
+            return Ok(Vec::new());
+        }
         let mut out = vec![self.ty()?];
         while self.at(",") {
             self.take();
@@ -1067,7 +1124,7 @@ impl<'a> Parser<'a> {
                 || ["true", "false", "none", "self", "result"].iter().any(|w| next.is(w));
             let fact = if self.at_word("fact") && value_next {
                 self.take();
-                Some(self.expr(false)?)
+                Some(self.fact_name()?)
             } else {
                 None
             };
@@ -1078,7 +1135,9 @@ impl<'a> Parser<'a> {
             StmtKind::Fail(self.expr(false)?)
         } else if self.at("expect") {
             self.take();
-            StmtKind::Expect(self.expr(false)?)
+            let from = self.i;
+            let value = self.expr(false)?;
+            StmtKind::Expect { text: self.written(from, self.i), value }
         } else if self.at("guard") {
             self.take();
             let conds = self.conds()?;
@@ -1193,6 +1252,28 @@ impl<'a> Parser<'a> {
         self.nested(at, |p| p.binary(0, nostruct))
     }
 
+    /// A fact's name (`log fact NAME VALUE`). A name that starts with a text is that text and the terms `+` joins to
+    /// it (`"hits_" + n`), so the value may start with `(`, `[` or `-`: `log fact "odd" (n & 1) != 0` is the fact
+    /// "odd" of `(n & 1) != 0`, never a call of the text. Any other name is one expression (`log fact name_of(k) v`).
+    fn fact_name(&mut self) -> R<Expr> {
+        if self.peek(0).kind != Kind::Str {
+            return self.expr(false);
+        }
+        self.keeping_depth(|p| p.fact_name_here())
+    }
+
+    fn fact_name_here(&mut self) -> R<Expr> {
+        let mut name = self.primary(false)?;
+        while self.peek(0).kind == Kind::Op && self.peek(0).text == "+" {
+            let first = self.take().at;
+            let right = self.unary(false)?;
+            self.wrap_deeper(first)?;
+            let at = name.at;
+            name = Expr { id: self.new_id(), at, kind: ExprKind::Binary { op: BinOp::Add, left: Box::new(name), right: Box::new(right) } };
+        }
+        Ok(name)
+    }
+
     /// The binary operator at the token and its level (G.4), if one is there.
     fn binary_op(&self) -> Option<(usize, &'static str, BinOp)> {
         let t = self.peek(0);
@@ -1285,6 +1366,13 @@ impl<'a> Parser<'a> {
             let e = self.postfix(nostruct)?;
             return Ok(Expr { id: self.new_id(), at, kind: ExprKind::Start(Box::new(e)) });
         }
+        // `optional MR::f(..)`, `optional self.f(..)`: a word here only, before what starts an operand on its line (a
+        // name `optional` is followed by an operator or the line's end).
+        if self.at_word("optional") && (matches!(self.peek(1).kind, Kind::Id | Kind::Game | Kind::Num | Kind::Str) || self.peek(1).is("self")) {
+            self.take();
+            let e = self.nested(at, |p| p.postfix(nostruct))?;
+            return Ok(Expr { id: self.new_id(), at, kind: ExprKind::Optional(Box::new(e)) });
+        }
         let mut e = self.postfix(nostruct)?;
         while self.at("as") {
             let word = self.take().at;
@@ -1333,16 +1421,19 @@ impl<'a> Parser<'a> {
 
     fn postfix_here(&mut self, nostruct: bool) -> R<Expr> {
         let mut e = self.primary(nostruct)?;
+        // Each part of a chain is at its own place (M-121): a call at its callee's (a member's name), an index at its
+        // `[`, a member at its name, an unwrap at its `!`. An error about `.c` in `a(x)\n  .b\n  .c` names `.c`'s line.
         loop {
-            let at = e.at;
+            let here = self.peek(0).at;
             if self.at_any(&["(", "[", ".", "?.", "!"]) {
-                let here = self.peek(0).at;
                 self.wrap_deeper(here)?;
             }
             if self.at("(") {
+                let at = e.at;
                 let args = self.args()?;
                 e = Expr { id: self.new_id(), at, kind: ExprKind::Call { callee: Box::new(e), args } };
             } else if self.at("[") {
+                let at = here;
                 self.take();
                 let index = self.expr(false)?;
                 self.expect("]")?;
@@ -1354,10 +1445,12 @@ impl<'a> Parser<'a> {
                     return Err(self.fail(want("Script.Want.Member")));
                 }
                 let t = self.take();
+                let at = t.at;
                 let name = Ident { name: t.text, at: t.at };
                 let targs = self.maybe_type_args()?;
                 e = Expr { id: self.new_id(), at, kind: ExprKind::Member { base: Box::new(e), name, optional, targs } };
             } else if self.at("!") {
+                let at = here;
                 self.take();
                 e = Expr { id: self.new_id(), at, kind: ExprKind::Unwrap(Box::new(e)) };
             } else {

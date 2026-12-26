@@ -1,15 +1,17 @@
+# SPDX-FileCopyrightText: 2026 keepvaibin
+# SPDX-License-Identifier: GPL-3.0-only
 [workspace]
 members = ["crates/lumalink-core", "crates/lumalink", "crates/lumalink-gui", "crates/lumalink-setup", "crates/lumascript"]
 exclude = ["nebula"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+authors = ["keepvaibin"]
+rust-version = "1.89"
 repository = "https://github.com/keepvaibin/lumalink"
-homepage = "https://github.com/keepvaibin/lumalink"
 keywords = ["nebula", "mods", "riivolution", "texture-pack", "converter"]
 
 [workspace.dependencies]

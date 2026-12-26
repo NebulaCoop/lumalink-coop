@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! `lumalink add`: every part of a mod by command, so no modder writes `luma.json` or places a file by
 //! hand. A part is an entry of `luma.json` (a need, a conflict, the load order, a permission, an option, a layer, an
 //! author, a language's name) or a file at its place (a game file, an asset, a texture, the icon, a picture, a save,
@@ -15,10 +17,11 @@ use std::path::{Path, PathBuf};
 
 /// luma.json's keys in the format's order (docs/modding/format/luma.md, section 4; the validator's TOP_KEYS); any other key keeps its place
 /// after them, and the check names it.
-const ORDER: [&str; 27] = [
+const ORDER: [&str; 33] = [
     "format", "id", "version", "name", "summary", "text", "authors", "license", "links", "icon", "pictures", "game",
     "library", "nebula", "needs", "conflicts", "load", "takes_over", "options", "permissions", "renderer", "layers",
-    "code", "saves", "kit", "build", "pre_standard",
+    "code", "saves", "kit", "build", "pre_standard", "description", "banner", "credits", "categories", "tags",
+    "save_mode",
 ];
 
 /// One part to add.
@@ -56,6 +59,9 @@ pub enum Part {
     Save { from: PathBuf, region: String, why: String },
     /// A LumaScript module, `source/<name>.lum`, empty.
     Script { name: String },
+    /// A patch of a game table (`layers/<layer>/patches/<at>.json`), keyed as the game keys that table, with nothing
+    /// in it yet.
+    Patch { at: String, layer: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,20 +113,21 @@ impl Part {
             Part::Picture { .. } => "picture",
             Part::Save { .. } => "save",
             Part::Script { .. } => "script",
+            Part::Patch { .. } => "patch",
         }
     }
 
     /// The words `add` takes, for its refusal of any other.
-    pub const WORDS: [&'static str; 18] = [
+    pub const WORDS: [&'static str; 19] = [
         "character", "need", "conflict", "after", "before", "takes-over", "author", "text", "permission", "option",
-        "layer", "file", "asset", "texture", "icon", "picture", "save", "script",
+        "layer", "file", "asset", "texture", "icon", "picture", "save", "script", "patch",
     ];
 }
 
 /// What came of an `add`.
 pub enum Added {
     /// Kept: what was done, one line each, and the mod's check after.
-    Done { lines: Vec<String>, report: Report },
+    Done { lines: Vec<String>, report: Box<Report> },
     /// Taken back: the errors the change brought, and nothing of it is left.
     Refused { errors: Vec<Finding> },
 }
@@ -193,7 +200,7 @@ pub fn add(folder: &Path, part: &Part, check: &Inputs) -> Result<Added> {
         undo(&made_files, &made_folders);
         return Ok(Added::Refused { errors });
     }
-    Ok(Added::Done { lines: change.lines, report: after })
+    Ok(Added::Done { lines: change.lines, report: Box::new(after) })
 }
 
 /// Makes `folder` and the folders above it that are missing, noting each made (outermost first).
@@ -420,12 +427,20 @@ fn apply(folder: &Path, part: &Part, c: &mut Change) -> Result<()> {
             let default = match o.kind.as_str() {
                 "number" => match o.default.parse::<f64>() {
                     Ok(x) if x.is_finite() => number(x),
-                    _ => bail!(say!("LumaLink.Add.BadDefault", value = o.default, kind = o.kind)),
+                    _ => bail!(say!("LumaLink.Add.BadDefault.Number", value = o.default)),
                 },
                 "toggle" => match o.default.as_str() {
                     "true" => json!(true),
                     "false" => json!(false),
-                    _ => bail!(say!("LumaLink.Add.BadDefault", value = o.default, kind = o.kind)),
+                    _ => bail!(say!("LumaLink.Add.BadDefault.Toggle", value = o.default)),
+                },
+                // A key's default for each device, written as luma.json has it (MODQA-007):
+                // '{"keyboard": "key:q", "pad": "dpad_up"}', each value a control's name. Text that is no JSON says
+                // why, where (MODQA-048).
+                "key" if o.default.trim_start().starts_with('{') => match serde_json::from_str::<Value>(&o.default) {
+                    Ok(Value::Object(per)) if !per.is_empty() && per.values().all(Value::is_string) => Value::Object(per),
+                    Ok(_) => bail!(say!("LumaLink.Add.BadDefault.Key", value = o.default)),
+                    Err(e) => bail!(say!("LumaLink.Add.BadDefault.KeyJson", value = o.default, why = e)),
                 },
                 "choice" | "text" | "key" => json!(o.default),
                 _ => bail!(say!("LumaLink.Add.BadKind", value = o.kind)),
@@ -559,13 +574,55 @@ fn apply(folder: &Path, part: &Part, c: &mut Change) -> Result<()> {
             check_name(what, name)?;
             c.files.push((folder.join("source").join(format!("{name}.lum")), Vec::new()));
         }
+        Part::Patch { at, layer } => {
+            known_layer(folder, &c.manifest, layer)?;
+            let at = at.trim_start_matches('/');
+            let (patch, key) = empty_patch(at);
+            let target = folder.join("layers").join(layer).join("patches").join(inner_path(&format!("{at}.json"))?);
+            c.files.push((target, serde_json::to_vec_pretty(&Value::Object(patch))?));
+            c.lines.push(say!("LumaLink.Add.Patch", path = at, key = key));
+        }
     }
     Ok(())
+}
+
+/// A patch of the game table at `at` with nothing in it, keyed as the game keys that table (by its columns, or by
+/// place, `#`); and the key in words.
+pub fn empty_patch(at: &str) -> (Map<String, Value>, String) {
+    use nebula_import::cook::table_keys::{rule_for, Key};
+    let keys = match &rule_for(&nebula_import::cook::store::store_path(at)).key {
+        Key::Columns(columns) => columns.clone(),
+        Key::Position => vec!["#".to_string()],
+    };
+    let mut patch = Map::new();
+    patch.insert("patch".into(), Value::from(1));
+    patch.insert("key".into(), Value::from(keys.clone()));
+    patch.insert("set".into(), Value::Array(Vec::new()));
+    (patch, keys.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_is_added_with_the_tables_key() {
+        let (_dir, folder) = new_mod();
+        let Added::Done { lines, .. } = add(&folder, &Part::Patch { at: "/StageData/ObjNameTable/objnametable.tbl".into(), layer: "base".into() }, &Inputs::none()).unwrap() else {
+            panic!("refused")
+        };
+        let written = folder.join("layers/base/patches/StageData/ObjNameTable/objnametable.tbl.json");
+        let patch: Value = serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+        assert_eq!(patch, serde_json::json!({ "patch": 1, "key": ["en_name"], "set": [] }));
+        assert!(lines.iter().any(|l| l.contains("en_name")), "{lines:?}");
+        // A table keyed by place.
+        let (patch, key) = empty_patch("ObjectData/DemoX/DemoX/DemoXAction.bcsv");
+        assert_eq!((Value::Object(patch), key.as_str()), (serde_json::json!({ "patch": 1, "key": ["#"], "set": [] }), "#"));
+        // The same patch again is refused: one is there.
+        assert!(add(&folder, &Part::Patch { at: "StageData/ObjNameTable/objnametable.tbl".into(), layer: "base".into() }, &Inputs::none()).is_err());
+        // A layer the mod lacks is refused.
+        assert!(add(&folder, &Part::Patch { at: "StageData/ObjNameTable/objnametable.tbl".into(), layer: "night".into() }, &Inputs::none()).is_err());
+    }
 
     fn new_mod() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -575,6 +632,18 @@ mod tests {
             crate::jobs::NewMod::Refused(r) => panic!("{:?}", r.findings),
         }
         (dir, folder)
+    }
+
+    /// A mod with id `lumakit` at `version` in `dir`, beside the mod `new_mod` makes.
+    fn kit_beside(dir: &Path, version: &str) {
+        let kit = dir.join("lumakit");
+        match crate::jobs::new_mod(&kit, "lumakit", "LumaKit", "The kit.", &["keepvaibin".to_string()]).unwrap() {
+            crate::jobs::NewMod::Made(_) => {}
+            crate::jobs::NewMod::Refused(r) => panic!("{:?}", r.findings),
+        }
+        let mut m = manifest(&kit);
+        m["version"] = json!(version);
+        std::fs::write(kit.join("luma.json"), manifest_text(m.as_object().unwrap())).unwrap();
     }
 
     fn manifest(folder: &Path) -> Value {
@@ -593,7 +662,10 @@ mod tests {
 
     #[test]
     fn each_manifest_part_is_written_in_the_format_order_and_checked() {
-        let (_dir, folder) = new_mod();
+        let (dir, folder) = new_mod();
+        // The needed kit beside the mod, where the check looks first, so the result does not depend on this machine's
+        // installed game.
+        kit_beside(dir.path(), "1.2.0");
         done(&folder, Part::Need { id: "lumakit".into(), version: ">=1.0.0".into() });
         done(&folder, Part::Need { id: "lumakit".into(), version: ">=1.2.0".into() });
         done(&folder, Part::Conflict { id: "other-flower".into(), why: "Both change the Fire Flower.".into() });
@@ -604,6 +676,12 @@ mod tests {
         done(&folder, Part::Option(o));
         let look = OptionPart { key: "look".into(), kind: "choice".into(), default: "shiny".into(), name: "Look".into(), values: vec!["shiny=Shiny".into(), "matte=Matte".into()], ..Default::default() };
         done(&folder, Part::Option(look));
+        // A key's default per device is kept as the object luma.json has (MODQA-007), not as text.
+        let jump = OptionPart { key: "jump".into(), kind: "key".into(), default: r#"{"keyboard": "key:q", "pad": "dpad_up"}"#.into(), name: "Jump".into(), ..Default::default() };
+        done(&folder, Part::Option(jump));
+        let (_d2, other) = new_mod();
+        let bad = OptionPart { key: "jump".into(), kind: "key".into(), default: r#"{"keyboard": 1}"#.into(), name: "Jump".into(), ..Default::default() };
+        assert!(add(&other, &Part::Option(bad), &Inputs::none()).is_err(), "a value that isn't a control's name");
         let lines = done(&folder, Part::Layer(LayerPart { name: "matte".into(), options: vec!["look=matte".into()], ..Default::default() }));
         assert!(folder.join("layers/matte").is_dir(), "{lines:?}");
         let m = manifest(&folder);
@@ -611,12 +689,35 @@ mod tests {
         assert_eq!(m["load"], json!({ "after": ["lumakit"] }));
         assert_eq!(m["options"][0], json!({ "key": "balls", "kind": "number", "default": 3, "name": "Balls at once", "min": 1, "max": 10, "step": 1 }));
         assert_eq!(m["options"][1]["value_names"], json!({ "shiny": "Shiny", "matte": "Matte" }));
+        assert_eq!(m["options"][2]["default"], json!({ "keyboard": "key:q", "pad": "dpad_up" }));
         // base, the default before, stays first.
         assert_eq!(m["layers"], json!([{ "name": "base" }, { "name": "matte", "when": { "option": { "look": "matte" } } }]));
         let text = std::fs::read_to_string(folder.join("luma.json")).unwrap();
         let at = |k: &str| text.find(&format!("\n  \"{k}\"")).unwrap();
         assert!(at("format") < at("id") && at("authors") < at("needs") && at("needs") < at("conflicts") && at("options") < at("layers"));
         assert_eq!(manifest_text(m.as_object().unwrap()), text);
+    }
+
+    #[test]
+    fn a_default_that_does_not_fit_its_kind_says_what_that_kind_takes() {
+        let (_d, folder) = new_mod();
+        let refused = |kind: &str, default: &str| {
+            let o = OptionPart { key: "k".into(), kind: kind.into(), default: default.into(), name: "K".into(), ..Default::default() };
+            add(&folder, &Part::Option(o), &Inputs::none()).err().expect("refused").to_string()
+        };
+        // Broken JSON for a key: read as JSON, with where it broke (MODQA-048).
+        let broken = r#"{"keyboard":"key:q","pad":"dpad_up""#;
+        let why = serde_json::from_str::<Value>(broken).unwrap_err();
+        assert_eq!(refused("key", broken), say!("LumaLink.Add.BadDefault.KeyJson", value = broken, why = why));
+        assert!(refused("key", broken).contains("line 1 column 35"), "{}", refused("key", broken));
+        assert_eq!(refused("key", r#"{"keyboard": 1}"#), say!("LumaLink.Add.BadDefault.Key", value = r#"{"keyboard": 1}"#));
+        assert_eq!(refused("number", r#"{"keyboard":"key:q"}"#), say!("LumaLink.Add.BadDefault.Number", value = r#"{"keyboard":"key:q"}"#));
+        assert_eq!(refused("toggle", "yes"), say!("LumaLink.Add.BadDefault.Toggle", value = "yes"));
+        // MODQA-048: its example is a control the game names.
+        assert!(refused("key", r#"{"keyboard": 1}"#).contains("(a)") && !refused("key", r#"{"keyboard": 1}"#).contains("jump"));
+        // Each names its own kind's forms only.
+        assert!(!refused("key", broken).contains("toggle") && !refused("number", "x").contains("toggle") && !refused("toggle", "x").contains("number"));
+        assert!(!folder.join("luma.json").exists() || !std::fs::read_to_string(folder.join("luma.json")).unwrap().contains("\"k\""));
     }
 
     #[test]

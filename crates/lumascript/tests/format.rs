@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The one style: formatting every `.lum` of the tree changes no token and a second time changes
 //! nothing; strings and comments stay as written.
 
@@ -101,4 +103,15 @@ fn blank_lines_and_ends() {
     assert_eq!(format("\u{feff}\n\nvar a = 1\n\n\n\nvar b = 2"), "var a = 1\n\nvar b = 2\n");
     // Unbalanced: a closer with no opener closes nothing; what is open stays open to the end.
     assert_eq!(format("}\nfn f() {\nx\n"), "}\nfn f() {\n    x\n");
+}
+
+#[test]
+fn past_the_depth_limit_a_line_stands_at_the_limit() {
+    let depth = lumascript::MAX_DEPTH as usize + 100;
+    let src = format!("on start {{\n{}{}}}\n", "if true {\n".repeat(depth), "}\n".repeat(depth));
+    let out = format(&src);
+    let deepest = out.lines().map(|l| l.len() - l.trim_start().len()).max().unwrap_or(0);
+    assert_eq!(deepest, lumascript::MAX_DEPTH as usize * 4, "no line further in than the limit's indent");
+    assert_eq!(format(&out), out, "formatting again changes nothing");
+    assert_eq!(out.lines().filter(|l| l.trim() == "if true {").count(), depth, "every line kept");
 }

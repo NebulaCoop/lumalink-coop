@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The Wii's instructions as text: what a code patch wrote and what was there, for its report. The
 //! integer, branch, load and store, floating point and paired-single forms a mod writes in practice, in the assembler's
 //! simplified spellings (`li`, `lis`, `mr`, `nop`, `blr`, `slwi`, `beq`); any other word is `.long 0x...`.
@@ -393,13 +395,12 @@ fn known(w: u32, at: u32) -> Option<String> {
 /// its bytes.
 pub fn listing(bytes: &[u8], at: u32) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chunks = bytes.chunks_exact(4);
-    for (k, word) in chunks.by_ref().enumerate() {
+    let (words, rest) = bytes.as_chunks::<4>();
+    for (k, word) in words.iter().enumerate() {
         let here = at.wrapping_add(4 * k as u32);
-        let w = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        let w = u32::from_be_bytes(*word);
         out.push(format!("0x{here:08X}  {}", instruction(w, here)));
     }
-    let rest = chunks.remainder();
     if !rest.is_empty() {
         let here = at.wrapping_add((bytes.len() - rest.len()) as u32);
         let hex: Vec<String> = rest.iter().map(|b| format!("0x{b:02X}")).collect();
@@ -421,7 +422,7 @@ mod tests {
             (0x4E80_0020, 0, "blr"),
             (0x4E80_0421, 0, "bctrl"),
             (0x4D82_0020, 0, "beqlr"),
-            // known_patches.rs: the miss patch's branch into its code at 0x80002330.
+            // A mod's branch from the game's code into its own, in spare memory.
             (0x4BC0_A058, 0x803F_82D8, "b 0x80002330"),
             (0x483A_DFB9, 0x8000_2334, "bl 0x803B02EC"),
             (0x7C08_02A6, 0, "mflr r0"),
@@ -452,5 +453,21 @@ mod tests {
             assert_eq!(instruction(word, at), text, "{word:08X}");
         }
         assert_eq!(listing(&[0x60, 0, 0, 0, 0x4E, 0x80], 0x8000_0100), ["0x80000100  nop", "0x80000104  .byte 0x4E, 0x80"]);
+    }
+
+    /// The words a mod writes are any 32 bits: every primary opcode with every extended opcode and record bit (the low
+    /// 11 bits), under register and field values from none to all, reads as some text and never stops the listing.
+    #[test]
+    fn every_word_reads_as_some_text() {
+        let middles = [0u32, 0x0000_0800, 0x001F_F800, 0x03E0_0000, 0x03FF_F800, 0x0155_5000, 0x02AA_A800, 0x0210_8400];
+        for op in 0..64u32 {
+            for low in 0..0x800u32 {
+                for middle in middles {
+                    let w = (op << 26) | middle | low;
+                    let text = instruction(w, 0x8000_0000);
+                    assert!(!text.is_empty() && !text.starts_with(' '), "{w:08X}: {text:?}");
+                }
+            }
+        }
     }
 }

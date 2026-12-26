@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The back end against a small game: the C it writes for constructs the game itself has too few of to
 //! prove in a run (an enum's bit-field of unsigned storage, a bit-field over 32 bits), and for calls through `?.`
 //!. Each case reads the generated C; the game runs prove the rest.
+
+mod common;
 
 use luma_validate::names::{signature_params, FunctionFacts, Types};
 use lumascript::check::{self, ModFacts, Source};
@@ -27,6 +31,7 @@ const GAME: &str = r#"{
     {"kind": "struct", "name": "Box", "size": 8, "align": 4, "polymorphic": false, "abstract": false, "trivial_copy": true, "trivial_destroy": true, "no_copy": false, "bases": [], "reachable": [], "fields": [
       {"name": "mW", "type": "s32", "offset": 0, "count": 1, "extents": null, "access": "public", "bits": null},
       {"name": "mH", "type": "f32", "offset": 4, "count": 1, "extents": null, "access": "public", "bits": null}]},
+    {"kind": "struct", "name": "TextRuns", "size": 48, "align": 8, "polymorphic": false, "abstract": false, "trivial_copy": true, "trivial_destroy": true, "no_copy": false, "bases": [], "reachable": [], "fields": []},
     {"kind": "struct", "name": "Vec3<f32>", "size": 12, "align": 4, "polymorphic": false, "abstract": false, "trivial_copy": true, "trivial_destroy": true, "no_copy": false, "bases": [], "reachable": [], "fields": [
       {"name": "x", "type": "f32", "offset": 0, "count": 1, "extents": null, "access": "public", "bits": null}, {"name": "y", "type": "f32", "offset": 4, "count": 1, "extents": null, "access": "public", "bits": null}, {"name": "z", "type": "f32", "offset": 8, "count": 1, "extents": null, "access": "public", "bits": null}]},
     {"kind": "alias", "name": "Vec3f", "of": "Vec3<f32>", "record": "Vec3<f32>"},
@@ -51,6 +56,8 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     // Virtuals a mod's class overrides (docs/modding/language/language.md, section 5.5).
     ("Actor::control", "void()", "method"),
     ("Actor::receive", "bool(s32)", "method"),
+    // An override of Actor::control (`every override of`).
+    ("Kuribo::control", "void()", "method"),
     ("MR::stageName", "const char *()", "free"),
     ("MR::isEqualString", "bool(const char *, const char *)", "free"),
     ("MR::useBox", "void(Box)", "free"),
@@ -69,6 +76,10 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     ("MR::pullAt", "bool(const Actor *, Vec3f *, f32 *)", "free"),
     // `text "Key"` reads the mod's merged line through MessageData.
     ("MR::getGameMessageDirect", "const char16_t *(const char *)", "free"),
+    // The game's texts in runs: taken by value and by const reference, given back.
+    ("MR::showPlate", "void(TextRuns)", "free"),
+    ("MR::setMessage", "void(s32, const TextRuns &)", "free"),
+    ("MR::message", "TextRuns(const char *)", "free"),
 ];
 
 /// The parameter marks of the rows that have any; every other row's are all null. `MR::say` and `MR::sayTwo` read their text
@@ -92,11 +103,12 @@ fn game() -> Game {
     let rows: Vec<String> = FUNCTIONS
         .iter()
         .map(|(name, sig, kind)| {
-            let owner = if *kind == "method" { "\"Actor\"" } else { "null" };
+            let owner = if *kind == "method" { format!("\"{}\"", name.split("::").next().unwrap()) } else { "null".to_string() };
+            let overrides = if *name == "Kuribo::control" { r#"[{"name": "Actor::control", "signature": "void()", "row": true}]"# } else { "[]" };
             let konst = sig.ends_with(" const");
             let marks = MARKS.iter().find(|(n, _)| n == name).map_or_else(|| vec!["null"; signature_params(sig).unwrap()].join(", "), |(_, m)| m.to_string());
-            let is_virtual = matches!(*name, "Actor::control" | "Actor::receive");
-            format!(r#"{{"name": "{name}", "signature": "{sig}", "kind": "{kind}", "owner": {owner}, "virtual": {is_virtual}, "pure": false, "const": {konst}, "overrides": [], "marks": [{marks}]}}"#)
+            let is_virtual = matches!(*name, "Actor::control" | "Actor::receive" | "Kuribo::control");
+            format!(r#"{{"name": "{name}", "signature": "{sig}", "kind": "{kind}", "owner": {owner}, "virtual": {is_virtual}, "pure": false, "const": {konst}, "overrides": {overrides}, "marks": [{marks}]}}"#)
         })
         .collect();
     game.facts = Some(FunctionFacts::from_json(format!(r#"{{"functions": [{}]}}"#, rows.join(", ")).as_bytes()).unwrap_or_else(|e| panic!("{e}")));
@@ -106,6 +118,70 @@ fn game() -> Game {
 /// The generated C of one module (`main`), or the back end's S0800 arguments.
 fn build(text: &str) -> Result<String, Vec<String>> {
     build_file(text, "lum/main.c")
+}
+
+/// A phrase in English, as LumaLink shows it (N-4022: S0800 names its construct by a row of LumaLinkText.tsv, in 14
+/// languages): the row's UsEnglish text with the values in its placeholders. A phrase with no row panics.
+fn english(id: &str, values: &[(&'static str, String)]) -> String {
+    const TABLE: &str = include_str!("../../lumalink-core/text/LumaLinkText.tsv");
+    let row = format!("LumaLink.{id}\t");
+    let line = TABLE.lines().find(|l| l.starts_with(&row)).unwrap_or_else(|| panic!("{id}: no row in LumaLinkText.tsv"));
+    let mut text = line.split('\t').nth(1).unwrap().to_string();
+    for (name, value) in values {
+        let hole = format!("{{{name}}}");
+        assert!(text.contains(&hole), "{id}: no {hole} in its row");
+        text = text.replace(&hole, value);
+    }
+    assert!(!text.contains('{'), "{id}: a placeholder without a value: {text}");
+    text
+}
+
+/// N-4022: S0800 names its construct by a phrase, never English text. Every `ny!` in the emitter gives a phrase of
+/// `diag::NOT_YET` with exactly the values it lists, and every phrase listed is given somewhere (LumaLink's own test
+/// holds each to its row in the 14 languages).
+#[test]
+fn every_s0800_phrase_is_listed_with_its_values() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("emit.rs")];
+    for entry in std::fs::read_dir(src.join("emit")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    let listed: std::collections::BTreeMap<&str, Vec<&str>> =
+        lumascript::diag::NOT_YET.iter().map(|(id, names)| (id.strip_prefix("Script.NotYet.").unwrap(), names.to_vec())).collect();
+    let mut given = std::collections::BTreeSet::new();
+    for f in files {
+        // The code alone: a comment may show the macro's form.
+        let text: String = std::fs::read_to_string(&f).unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("ny!(\"") {
+            let call = &rest[at + 5..];
+            // The call up to its closing parenthesis (values may hold calls of their own).
+            let mut depth = 1;
+            let end = call.char_indices().find(|(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            }).map(|(i, _)| i).unwrap_or_else(|| panic!("{}: an unclosed ny!", f.display()));
+            let call = &call[..end];
+            let id = &call[..call.find('"').unwrap()];
+            let mut keys = Vec::new();
+            let mut k = call;
+            while let Some(arrow) = k.find("\" =>") {
+                let open = k[..arrow].rfind('"').unwrap();
+                keys.push(&k[open + 1..arrow]);
+                k = &k[arrow + 4..];
+            }
+            let names = listed.get(id).unwrap_or_else(|| panic!("{}: ny!(\"{id}\") is not in diag::NOT_YET", f.display()));
+            assert_eq!(&keys, names, "{}: ny!(\"{id}\") gives other values than NOT_YET lists", f.display());
+            given.insert(id.to_string());
+            rest = &rest[at + 5 + end..];
+        }
+    }
+    let unused: Vec<_> = listed.keys().filter(|id| !given.contains(**id)).collect();
+    assert!(unused.is_empty(), "listed in NOT_YET, given nowhere: {unused:?}");
 }
 
 /// One generated file of the mod.
@@ -130,7 +206,8 @@ fn build_file(text: &str, file: &str) -> Result<String, Vec<String>> {
                     assert_eq!(d.code, code::BACKEND_NOT_YET);
                     d.args.iter().map(|(_, a)| match a {
                         Arg::Text(t) => t.clone(),
-                        Arg::Phrase(p) => p.to_string(),
+                        Arg::Phrase(p) => english(p, &[]),
+                        Arg::Phrased(p, values) => english(p, values),
                     }).collect::<Vec<_>>().join(" ")
                 })
                 .collect()),
@@ -145,7 +222,7 @@ fn build_file(text: &str, file: &str) -> Result<String, Vec<String>> {
 fn compiles(files: &[(String, String)]) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
-    let Some(sdk) = std::env::var_os("LUMA_SDK") else {
+    let Some(sdk) = common::sdk() else {
         eprintln!("the generated C is not compiled: LUMA_SDK is not set");
         return;
     };
@@ -359,6 +436,45 @@ fn bytes_are_a_counted_block_written_in_place() {
 }
 
 /// K4 (11.1): a task is a frame and a step function; each `wait` parks (step set, frame kept) and resumes at its own
+/// A module keeps a task's handle and a task's pending in variables of its own (`task?`, `pending<>?`,
+/// `pending<int>?`), stops each through them, and the C compiles.
+#[test]
+fn a_module_variable_keeps_a_task_and_a_pending() {
+    let c = build("var t: task? = none
+var p: pending<>? = none
+var q: pending<int>? = none
+
+task tick() {
+    wait 1 frames
+}
+
+task two() -> int {
+    wait 1 frames
+    return 2
+}
+
+on start {
+    t = start tick()
+    p = tick()
+    q = two()
+}
+
+on stop {
+    if let a = t {
+        a.stop()
+    }
+    if let b = p {
+        b.stop()
+    }
+    if let d = q {
+        d.stop()
+    }
+}
+").unwrap();
+    assert!(c.contains("lumart_task"), "the handle is kept as the run time's task:
+{c}");
+}
+
 /// label through the gotos at the top; `start` calls the start function, which takes the handle's address last.
 #[test]
 fn a_task_parks_at_each_wait_and_resumes_at_its_label() {
@@ -423,16 +539,95 @@ fn c_functions_cross_both_ways() {
     assert!(c.contains("c_len(lumart_text_p(t") && c.contains("lumart_bytes_p(t"), "{c}");
     assert!(c.contains("(uint8_t)(c_odd(t"), "{c}");
     assert!(c.contains("int32_t twice(const char* p0, uint64_t p0_len, int32_t p1) {"), "{c}");
+    // Script code on the game thread only: a call from another thread is S0901 and zero (M-140).
+    assert!(c.contains("if (!lumart_on_game_thread(") && c.contains("\"twice\")) { return 0; }"), "{c}");
     assert!(c.contains("lumart_text_make(&a0, p0, p0_len,") && c.contains("(void)lm_main__twice(a0, p1, &r);") && c.contains("lm_rel_lumart_text(&a0);"), "{c}");
     assert!(c.contains("if (lm_main__twice("), "the script calls its own function:\n{c}");
 }
 
-/// C gets a copy, so a `var` parameter on either side would lose its write-back without a word: refused.
+/// N-4023: vectors, `quat`, `mat34`, `color`, a `c struct` and `ref<C>` cross to C by value both ways. A `c struct` is
+/// the C struct of its name as written, in lm_exports.h with lumart.h's value types and a getter per handle type,
+/// which the mod's C and C++ include; a field that cannot cross (text) is refused at the field.
 #[test]
-fn a_c_var_parameter_is_refused() {
-    let said = build("extern c fn bump(var n: i32)\n\non start {\n    var n = 1\n    bump(var n)\n}\n").unwrap_err();
+fn vectors_c_structs_and_handles_cross_to_c() {
+    let src = "c struct Ball {\n    pos: vec3\n    n: i32\n    lit: bool\n    tint: color\n}\nc struct Pair {\n    a: Ball\n    b: Ball\n    who: ref<Actor>\n}\n\nextern c fn c_move(b: Ball, by: vec3, h: ref<Actor>) -> Ball\nextern c fn c_turn(m: mat34, q: quat, w: vec4) -> vec2\nextern c fn c_pair(p: Pair) -> color\n\nexport c fn ball_up(b: Ball, at: vec2) -> Ball {\n    var c = b\n    c.n += 1\n    c.pos.y += at.x\n    return c\n}\nexport c fn keep(h: ref<Actor>) -> ref<Actor> {\n    return h\n}\n\nfn flip(var x: bool) {\n    x = not x\n}\n\non start {\n    guard let a = MR::actor() else { return }\n    var b = Ball { pos: vec3(), n: 1, lit: true, tint: color() }\n    flip(var b.lit)\n    let m = c_move(b, vec3(), ref(a))\n    let t = c_turn(mat34(), quat(), vec4())\n    let k = c_pair(Pair { a: m, b: b, who: keep(ref(a)) })\n    log \"{m.n} {t} {k}\"\n}\n";
+    let x = build_file(src, "lum/lm_exports.h").unwrap();
+    assert!(x.contains("#include \"lumart.h\""), "{x}");
+    assert!(x.contains("typedef struct Ball {\n    lm_vec3 pos;\n    int32_t n;\n    bool lit;\n    lm_color tint;\n} Ball;"), "{x}");
+    assert!(x.contains("typedef struct Pair {\n    Ball a;\n    Ball b;\n    lumart_ref who;\n} Pair;"), "{x}");
+    assert!(x.find("} Ball;") < x.find("} Pair;"), "Ball before the struct holding it:\n{x}");
+    assert!(x.contains("static inline void* lm_ref_get_Actor(lumart_ref r) {"), "{x}");
+    assert!(x.contains("Ball ball_up(Ball p0, lm_vec2 p1);") && x.contains("lumart_ref keep(lumart_ref p0);"), "{x}");
+    let h = build_file(src, "lum/lm.h").unwrap();
+    assert!(h.contains("Ball c_move(Ball p0, lm_vec3 p1, lumart_ref p2);"), "{h}");
+    assert!(h.contains("lm_vec2 c_turn(lm_mat34 p0, lm_quat p1, lm_vec4 p2);") && h.contains("lm_color c_pair(Pair p0);"), "{h}");
+    assert!(h.find("#include \"lm_exports.h\"") < h.find("Ball c_move("), "the types before the prototypes:\n{h}");
+    assert!(!h.contains("typedef struct Ball"), "one definition, lm_exports.h's:\n{h}");
+    let c = build(src).unwrap();
+    assert!(c.contains("Ball ball_up(Ball p0, lm_vec2 p1) {") && c.contains("\"ball_up\")) { return (Ball){0}; }"), "{c}");
+    assert!(c.contains("    Ball r = (Ball){0};"), "{c}");
+    // The mod's own C and C++ see the same types, the getter and the exports.
+    let Some(sdk) = common::sdk() else { return };
+    let (module, _) = lumascript::parse_module(src);
+    let sources = [Source { path: "main".into(), module }, lumascript::check::std_source()];
+    let game = game();
+    let files = lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        emit::emit("small", &sources, &checked, &game).map(|o| o.files).unwrap_or_default()
+    })
+    .unwrap();
+    let clang = std::env::var_os("LUMA_CLANG").unwrap_or_else(|| "C:/Program Files/LLVM/bin/clang.exe".into());
+    let dir = std::env::temp_dir().join(format!("lumascript-n4023-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    for (rel, text) in &files {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    let own = "#include \"lm_exports.h\"\n\nBall c_move(Ball b, lm_vec3 by, lumart_ref h) {\n    b.pos.x += by.x;\n    b.lit = lm_ref_get_Actor(h) != 0;\n    b = ball_up(b, (lm_vec2){1.0f, 2.0f});\n    return b;\n}\nlm_vec2 c_turn(lm_mat34 m, lm_quat q, lm_vec4 w) {\n    lm_vec2 r = {m.m[0][0] + q.w, w.z};\n    return r;\n}\nlm_color c_pair(Pair p) {\n    lumart_ref k = keep(p.who);\n    lm_color c = p.a.tint;\n    c.a = lm_ref_get_Actor(k) != 0 ? 1.0f : 0.0f;\n    return c;\n}\n";
+    std::fs::write(dir.join("source/own.c"), own).unwrap();
+    std::fs::write(dir.join("source/own.cpp"), "#include \"lm_exports.h\"\n\nextern \"C\" int own_cpp(Ball b, lumart_ref h) {\n    Pair p{};\n    p.a = ball_up(b, lm_vec2{0.0f, 1.0f});\n    p.who = keep(h);\n    return p.a.n + (lm_ref_get_Actor(p.who) != nullptr) + (b.lit ? 1 : 0);\n}\n").unwrap();
+    for (file, lang) in [("source/own.c", "-std=c17"), ("source/own.cpp", "-std=c++20"), ("lum/main.c", "-std=c17")] {
+        let out = std::process::Command::new(&clang)
+            .current_dir(&dir)
+            .arg("--target=x86_64-pc-windows-msvc")
+            .args(emit::C_FLAGS.iter().filter(|f| !f.starts_with("-std=")))
+            .arg(lang)
+            .arg("-Werror")
+            .arg("-I").arg(dir.join("lum")).arg("-I").arg(&sdk).arg("-I").arg(dir.join("source"))
+            .arg("-fsyntax-only").arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{file}:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // A field that would carry the script's counted text into C is refused, at the field.
+    let said = build("c struct Named {\n    n: i32\n    name: text\n}\n\non start {\n    let s = Named { n: 1, name: \"x\" }\n    log \"{s.n}\"\n}\n").unwrap_err();
+    assert!(said.contains(&"a c struct field of type text".to_string()), "{said:?}");
+}
+
+/// A `var` parameter of a number, vector or bool crosses as a pointer to the place: an extern writes the script's
+/// variable, an export the C's (a bool through one of the script's own, written back; a null pointer runs nothing).
+/// A list of such values crosses as (pointer, length): an extern reads the list's own storage, an export's is copied
+/// into a list of the script's own; bytes into an export likewise. A `var` text has no C form: refused.
+#[test]
+fn lists_and_var_places_cross_to_c() {
+    let src = "extern c fn grow(var n: i32, var lamp: bool, var at: vec3)\nextern c fn total(xs: list<i32>, lit: list<bool>, at: list<vec3>) -> i32\nexport c fn back(xs: list<i32>, b: bytes, var out: i32, var flag: bool, fs: list<bool>) -> i32 {\n    out = xs.len() as i32 + b.len() as i32 + fs.len() as i32\n    flag = not flag\n    return xs[0]\n}\n\non start {\n    var n = 4\n    var lamp = false\n    var at = vec3()\n    grow(var n, var lamp, var at)\n    log \"{total([1, 2], [true], [at])} {n} {lamp}\"\n}\n";
+    let h = build_file(src, "lum/lm.h").unwrap();
+    assert!(h.contains("void grow(int32_t* p0, _Bool* p1, lm_vec3* p2);"), "{h}");
+    assert!(h.contains("int32_t total(const int32_t* p0, uint64_t p0_len, const _Bool* p1, uint64_t p1_len, const lm_vec3* p2, uint64_t p2_len);"), "{h}");
+    let x = build_file(src, "lum/lm_exports.h").unwrap();
+    assert!(x.contains("int32_t back(const int32_t* p0, uint64_t p0_len, const uint8_t* p1, uint64_t p1_len, int32_t* p2, _Bool* p3, const _Bool* p4, uint64_t p4_len);"), "{x}");
+    let c = build(src).unwrap();
+    assert!(c.contains("grow(&l") && c.contains(", (_Bool*)&l"), "the places' addresses:\n{c}");
+    assert!(c.contains("(const int32_t*)lumart_list_at(t") && c.contains("(const lm_vec3*)lumart_list_at(t"), "the lists' storage:\n{c}");
+    assert!(c.contains("if (lumart_list_push(&a0, ") && c.contains("uint8_t e = (uint8_t)(p4[k] != 0);"), "each element copied:\n{c}");
+    assert!(c.contains("lumart_bytes_from(&a1, p1, p1 != 0 ? p1_len : 0, "), "{c}");
+    assert!(c.contains("    if (p2 == 0) { lm_rel_lumart_list(&a0); lm_rel_lumart_bytes(&a1); return 0; }"), "a null place runs nothing:\n{c}");
+    assert!(c.contains("    *p3 = v3 != 0;") && c.contains("    lm_rel_lumart_list(&a4);"), "{c}");
+    let said = build("extern c fn name(var t: text)\n\non start {\n    var t = \"a\"\n    name(var t)\n}\n").unwrap_err();
     assert!(said.contains(&"an extern C function's var parameter".to_string()), "{said:?}");
-    let said = build("export c fn bump(var n: i32) {\n    n += 1\n}\n").unwrap_err();
+    let said = build("export c fn name(var t: text) {\n    t = \"b\"\n}\n").unwrap_err();
     assert!(said.contains(&"an exported C function's var parameter".to_string()), "{said:?}");
 }
 
@@ -541,6 +736,18 @@ fn nullable_kept_and_void_pointers_go_as_null() {
     assert_eq!(c.matches("->invoke(").count(), 3, "MR::actor, keepBox, calcHost:\n{c}");
 }
 
+/// A `T?` where the self-description says the game takes null (M-118): a `text?` to a nullable `const char *` and an
+/// `f32?` to a nullable marked `const f32 *` go as they are, null for none, the value (its copy) otherwise; no `if let`
+/// and no second call for the none case.
+#[test]
+fn a_value_that_may_be_none_goes_to_a_parameter_that_takes_null() {
+    let c = build("on start {\n    let o: text? = MR::stageName()\n    MR::sayTwo(1, o, \"k\")\n    var s: f32? = none\n    if MR::stageName() != none {\n        s = 2.0\n    }\n    MR::scaleBy(s)\n}\n").unwrap();
+    assert_eq!(c.matches("->invoke(").count(), 4, "stageName twice, sayTwo, scaleBy:\n{c}");
+    // scaleBy's place: null unless s holds a value, then its copy's address.
+    assert!(c.contains(".some) {"), "{c}");
+    assert!(c.matches(" = (void*)&").count() >= 1, "{c}");
+}
+
 /// Text made for one use (docs/modding/language/language.md, section 6.4, docs/modding/language/compiled-form.md, section 7.2): a log line, an interpolated text before its copy, and a parameter
 /// marks `in` are written in the scratch and given back right after; the function gives back to its own mark on its
 /// way out (a script error between). A literal goes as its static bytes; an unmarked parameter still gets a kept copy.
@@ -575,7 +782,7 @@ fn a_class_is_defined_at_start_with_its_overrides() {
         "lm_d = (lm_main__Walker_d*)luma_rt_core->class_data(luma_rt_self, call->args[0], lm_main__Walker_n);",
         "lm_d->steps",
         "*lm_proceeded = 1;",
-        "= *lm_ret;",
+        "= (*lm_ret);",
         "luma_rt_core->define_class(luma_rt_self, &def);",
         "{\"Actor::control\", \"void()\", lm_main__Walker__control_ov, 0},",
         "\"Walker\", \"Actor\", \"Actor\", \"Kuribo\"",
@@ -589,7 +796,33 @@ fn a_class_is_defined_at_start_with_its_overrides() {
     // A field of another object is read through class_data; what the back end cannot write yet is named.
     let other = build("class W : Actor {\n    var n = 0\n    override fn control() {\n        let w = self\n        n = w.n + 2\n    }\n}\n").unwrap();
     assert!(other.contains("luma_rt_core->class_data(luma_rt_self, t") && other.contains("lm_d->n = "), "{other}");
-    assert_eq!(build("class W : Actor {\n    fn f() { }\n}\n").unwrap_err(), vec!["a class's own fn".to_string()]);
+    // A class's own function with no `self` is a plain function of the mod's, called by the class's name.
+    let c = build("class W : Actor {\n    fn f() -> i32 { return 2 }\n    override fn control() {\n        log \"{W.f()}\"\n    }\n}\n").unwrap();
+    assert!(c.contains("int32_t lm_main__W__f_fn(int32_t* lm_ret) {") && c.contains("lm_main__W__f_fn(&t"), "{c}");
+}
+
+/// A class's own functions (`fn f(self)`): a C function of the mod with `self` the object, its fields through
+/// `class_data`, a game field named alone read through the object; called as `obj.f()`, `self.f()` or `f()` in the
+/// class's body. A hook written in a class runs its body for the class's own objects only (`is_a` of `this`); any other
+/// object passes as if the hook were not there: a before does not skip, a wrap proceeds.
+#[test]
+fn a_classs_own_functions_and_hooks_run_on_its_objects() {
+    let src = "class W : Actor {\n    var hits = 0\n    fn bump(self, by: i32) -> i32 {\n        hits += by\n        return self.hits + mCount\n    }\n    fn twice(self) -> i32 {\n        bump(1)\n        return self.bump(2)\n    }\n    hook before Actor::kill() {\n        hits += twice()\n    }\n    wrap Actor::control() {\n        hits += 1\n        proceed()\n    }\n}\nfn poke(w: W) -> i32 { return w.bump(5) }\n";
+    let c = build(src).unwrap();
+    for want in [
+        "int32_t lm_main__W__bump_fn(void* lm_self, int32_t ",
+        "lm_d = (lm_main__W_d*)luma_rt_core->class_data(luma_rt_self, lm_self, lm_main__W_n);",
+        "(char*)lm_self + ",
+        "lm_main__W__bump_fn(lm_self, ",
+        "lm_main__W__twice_fn(call->args[0], ",
+        "int32_t lm_hook_0(LumaCall* call, uint8_t* lm_skip) {\n    if (!luma_rt_core->is_a(call->args[0], lm_main__W_n)) {\n        return 0;\n    }\n    return lm_hook_0_of(call, lm_skip);\n}",
+        "    if (!luma_rt_core->is_a(call->args[0], lm_main__W_n)) {\n        *lm_proceeded = 1;\n        return lm_next(call);\n    }\n    return lm_hook_1_of(call, lm_proceeded, lm_next);",
+        "lm_d = (lm_main__W_d*)luma_rt_core->class_data(luma_rt_self, call->args[0], lm_main__W_n);",
+    ] {
+        assert!(c.contains(want), "no {want:?} in:\n{c}");
+    }
+    let poke = &c[c.find("int32_t lm_main__poke(").expect("poke")..];
+    assert!(poke.contains("lm_main__W__bump_fn(t"), "{poke}");
 }
 
 /// A class's state machine (docs/modding/language/language.md, section 11.2): kept in the class's data, run from `control` (an override the back
@@ -693,12 +926,18 @@ fn a_library_exports_and_a_caller_calls_through_kind_6() {
     assert!(lumi.contains(&format!("pub fn give(g: Gives, times: i32 = 1) -> i32  // {}", sig("kit.one.give"))), "{lumi}");
     assert!(lumi.contains(&format!("pub fn size(b: bytes) -> i32  // {}", sig("kit.one.size"))), "{lumi}");
     let mod_c = &lib_files.iter().find(|(p, _)| p == "lum/mod.c").unwrap().1;
-    assert!(mod_c.contains("lm_exports, 6, 0};"), "{mod_c}");
+    // Every library gives a stopped dependent's function values back (M-136), with or without `on mods.stopped`.
+    assert!(mod_c.contains("lm_exports, 6, lm_dependent_gone};"), "{mod_c}");
     let exports_c = &lib_files.iter().find(|(p, _)| p == "lum/exports.c").unwrap().1;
     // A text row made before the game's messages exist stays a row across the call (the host test reads it later).
     assert!(exports_c.contains("lumart_text_cross(&a1, p1, lm_file, lm_line)"), "{exports_c}");
     assert!(exports_c.contains("p0_n < sizeof a0 ? p0_n : sizeof a0"), "{exports_c}");
-    assert!(exports_c.contains("if (p0_case >= 2u)") && exports_c.contains("__builtin_memcpy(&a0.u.Lives, p0, sizeof a0.u.Lives)"), "{exports_c}");
+    // M-135: a case is read no further than the caller's case ends; a result other than a plain value is written no
+    // further than the caller's value (attack_of's Attack?).
+    assert!(exports_c.contains("if (p0_case >= 2u)") && exports_c.contains("__builtin_memcpy(&a0.u.Lives, p0, p0_n < sizeof a0.u.Lives ? p0_n : sizeof a0.u.Lives)"), "{exports_c}");
+    let attack = &exports_c[exports_c.find("__attack_of(const LumaMod* lm_caller").unwrap_or_else(|| panic!("{exports_c}"))..];
+    let attack = &attack[..attack.find("\n}\n").unwrap()];
+    assert!(attack.contains("uint32_t lm_out_n, ") && attack.contains("__builtin_memcpy(lm_out, &lm_val, lm_out_n < sizeof lm_val ? lm_out_n : sizeof lm_val);"), "{attack}");
     // Deep: a list copied into the library's memory with its own lm_in_<n>; a text result copied by the caller's.
     assert!(exports_c.contains("if (p0_n != (uint32_t)sizeof a0)") && exports_c.contains("(&a1, p1, lm_file, lm_line, lm_peer) != 0) goto lm_done;"), "{exports_c}");
     // The caller's copy function reads handles through the library's own table.
@@ -707,7 +946,7 @@ fn a_library_exports_and_a_caller_calls_through_kind_6() {
 
     // The caller, from the interface alone.
     let modules = lumascript::lumi::read(&lumi).unwrap_or_else(|e| panic!("{e:?}\n{lumi}"));
-    let libraries = [check::Library { id: "libmod".into(), modules }];
+    let libraries = [check::Library { id: "libmod".into(), modules, ..Default::default() }];
     let call_text = "use libmod.kit.one\n\non start {\n    let n = one.give(one.Gives.Coins(3))\n    let a = one.attack_of(1)\n    let s = one.area(one.Size { w: 2.0, h: 3.0 }, \"box\")\n    let k = one.all([1, 2])\n    let t = one.label(one.Size { w: 2.0, h: 3.0 }, [\"a\", \"b\"])\n    let z = one.size(\"ab\".bytes())\n    log \"{n} {s} {a == one.Attack.Spin} {k} {t} {z}\"\n}\n";
     let (module, d) = lumascript::parse_module(call_text);
     assert!(d.is_empty(), "{d:?}");
@@ -729,9 +968,13 @@ fn a_library_exports_and_a_caller_calls_through_kind_6() {
         assert_eq!(*s, sig(n.strip_prefix("libmod/").unwrap()), "{n}");
     }
     let main = &files.iter().find(|(p, _)| p == "lum/main.c").unwrap().1;
+    // The caller gives its struct's size as the end of its fields, its case's as the end of the case it holds, and
+    // its result's size (M-135, M-138).
+    assert!(main.contains("(uint32_t)(__builtin_offsetof(") && main.contains(", h) + sizeof(((const "), "{main}");
+    assert!(main.contains(".tag == 0u ? (uint32_t)(__builtin_offsetof(") && main.contains(" - __builtin_offsetof("), "{main}");
     assert!(main.contains("(lumart_caller.mod != 0 ? lumart_caller.mod : luma_rt_self), (lumart_caller.mod != 0 ? lumart_caller.file : \"main.lum\"), (lumart_caller.mod != 0 ? lumart_caller.line : 4u), "), "the first caller and its place pass through an export:
 {main}");
-    assert!(main.contains(".tag, (const void*)&"), "{main}");
+    assert!(main.contains(".tag, (t") && main.contains(" : 0u)), (const void*)&"), "the case, its size, its fields:\n{main}");
     assert!(main.contains("(uint32_t)sizeof "), "{main}");
     // `times` left out: the caller fills in the literal 1.
     assert!(main.contains("((int32_t)(1))"), "{main}");
@@ -739,6 +982,45 @@ fn a_library_exports_and_a_caller_calls_through_kind_6() {
     assert!(main.contains("int32_t (*)(void*, const void*, const char*, uint32_t, const void*)") && main.contains(", lm_in_"), "{main}");
     assert!(main.contains("(const void*)lumart_ref_get"), "{main}");
 
+}
+
+/// A service is imported at the lowest minor that has the functions the mod calls, not the SDK's newest (M-116): with
+/// `close` added in ui 1.2 (its comment's `1.2.`), a mod that never calls it asks 1.0 and loads on a game with ui 1.0;
+/// one that calls it asks 1.2.
+#[test]
+fn a_service_is_imported_at_the_minor_of_the_newest_function_called() {
+    let dir = format!("{}/tests/data/svc", env!("CARGO_MANIFEST_DIR"));
+    let ui = std::fs::read_to_string(format!("{dir}/luma_ui.h")).unwrap();
+    let close = "/* 1.0. Game thread. The screen is no longer drawn;";
+    assert!(ui.contains(close) && ui.contains("#define LUMA_UI_MINOR 0u"));
+    let ui = ui.replace(close, "/* 1.2. Game thread. The screen is no longer drawn;").replace("#define LUMA_UI_MINOR 0u", "#define LUMA_UI_MINOR 2u");
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("luma_services.h".to_string(), std::fs::read_to_string(format!("{dir}/luma_services.h")).unwrap());
+    headers.insert("luma_ui.h".to_string(), ui);
+    let (services, errors) = lumascript::svc::Services::of_sdk(&headers);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(services.faces["ui"].version, "1.2");
+    assert_eq!((services.faces["ui"].since("open"), services.faces["ui"].since("close")), (0, 2));
+    let mut game = game();
+    game.services = services;
+    let imports_of = |body: &str| {
+        let text = format!("use svc.ui\n\non frame {{\n    if let s = ui.open(\"Hud\", ui.Layer.Pause) {{\n{body}    }}\n}}\n");
+        let (module, d) = lumascript::parse_module(&text);
+        assert!(d.is_empty(), "{d:?}");
+        let sources = [Source { path: "main".into(), module }];
+        lumascript::on_compiler_stack(|| {
+            let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+            let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+            assert!(errors.is_empty(), "the checker refuses: {errors:?}");
+            let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|d| panic!("{d:?}"));
+            out.files.iter().find(|(p, _)| p == "lum/imports.c").map(|(_, c)| c.clone()).unwrap()
+        })
+        .unwrap()
+    };
+    let without = imports_of("        ui.show(s, true)\n");
+    assert!(without.contains("LUMA_SERVICE(lm_svc_0, \"ui\", \"1.0\")"), "{without}");
+    let with = imports_of("        ui.close(s)\n");
+    assert!(with.contains("LUMA_SERVICE(lm_svc_0, \"ui\", \"1.2\")"), "{with}");
 }
 
 /// Service calls (docs/modding/language/language.md): `ui` read from its header (tests/data/svc/luma_ui.h). The table is a kind 5 import with its header included; a `text` goes as `const char*`
@@ -803,6 +1085,13 @@ fn a_library_knows_its_caller_and_hears_it_go() {
     let main = build(text).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(main.contains("lumart_caller.mod != 0 ? lumart_caller.mod : luma_rt_self"), "{main}");
     assert!(main.contains("(uint64_t lm_gone)"), "{main}");
+    // M-022: an export called off the game thread is the caller's script error (901) before it touches anything.
+    let all = build_file(text, "lum/exports.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let wrapper = &all[all.find("int32_t lmx_").unwrap_or_else(|| panic!("no export wrapper:\n{all}"))..];
+    let check = wrapper.find("!luma_rt_core->game_thread()").unwrap_or_else(|| panic!("no thread check:\n{wrapper}"));
+    let enter = wrapper.find("lumart_as_enter(").unwrap();
+    assert!(check < enter, "the thread is checked before the call is entered:\n{wrapper}");
+    assert!(wrapper.contains("lm_caller != 0 ? lm_caller : luma_rt_self, lm_file, lm_line, 901,"), "{wrapper}");
 }
 
 /// Language 5.4: function values. A closure where a value goes is a counted block with copies of the locals it reads
@@ -865,7 +1154,7 @@ fn a_library_task_gives_its_caller_a_pending() {
     assert!(lumi.contains(&format!("pub task pick(wares: list<Ware>) -> Ware?  // {sig}")), "{lumi}");
     assert!(exports_c.contains("lm_out->ops = &lumart_pending_own;"), "{exports_c}");
     let modules = lumascript::lumi::read(&lumi).unwrap_or_else(|e| panic!("{e:?}\n{lumi}"));
-    let libraries = [check::Library { id: "libmod".into(), modules }];
+    let libraries = [check::Library { id: "libmod".into(), modules, ..Default::default() }];
     let call_text = "use libmod.shop\n\non start {\n    let w = wait shop.pick([shop.Ware { name: \"Mushroom\", price: 10 }])\n    if let x = w {\n        log \"{x.name}\"\n    }\n}\n";
     let (module, d) = lumascript::parse_module(call_text);
     assert!(d.is_empty(), "{d:?}");
@@ -908,7 +1197,7 @@ fn a_result_less_task_gives_a_pending_of_nothing() {
     assert!(lib_c.contains("lumart_task_done(lm_f, "), "{lib_c}");
     assert_eq!(lib_c.matches("lumart_task_watch(").count(), 3, "{lib_c}");
     let modules = lumascript::lumi::read(&lumi).unwrap_or_else(|e| panic!("{e:?}\n{lumi}"));
-    let libraries = [check::Library { id: "libmod".into(), modules }];
+    let libraries = [check::Library { id: "libmod".into(), modules, ..Default::default() }];
     let call_text = "use libmod.kit\n\non start {\n    kit.message(\"Hi\")\n}\n\ntask t() {\n    wait kit.message(\"Bye\")\n}\n";
     let (module, d) = lumascript::parse_module(call_text);
     assert!(d.is_empty(), "{d:?}");
@@ -1153,7 +1442,10 @@ fn requests_with_a_closure_or_waited() {
             "lumart_task_new(sizeof(lm_rqf_",
             "&lumart_pending_own}",
             "== LUMA_PENDING || ",
-            "lumart_fn_keep(",
+            // A request's closure: a count for its one event, given back after it or when refused (M-137).
+            "lm_ret_lumart_fn(&",
+            "lm_rel_lumart_fn(&lm_k); }",
+            "    lm_rel_lumart_fn(&f);",
         ] {
             assert!(main.contains(want), "{want} in\n{main}");
         }
@@ -1392,6 +1684,86 @@ on start {
         ] {
             assert!(main.contains(want), "{want} in\n{main}");
         }
+        let mut files = out.files.clone();
+        for f in &names[1..] {
+            files.push((format!("lum/{f}"), headers[*f].clone()));
+        }
+        compiles(&files);
+    })
+    .unwrap();
+}
+
+/// The streams and the picture the docs once listed as S0800 (services/mods.md, services/system.md), against the 2.0
+/// headers (data/svc/c8): watch_mods's FORGOTTEN gives the forgotten mod's id "as STOPPED's", so both kinds hold text
+/// and `mods.Event` has one C type; system.clipboard's take_image is a status that fills width x height x 4 bytes
+/// sized from the event's `width << 32 | height`, with a closure and waited.
+#[test]
+fn watched_mods_and_the_clipboards_picture_are_written() {
+    let dir = format!("{}/tests/data/svc/c8", env!("CARGO_MANIFEST_DIR"));
+    let names = ["luma_services.h", "luma_mods.h", "luma_system.h"];
+    let mut headers = std::collections::BTreeMap::new();
+    for f in names {
+        headers.insert(f.to_string(), std::fs::read_to_string(format!("{dir}/{f}")).unwrap());
+    }
+    let (services, errors) = lumascript::svc::Services::of_sdk(&headers);
+    assert!(errors.is_empty(), "{errors:?}");
+    let text = r#"use svc.mods
+use svc.system.clipboard as cb
+
+var last: text = ""
+var pixels: int = 0
+
+fn heard(e: mods.Event) {
+    match e {
+        mods.Event.Option(value) => log "option {value}"
+        mods.Event.Stopped(data) => { last = data }
+        mods.Event.Forgotten(data) => { last = "forgot {data}" }
+    }
+}
+
+fn pasted(e: cb.ImageEvent) {
+    if e.status == none {
+        pixels = e.data.len()
+        log "{e.value >> 32} x {e.value & 0xFFFFFFFF}"
+    }
+}
+
+task paste() {
+    if let p = wait cb.get_image() {
+        pixels = p.len()
+    }
+}
+
+on start {
+    mods.watch_options(heard)
+    mods.watch_mods(heard)
+    let r = cb.get_image(pasted)
+    start paste()
+    log "{r == none}"
+}
+"#;
+    let (module, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let sources = [Source { path: "main".into(), module }];
+    let mut game = game();
+    game.services = services;
+    lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+        assert!(errors.is_empty(), "the checker refuses: {errors:?}");
+        let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|d| panic!("{d:?}"));
+        let main = out.files.iter().find(|(p, _)| p == "lum/main.c").map(|(_, c)| c.clone()).unwrap();
+        for want in [
+            "->watch_options(luma_rt_self, (",
+            "->watch_mods(luma_rt_self, (",
+            "->get_image(luma_rt_self, ",
+            "w > 8192u || h > 8192u",
+            "->take_image(luma_rt_self, ev->handle, (uint8_t*)lumart_bytes_p(b), want)",
+        ] {
+            assert!(main.contains(want), "{want} in\n{main}");
+        }
+        // FORGOTTEN's id is text, as STOPPED's: both cases make it with lumart_text_make.
+        assert_eq!(main.matches("lumart_text_make(&r->data, (const char*)(ev->data), ev->data_size, file, line)").count(), 2, "{main}");
         let mut files = out.files.clone();
         for f in &names[1..] {
             files.push((format!("lum/{f}"), headers[*f].clone()));
@@ -1754,7 +2126,7 @@ fn a_library_struct_gives_its_functions_and_made_defaults() {
     let sig = |n: &str| exports.iter().find(|(e, _)| e == n).unwrap().1.clone();
 
     let modules = lumascript::lumi::read(&lumi).unwrap_or_else(|e| panic!("{e:?}\n{lumi}"));
-    let libraries = [check::Library { id: "libmod".into(), modules }];
+    let libraries = [check::Library { id: "libmod".into(), modules, ..Default::default() }];
     let call_text = "use libmod.kit.one\n\non start {\n    let s = one.Shot { power: 3 }\n    let f = s.on_hit\n    log \"{s.scaled(2)} {f(1)} {s.tags.len()}\"\n}\n";
     let (module, d) = lumascript::parse_module(call_text);
     assert!(d.is_empty(), "{d:?}");
@@ -1887,18 +2259,10 @@ fn options_load_draw_and_layers_are_the_mods() {
     assert!(omodc.contains(&format!("if ({slot} != 0 && {slot}->at(mod, (LumaDrawPoint)4, lm_draw_4, 0) != 0) return 1;")), "{omodc}");
     assert!(omodc.contains(&format!("if ({slot} != 0) (void){slot}->at(luma_rt_self, (LumaDrawPoint)4, 0, 0);")), "{omodc}");
     assert!(!modc.contains("!= 0 && lm_svc_"), "a needed draw is called as before:\n{modc}");
-    // luma.h with the `layers` field (D's line) over the SDK's until the SDK has it.
+    // Compiled against the SDK's luma.h, whose LumaModInfo has the `layers` field (D's line).
     let mut files = files.clone();
     for f in ["luma_mods.h", "luma_input.h", "luma_draw.h"] {
         files.push((format!("lum/{f}"), headers[f].clone()));
-    }
-    if let Some(sdk) = std::env::var_os("LUMA_SDK") {
-        let luma_h = std::fs::read_to_string(std::path::Path::new(&sdk).join("luma.h")).unwrap();
-        if !luma_h.contains("(*layers)(") {
-            let gone = "void (*dependent_gone)(const LumaMod* dependent);";
-            assert!(luma_h.contains(gone));
-            files.push(("lum/luma.h".into(), luma_h.replace(gone, &format!("{gone} int64_t (*layers)(const LumaCore* core, const LumaMod* mod, char* buf, uint64_t size);"))));
-        }
     }
     compiles(&files);
 
@@ -1906,6 +2270,8 @@ fn options_load_draw_and_layers_are_the_mods() {
     assert_eq!(run("on draw draw.Point.Overlay { }\n"), Err(vec![code::NO_MEMBER]));
     assert_eq!(run("on draw seen { }\n\nvar seen: f32 = 0.0\n"), Err(vec![code::TYPE_MISMATCH]));
     assert_eq!(run("on layers -> list<int> {\n    return []\n}\n"), Err(vec![code::TYPE_MISMATCH]));
+    // A mod has one layers handler: the kernel asks it once.
+    assert_eq!(run("on layers -> list<text> {\n    return []\n}\non layers -> list<text> {\n    return [\"xmas\"]\n}\n"), Err(vec![code::ON_TWICE]));
 }
 
 /// `on stage "<name>"` (section 10): run on the stage's first PLAY frame after a load once its opening is over (the
@@ -1925,6 +2291,79 @@ fn on_stage_runs_once_the_stage_is_ready() {
     let ready = c.find("if (lm_starting == 0 && lm_opening == 0) {").unwrap();
     assert!(c[ready..].contains("lm_stage_loaded = 0;"), "{c}");
     assert!(!c[..ready].contains("lm_stage_loaded = 0;"), "{c}");
+}
+
+/// `on stage ready`, `on player ready`, `on stage ended` and `on play` (Nebula's docs/plan/M2-NEEDS-PROOF.md): each
+/// run by the frame handler when its set holds (lumart_holds, LumaCore.holds): a ready stage once its opening is over,
+/// its player once, its end once (a BOOT or LOADING frame, or `stage` no longer holding), play each PLAY frame the
+/// player holds. `on stage "<name>"` is ready the same way.
+#[test]
+fn the_stage_handlers_run_when_their_set_holds() {
+    let src = "on stage ready {
+    log \"ready\"
+}
+on player ready {
+    log \"player\"
+}
+on stage ended {
+    log \"ended\"
+}
+on play {
+    log \"play\"
+}
+on stage \"EggStarGalaxy\" {
+    log \"egg\"
+}
+";
+    let c = build_file(src, "lum/mod.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let at = |want: &str| c.find(want).unwrap_or_else(|| panic!("no {want:?} in:
+{c}"));
+    // The end first, so a stage that ends and is ready again in one pass runs both in order.
+    let ended = at("if (lm_stage_on && (now->state == LUMA_TIME_BOOT || now->state == LUMA_TIME_LOADING || lumart_holds(\"stage\") == 0)) {");
+    let ended_call = at("(void)lm_on_stage_ended_0_0();");
+    let ready = at("} else if (now->state == LUMA_TIME_PLAY && lm_stage_loaded && lumart_holds(\"stage\") != 0) {");
+    let opening = at("if (lm_starting == 0 && lm_opening == 0) {");
+    let egg = at("lm_stage_is(lm_stage, \"EggStarGalaxy\")");
+    let ready_call = at("(void)lm_on_stage_ready_0_0();");
+    let player = at("if (lm_stage_on && !lm_player_on && now->state == LUMA_TIME_PLAY && lumart_holds(\"player\") != 0) {");
+    let player_call = at("(void)lm_on_player_ready_0_0();");
+    let play = at("if (now->state == LUMA_TIME_PLAY && lumart_holds(\"player\") != 0) {");
+    let play_call = at("(void)lm_on_play_0_0();");
+    assert!(ended < ended_call && ended_call < ready && ready < opening && opening < egg && egg < ready_call, "{c}");
+    assert!(ready_call < player && player < player_call && player_call < play && play < play_call, "{c}");
+    assert!(c[opening..ready_call].contains("lm_stage_on = 1;"), "{c}");
+    assert!(c[ended..ended_call].contains("lm_stage_on = 0;") && c[player..player_call].contains("lm_player_on = 1;"), "{c}");
+    // `on play` alone needs no stage state.
+    let c = build_file("on play {
+    log \"play\"
+}
+", "lum/mod.c").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(c.contains("lumart_holds(\"player\") != 0") && !c.contains("lm_stage_on"), "{c}");
+}
+
+/// `can(F)` (part g): LumaCore.can_call of each of F's rows, through lumart_can_call.
+#[test]
+fn can_asks_the_kernel_for_each_row() {
+    let c = build("on frame {
+    if can(MR::actor) {
+        log \"yes\"
+    }
+}
+").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(c.contains("((uint8_t)(lumart_can_call(lm_fn_"), "{c}");
+    let imports = build_file("on frame {
+    log can(MR::actor)
+}
+", "lum/imports.c").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(imports.contains("\"MR::actor\""), "{imports}");
+    // `holds("SET")`: LumaCore.holds, 1 only (a kernel without it says -1).
+    let c = build("on frame {
+    if holds(\"player\") {
+        log \"yes\"
+    }
+}
+").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(c.contains("((uint8_t)(lumart_holds(\"player\") == 1))"), "{c}");
 }
 
 /// docs/modding/language/objects.md: a member the facts mark virtual, called on an object, runs the object's own class's function (import
@@ -2062,7 +2501,7 @@ fn the_record_carries_the_runtime_layout_when_the_sdk_has_it() {
             assert_eq!(record.contains(&want), with, "{record}");
             let mut files = out.files.clone();
             if with {
-                if let Some(sdk) = std::env::var_os("LUMA_SDK") {
+                if let Some(sdk) = common::sdk() {
                     let real = std::fs::read_to_string(std::path::Path::new(&sdk).join("luma.h")).unwrap();
                     assert!(real.contains("} LumaModInfo;"));
                     // The SDK's own LumaModInfo, given the field only when it has none yet.
@@ -2087,7 +2526,7 @@ fn the_record_carries_the_runtime_layout_when_the_sdk_has_it() {
 /// and nothing is called through null.
 #[test]
 fn game_text_and_message_rows_run() {
-    let Some(sdk) = std::env::var_os("LUMA_SDK") else {
+    let Some(sdk) = common::sdk() else {
         eprintln!("lumart is not run: LUMA_SDK is not set");
         return;
     };
@@ -2143,17 +2582,35 @@ const LumaCore* luma_rt_core = &core;
 const LumaMod* luma_rt_self = 0;
 static void show(lumart_text t) { printf("%.*s\n", (int)lumart_text_n(t), lumart_text_p(t)); }
 /* The game's messages as the runtime finds them: the holder's message holder and its game data, both null until the
-   game has read its message files; one message, "Mod_Hi". */
+   game has read its message files; one message, "Mod_Hi", as runs (TextRuns): the fake's runs point at the words
+   LumaCore.runs_text writes for them, and none (no runs) is a missing message. */
 static const uint16_t hello[] = { 'H', 'e', 'l', 'l', 'o', ' ', 0x1A, 0x0508, 0, 0, 0 };
+static const char hello_text[] = "Hello [player]";
+static uint64_t runs_text(const void* runs, char* out, uint64_t room) {
+    const char* w = (const char*)((const lumart_runs*)runs)->runs;
+    const uint64_t n = w != 0 ? strlen(w) : 0;
+    if (room != 0) {
+        const uint64_t c = n < room ? n : room - 1;
+        memcpy(out, w != 0 ? w : "", (size_t)c);
+        out[c] = 0;
+    }
+    return n;
+}
 static struct { void* messages; } holder;
 static struct { void* data; } messages;
 static int data;
 static void holder_of(void** args, void* result) { (void)args; *(void**)result = &holder; }
 static void message_of(void** args, void* result) {
     const char* k = *(const char* const*)args[1];
-    *(const uint16_t**)result = strcmp(k, "Mod_Hi") == 0 ? hello : 0;
+    lumart_runs r;
+    memset(&r, 0, sizeof(r));
+    if (strcmp(k, "Mod_Hi") == 0) {
+        r.runs = hello_text;
+        r.run_num = 1;
+    }
+    memcpy(result, &r, sizeof(r));
 }
-static const LumaFunction message_fn = { "MR::getGameMessageDirect", "const char16_t *(const char *)", message_of, 0 };
+static const LumaFunction message_fn = { "MR::getGameMessageDirect", "TextRuns(const char *)", message_of, 0 };
 static const LumaFunction holder_fn = { "MR::getGameSystemObjHolder", "GameSystemObjHolder *()", holder_of, 0 };
 static const LumaFunction* function(const char* name, const char* signature) {
     (void)signature;
@@ -2168,8 +2625,9 @@ static int32_t field(const char* c, const char* name, const char* type) {
     return -1;
 }
 int main(void) {
+    core.size = sizeof(core);
     core.alloc = a; core.free = f; core.report = rep; core.log = lg; core.game_thread = gt;
-    core.function = function; core.field = field;
+    core.function = function; core.field = field; core.runs_text = runs_text;
     const uint16_t s[] = { 'H', 'i', ' ', '[', 0x1A, 0x0108, 0, 30, 0x1A, 0x0506, 0, 0x1A, 0x0306, 7, 0xD83D, 0xDE00, 0xD800,
                            0x1A, 0x0508, 0, 0, '!', 0 };
     const uint16_t m[] = { '{', 'r', 'o', 'w', '}', ' ', '(', 'y', 'o', 'u', ')', ' ', '{', 'r', 'o', 'w', '}', '{', 'x', 0 };
@@ -2249,7 +2707,7 @@ int main(void) {
 /// as a value beside the text.
 #[test]
 fn an_out_buffer_with_a_32_bit_size_and_length_gives_text() {
-    let Some(sdk) = std::env::var_os("LUMA_SDK") else {
+    let Some(sdk) = common::sdk() else {
         eprintln!("skipped: LUMA_SDK is not set (the SDK's luma_input.h)");
         return;
     };
@@ -2297,6 +2755,45 @@ fn peek(r: input.Request) {
     .unwrap();
 }
 
+/// M-001: a function value's entry (`lm_fe_<n>`, the one another mod calls it by) is one per C type in the whole mod,
+/// defined once with external linkage: two modules making values of one type both reach it (LumaKit has many; each
+/// module is its own C file).
+#[test]
+fn a_function_value_entry_is_one_for_every_module() {
+    let text = "var kept: list<fn(i32) -> i32> = []\non start {\n    kept.push(fn(x: i32) -> i32 { return x + 1 })\n    log \"{kept.len()}\"\n}\n";
+    let (one, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let (two, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let sources = [Source { path: "one".into(), module: one }, Source { path: "two".into(), module: two }, lumascript::check::std_source()];
+    let game = game();
+    let files = lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|e| panic!("{e:?}"));
+        compiles(&out.files);
+        out.files
+    })
+    .unwrap();
+    let mut used = std::collections::BTreeSet::new();
+    for (path, c) in &files {
+        for (i, _) in c.match_indices("lm_fe_") {
+            let n: String = c[i + 6..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            used.insert(format!("lm_fe_{n}"));
+        }
+        assert!(!c.contains("static uint64_t lm_fe_"), "an entry other modules cannot reach, in {path}:\n{c}");
+    }
+    assert!(!used.is_empty(), "no function value entry was made");
+    for name in &used {
+        let head = format!("uint64_t {name}(uint64_t s, uint64_t a, uint64_t o, uint64_t u) {{");
+        let defined: Vec<&str> = files.iter().filter(|(_, c)| c.contains(&head)).map(|(p, _)| p.as_str()).collect();
+        assert_eq!(defined.len(), 1, "{name} is defined in {defined:?}");
+    }
+    let made: Vec<&str> = files.iter().filter(|(_, c)| c.contains("lm_fe_0")).map(|(p, _)| p.as_str()).collect();
+    assert!(made.contains(&"lum/one.c") && made.contains(&"lum/two.c"), "both modules' values use the one entry: {made:?}");
+}
+
 /// `keep(value)` hands the value as json to LumaCore's keep, refused over 1 MiB; `kept<T>()` reads LumaCore's kept
 /// bytes with T's reader, none when nothing was kept, and a log line when the bytes are not a T.
 #[test]
@@ -2317,7 +2814,573 @@ on stop {
     assert!(c.contains("lumart_jr_init(&"), "the kept bytes are read as json:
 {c}");
     assert!(c.contains("lumart_log(\"kept: the kept value is not a Saved; none\")"), "{c}");
-    assert!(c.contains("<= 1048576u && luma_rt_core->keep(luma_rt_self, lumart_text_p(t"), "keep hands over the json:
+    assert!(c.contains("> 1048576u) {") && c.contains(" = luma_rt_core->keep(luma_rt_self, lumart_text_p(t"), "keep hands over the json:
 {c}");
     assert!(c.contains("lumart_log(\"keep: the value was not kept"), "{c}");
+}
+
+/// The built-in value types' defaults (M-122): `vec3()` zero, `quat()` no turn, `color()` opaque black, `mat34()` the
+/// identity, as a mod struct's `T()` gives its defaults.
+#[test]
+fn a_value_type_with_no_arguments_is_its_default() {
+    let c = build("on start {\n    let v = vec3()\n    let w = vec2()\n    let q = quat()\n    let k = color()\n    let m = mat34()\n    log \"{v} {w} {q} {k} {m}\"\n}\n").unwrap();
+    assert!(c.contains("(lm_vec3){0}") && c.contains("(lm_vec2){0}"), "{c}");
+    assert!(c.contains("(lm_quat){0.0f, 0.0f, 0.0f, 1.0f}") && c.contains("(lm_color){0.0f, 0.0f, 0.0f, 1.0f}"), "{c}");
+    assert!(c.contains("(lm_mat34){{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}}}"), "{c}");
+}
+
+/// `clamp(v, lo, hi)` with lo above hi is a wrong call (S0914), not lo for every value below hi (M-131).
+#[test]
+fn clamp_with_its_bounds_the_wrong_way_round_is_a_wrong_call() {
+    let c = build("on start {\n    let lo = 5\n    let hi = 1\n    let x = clamp(3, lo, hi)\n    log \"{x}\"\n}\n").unwrap();
+    assert!(c.contains("lumart_wrong_call(") && c.contains("\"clamp\", \"lo\", \"more than hi\", \"at most hi\""), "{c}");
+}
+
+/// As json a game enum's value is always a string, its number in quotes when the enum does not name it, so a map
+/// keyed by a game enum is JSON (M-130); json.decode reads the number back.
+#[test]
+fn a_game_enum_value_with_no_name_is_a_quoted_number_in_json() {
+    let c = build("on start {\n    let m: map<Mode, i32> = {}\n    let t = json.encode(m)\n    let back = json.decode<map<Mode, i32>>(t)\n    log \"{t} {back == none}\"\n}\n").unwrap();
+    assert!(c.contains("{ lumart_sb_str(&") && c.contains("\"\\\"\"); lumart_sb_i64(&"), "the number quoted:\n{c}");
+    assert!(c.contains("lumart_text_parse_i64("), "read back from its number:\n{c}");
+}
+
+/// `keep(v)` names why a value was not kept (M-139): over 1 MiB, off the game thread, or no memory in the game.
+#[test]
+fn keep_names_why_a_value_was_not_kept() {
+    let c = build("on stop {\n    let ok = keep(3)\n    log \"{ok}\"\n}\n").unwrap();
+    for why in ["(more than 1 MiB as json)", "(not on the game thread)", "(no memory in the game)"] {
+        assert!(c.contains(why), "no {why}:\n{c}");
+    }
+}
+
+/// A hook's text result crosses as a game call's does: `skip "x"` and `skip t` hand the game a kept copy of the
+/// characters, never the runtime's block (M-126); `result` and an after's `-> r` of a `const char *` or
+/// `const char16_t *` function are `text?`, a new text of the characters (M-127). The C compiles.
+#[test]
+fn a_hooks_text_result_is_characters_both_ways() {
+    let src = "var n = 0\nhook before MR::stageName() {\n    n += 1\n    if n > 2 { skip \"x{n}\" }\n    skip \"lit\"\n}\nhook after MR::stageName() -> r {\n    let back = result ?? \"none\"\n    let shown = r ?? \"\"\n    log \"{shown} {back}\"\n}\nhook before MR::getGameMessageDirect(key) {\n    skip \"m\"\n}\nhook after MR::getGameMessageDirect(key) -> r {\n    let shown = r ?? \"\"\n    log \"{shown}\"\n}\n";
+    let c = build(src).unwrap();
+    // Each skip a kept copy of the characters: two of the char function's, one UTF-16 of the char16 function's.
+    assert_eq!(c.matches("\"result\", \"result\");").count(), 3, "{c}");
+    assert_eq!(c.matches("lumart_text_keep16(").count(), 1, "{c}");
+    assert!(!c.contains("LUMA_RESULT(call, void*) = t"), "no block handed over as it is:\n{c}");
+    // `key` named and never read: no copy of its characters on each call, nothing written back (M-128).
+    assert!(!c.contains("lm_tw1") && !c.contains("\"MR::getGameMessageDirect\", \"key\")"), "{c}");
+    assert!(c.matches("lumart_text_from_game(&").count() >= 2, "result and r read as text:\n{c}");
+    assert!(c.contains("lumart_text_from_game16(&"), "{c}");
+}
+
+/// The game's runs (`TextRuns`, by value or `const TextRuns &`) are the script's `text`: a text given where the game
+/// takes runs is made into runs by the kernel (lumart_text_runs, LumaCore.text_runs), runs the game gives are read
+/// as a new text (lumart_text_from_runs), and a hook's runs result takes a text. The C compiles.
+#[test]
+fn the_games_runs_are_text_both_ways() {
+    let src = "on start {\n    MR::showPlate(\"Plate\")\n    let m = MR::message(\"Key\")\n    MR::setMessage(1, \"{m}!\")\n}\nhook after MR::message(key) -> r {\n    if key == \"Mine\" {\n        result = \"mine, not {r}\"\n    }\n}\n";
+    let c = build(src).unwrap();
+    // Two arguments and the result: each a text made into runs, nothing kept by the script.
+    assert_eq!(c.matches("lumart_text_runs(").count(), 3, "{c}");
+    assert!(c.contains("&LUMA_RESULT(call, lumart_runs), "), "the result written in the game's place:\n{c}");
+    // The call's result and the after's `r`, each read as text.
+    assert_eq!(c.matches("lumart_text_from_runs(&").count(), 2, "{c}");
+    // The one kept text is MR::message's own `const char *`: the runs keep none in the script.
+    assert_eq!(c.matches("lumart_text_keep(").count(), 1, "{c}");
+    assert!(c.contains("\"MR::message\", \"1\");"), "{c}");
+}
+
+/// A task an `on stop` starts is stopped inside the mod's stop, after the handlers: its way-out (script code) never
+/// runs in lumart_end, after luma_finish (M-134).
+#[test]
+fn a_task_started_by_on_stop_ends_inside_stop() {
+    let m = build_file("task bye() {\n    defer log \"bye\"\n    wait 1 frames\n}\n\non stop {\n    bye()\n}\n", "lum/mod.c").unwrap();
+    let stop = &m[m.find("static void lm_stop(").expect("lm_stop")..];
+    let stop = &stop[..stop.find("\n}\n").unwrap()];
+    let handler = stop.find("();\n").expect("the on stop call");
+    assert!(stop[handler..].contains("lumart_tasks_stop_all();"), "{stop}");
+}
+
+/// A class's first values that need code (a container, a text made, `vec3()`) are written by `<class>_first`, which
+/// `made` runs on the game thread only (M-018); a constant is written on any thread. After a `base.f()` that destroyed
+/// the object, self's fields are none (S0906), never the freed data: the class's `gone` marks the base call's watch
+/// (M-133). The C compiles.
+#[test]
+fn a_class_writes_coded_first_values_and_watches_its_base_calls() {
+    let src = "class Walker : Actor made by Actor replaces Kuribo {\n    var steps = 0\n    var names: list<text> = [\"a\", \"b{2 + 1}\"]\n    var at = vec3()\n    override fn control() {\n        base.control()\n        steps += 1\n    }\n}\n";
+    let c = build(src).unwrap();
+    assert!(c.contains("static int32_t lm_main__Walker_first(lm_main__Walker_d* d)"), "{c}");
+    assert!(c.contains("if (luma_rt_core->game_thread()) (void)lm_main__Walker_first(d);"), "{c}");
+    assert!(c.contains("lumart_base_watch lm_w = {(void*)lm_d, 0, lumart_base_top};") && c.contains("if (lm_w.gone) lm_d = 0;"), "{c}");
+    assert!(c.contains("lumart_class_gone(data);"), "{c}");
+    let after = &c[c.find("if (lm_w.gone) lm_d = 0;").unwrap()..];
+    assert!(after.contains("lm_d == 0 && lumart_raise("), "the field after the base call checked:\n{c}");
+}
+
+/// `hook ... every override of` (M-125): the body is written once and added on the virtual's row and on each
+/// override's row the self-description lists, so a call of Kuribo's own control runs it too.
+#[test]
+fn a_hook_on_every_override_is_on_each_row() {
+    let src = "var n = 0\nhook before every override of Actor::control() {\n    n += 1\n}\n";
+    let c = build_file(src, "lum/mod.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let main = build(src).unwrap();
+    assert_eq!(main.matches("int32_t lm_hook_0(LumaCall* call, uint8_t* lm_skip) {").count(), 1, "{main}");
+    let all = format!("{c}\n{main}");
+    assert!(all.contains("\"Actor::control\"") && all.contains("\"Kuribo::control\""), "a row each:\n{all}");
+}
+
+/// An `extern c fn` whose header declares the function otherwise is the C compiler's "conflicting types" at the
+/// script's line, not at a line of the generated lm.h (M-124): the prototype is written at the `extern c fn` line.
+#[test]
+fn an_extern_that_disagrees_with_its_header_is_said_at_the_script_line() {
+    let src = "use c \"odd.h\"\n\nextern c fn c_odd(x: i32) -> bool\n\non start {\n    let o = c_odd(3)\n    log \"{o}\"\n}\n";
+    let (module, _) = lumascript::parse_module(src);
+    let sources = [Source { path: "main".into(), module }, lumascript::check::std_source()];
+    let game = game();
+    let headers = vec!["odd.h".to_string()];
+    let files = lumascript::on_compiler_stack(|| {
+        let mut facts = ModFacts::of_game(&game);
+        facts.c_headers = &headers;
+        let checked = check::check(&sources, &[], facts);
+        emit::emit("small", &sources, &checked, &game).map(|o| o.files).unwrap_or_default()
+    })
+    .unwrap();
+    let h = files.iter().find(|(p, _)| p == "lum/lm.h").map(|(_, c)| c.clone()).unwrap_or_default();
+    assert!(h.contains("#line 3 \"main.lum\"\n_Bool c_odd(int32_t p0);\n#line "), "{h}");
+    let Some(sdk) = common::sdk() else { return };
+    let clang = std::env::var_os("LUMA_CLANG").unwrap_or_else(|| "C:/Program Files/LLVM/bin/clang.exe".into());
+    let dir = std::env::temp_dir().join(format!("lumascript-m124-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    for (rel, text) in &files {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    std::fs::write(dir.join("source/odd.h"), "int c_odd(int x, int y);\n").unwrap();
+    let out = std::process::Command::new(&clang)
+        .current_dir(&dir)
+        .arg("--target=x86_64-pc-windows-msvc")
+        .args(emit::C_FLAGS)
+        .arg("-I").arg(dir.join("lum")).arg("-I").arg(&sdk).arg("-I").arg(dir.join("source"))
+        .arg("-fsyntax-only").arg("lum/main.c")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("main.lum:3:") && said.contains("conflicting types for 'c_odd'"), "{said}");
+}
+
+/// A class of many machines, a `go` into each from an override of the class and from the machine's own `update`, and many
+/// writes of module `var`s: checked and built in time that grows with it, not with its square (N-4044: each `go`
+/// looked through every item of every module for the class's machines, in the checker and in the back end, and each
+/// write of a module value through every name of its module).
+#[test]
+fn machines_and_module_writes_stay_linear() {
+    let game = game();
+    let source = |n: usize| {
+        let mut src = String::from("class Ball : Actor {\n    var hits = 0\n    override fn control() {\n");
+        for i in 0..n {
+            src.push_str(&format!("        if hits == {i} {{ go M{i}.B }}\n"));
+        }
+        src.push_str("    }\n}\n");
+        for i in 0..n {
+            src.push_str(&format!("states M{i} for Ball {{\n    state A {{\n        update {{ go B }}\n    }}\n    state B {{\n        stop\n    }}\n    start A\n}}\nvar v{i} = 0\n"));
+        }
+        src.push_str("on start {\n");
+        for i in 0..n {
+            src.push_str(&format!("    v{i} = {i}\n"));
+        }
+        src.push_str("}\n");
+        let (module, parsed) = lumascript::parse_module(&src);
+        assert!(parsed.is_empty(), "{parsed:?}");
+        [Source { path: "main".into(), module }, lumascript::check::std_source()]
+    };
+    // Each size's fastest of three, the two sizes in turn in each round: one build timed alone can be slowed several
+    // times over by the other tests running beside it, and load that comes later falls on both sizes, not the larger.
+    let sizes = [source(400), source(1_600)];
+    let mut took = [std::time::Duration::MAX; 2];
+    for _ in 0..3 {
+        for (k, sources) in sizes.iter().enumerate() {
+            let start = std::time::Instant::now();
+            let built = lumascript::on_compiler_stack(|| {
+                let checked = check::check(sources, &[], ModFacts::of_game(&game));
+                let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).take(3).collect();
+                assert!(errors.is_empty(), "{errors:?}");
+                emit::emit("machines", sources, &checked, &game).map(|_| ()).map_err(|d| format!("{:?}", &d[..d.len().min(3)]))
+            })
+            .unwrap();
+            took[k] = took[k].min(start.elapsed());
+            assert_eq!(built, Ok(()));
+        }
+    }
+    eprintln!("400: {:?}, 1600: {:?}", took[0], took[1]);
+    // Four times the module: linear is about four times the time; a square, sixteen.
+    assert!(took[1] < took[0] * 8, "{took:?}");
+}
+
+
+/// Structs `S0` to `S{n}`, each holding the next (`twice`: in two fields), the last an `int`; `f` compares one and
+/// writes it as json.
+fn struct_chain(n: usize, twice: bool) -> String {
+    let mut src = String::new();
+    for i in 0..n {
+        let next = i + 1;
+        if twice {
+            src.push_str(&format!("struct S{i} {{\n    a: S{next}\n    b: S{next}\n}}\n"));
+        } else {
+            src.push_str(&format!("struct S{i} {{\n    a: S{next}\n}}\n"));
+        }
+    }
+    src.push_str(&format!("struct S{n} {{\n    x: int\n}}\n"));
+    src.push_str("fn f(s: S0) -> bool {\n    log json.encode(s)\n    return s == s\n}\n");
+    src
+}
+
+/// The checker's errors of `src` (codes and lines) and, when there are none, the size of the C written for it.
+fn chain_built(src: &str) -> Result<usize, Vec<(u16, u32)>> {
+    let game = game();
+    let (module, parsed) = lumascript::parse_module(src);
+    assert!(parsed.is_empty(), "{parsed:?}");
+    let sources = [Source { path: "main".into(), module }, lumascript::check::std_source()];
+    lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).map(|(_, d)| (d.code, d.at.line)).collect();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let out = emit::emit("chain", &sources, &checked, &game).unwrap_or_else(|d| panic!("{:?}", &d[..d.len().min(3)]));
+        Ok(out.files.iter().map(|(_, c)| c.len()).sum())
+    })
+    .unwrap()
+}
+
+/// N-4050: `==` on a struct holding another twice is one C function per struct, each calling the next; written in
+/// place, the comparison of the held struct was written twice in its holder's, 2 to the depth times (depth 20: 107 MB
+/// of C in 4 seconds).
+#[test]
+fn structs_held_twice_compare_by_one_function() {
+    let mut took = Vec::new();
+    let mut size = Vec::new();
+    // The fastest of three builds at each depth: one build's time is also whatever else the machine was doing then
+    // (the whole workspace's tests run beside this one).
+    for n in [5usize, 20] {
+        let src = struct_chain(n, true);
+        let mut fastest = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let built = chain_built(&src).unwrap();
+            fastest = fastest.min(start.elapsed());
+            if size.len() < took.len() + 1 {
+                size.push(built);
+            }
+        }
+        took.push(fastest);
+    }
+    eprintln!("5: {:?} {} bytes, 20: {:?} {} bytes", took[0], size[0], took[1], size[1]);
+    assert!(took[1] < took[0] * 8, "{took:?}");
+    assert!(size[1] < size[0] * 2, "{size:?}");
+    let c = build(&struct_chain(3, true)).unwrap();
+    assert!(c.contains("lm_eq_"), "{c}");
+    // A struct that does not compare (a function field), reached through a list's descriptor while its own
+    // function was being written: the descriptor's call has a body, and nothing compares it.
+    let held = "struct X {\n    more: list<X>\n    f: fn()\n}\nstruct T {\n    x: X\n}\non start {\n    var ts: list<T> = []\n    ts.push(T { x: X { more: [], f: fn() { } } })\n    log \"{ts.len()}\"\n}\n";
+    let h = build_file(held, "lum/lm.h").unwrap();
+    assert!(h.contains("(void)a;"), "{h}");
+}
+
+/// N-4051: structs nest through their fields as deep as anything written (MAX_DEPTH, S0022): a chain of 510 is 512
+/// deep and builds; one more is refused once, at the struct that starts it; 100 000 is refused, never a crash (it
+/// overflowed the compiler's stack in the back end at 5 000). Structs that reach each other through lists count the
+/// sum of their depths.
+#[test]
+fn struct_chains_are_held_to_the_depth_limit() {
+    assert!(chain_built(&struct_chain(510, false)).is_ok());
+    assert_eq!(chain_built(&struct_chain(511, false)), Err(vec![(code::TOO_DEEP, 1)]));
+    assert_eq!(chain_built(&struct_chain(100_000, false)), Err(vec![(code::TOO_DEEP, 1)]));
+    // A ring of 600 through lists, held by `Top`: said once, at `Top`.
+    let mut ring = String::from("struct Top {\n    r: R0\n}\n");
+    for i in 0..600 {
+        ring.push_str(&format!("struct R{i} {{\n    next: list<R{}>\n}}\n", (i + 1) % 600));
+    }
+    assert_eq!(chain_built(&ring), Err(vec![(code::TOO_DEEP, 1)]));
+}
+
+/// A list method given a function value that is not a closure written in the call (`xs.map(f)`, a fn of the mod's, a
+/// closure kept in a local): worked out once, called for each item through its C function or, another mod's, through
+/// LumaCore.call_mod.
+#[test]
+fn a_list_method_takes_any_function_value() {
+    let c = build("fn double(x: i32) -> i32 { return x * 2 }\nfn big(x: i32) -> bool { return x > 2 }\nfn after(a: i32, b: i32) -> bool { return a > b }\n\non start {\n    var xs = [1, 2, 3]\n    let f = double\n    let k = 2\n    let near = fn(x: i32) -> bool { return x == k }\n    xs.sort_by(after)\n    log \"{xs.map(f)} {xs.filter(big)} {xs.any(near)} {xs.all(big)} {xs.sum(double)}\"\n}\n").unwrap();
+    assert_eq!(c.matches("lumart_call_other(t").count(), 6, "each of the six calls, another mod's value too:\n{c}");
+    assert!(!c.contains("goto lm_cl"), "no closure written in place:\n{c}");
+}
+
+/// Sweep M13 of the back end: `%` on floats (lumart's fmod, no C library), a local `fn` that calls itself, a module
+/// `let` of a tuple pattern, `?.` calls on a list, map and bytes (one that writes, writing the optional's own value),
+/// and a number with a type suffix.
+#[test]
+fn the_m13_constructs_are_written() {
+    let c = build("let (lo, hi) = (1, 10)\nlet (x0, (y0, z0)) = (2.5, (\"a\", true))\n\non start {\n    fn fact(n: i32) -> i32 {\n        if n <= 1 { return 1 }\n        return n * fact(n - 1)\n    }\n    let a = 7.5f32 % 2.0\n    let b = -7.5f64 % 2.0\n    var xs: list<i32>? = [1]\n    xs?.push(2)\n    var m: map<text, i32>? = {}\n    var bs: bytes? = b\"ab\"\n    log \"{fact(5)} {a} {b} {xs?.len() ?? 0} {m?.len() ?? 0} {bs?.len() ?? 0} {7u8 % 2u8} {lo + hi} {x0} {y0} {z0}\"\n}\n").unwrap();
+    assert!(c.contains("lumart_fmodf((float)") && c.contains("lumart_fmod((double)"), "{c}");
+    assert!(c.contains("lumart_list_push(&") && c.contains(".value, "), "the optional's own list:\n{c}");
+    let h = build_file("let (lo, hi) = (1, 10)\non start {\n    log \"{lo + hi}\"\n}\n", "lum/lm.h").unwrap();
+    assert!(h.contains("lm_g0_lo") && h.contains("lm_g0_hi"), "{h}");
+}
+
+/// M-136: a library holds another mod's function value through a proxy of its own (lm_in's lumart_fn_in, once
+/// `lumart_is_library` is set at its start), and every library has a dependent_gone that gives a stopped mod's values
+/// back (lumart_fns_gone) before any `on mods.stopped` runs, so a library that keeps a dependent's callback in a list
+/// and never writes `on mods.stopped` still calls nothing of a stopped mod.
+#[test]
+fn a_library_gives_back_a_stopped_mods_function_values() {
+    let text = "var listeners: list<fn(i32) -> i32> = []\n\npub fn listen(f: fn(i32) -> i32) -> u32 {\n    listeners.push(f)\n    return listeners.len() as u32\n}\n\npub fn tell(n: i32) -> i32 {\n    var total = 0\n    for l in listeners {\n        total += l(n)\n    }\n    return total\n}\n";
+    let c = build_file(text, "lum/mod.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let gone = &c[c.find("static void lm_dependent_gone(const LumaMod* dependent) {").unwrap_or_else(|| panic!("no dependent_gone with no `on mods.stopped`:\n{c}"))..];
+    assert!(gone.starts_with("static void lm_dependent_gone(const LumaMod* dependent) {\n    lumart_fns_gone(dependent);\n"), "{gone}");
+    assert!(c.contains("lm_dependent_gone}") || c.contains("lm_dependent_gone, "), "the table names it:\n{c}");
+    assert!(c.contains("lumart_is_library = 1;"), "{c}");
+    let all = build_file(text, "lum/exports.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let h = build_file(text, "lum/lm.h").unwrap_or_else(|e| panic!("{e:?}"));
+    let both = format!("{h}\n{all}");
+    assert!(both.contains("return lumart_fn_in(d, *s, f, l);"), "the value is taken through lumart_fn_in:\n{both}");
+    // With the stop order the loader keeps (dependent_gone after the dependent's stop, before its code goes).
+    let ordered = "var owners: list<u64> = []\n\npub fn mark() -> u32 {\n    owners.push(caller())\n    return owners.len() as u32\n}\n\non mods.stopped(gone) {\n    owners = []\n}\n";
+    let c = build_file(ordered, "lum/mod.c").unwrap_or_else(|e| panic!("{e:?}"));
+    let gone = &c[c.find("static void lm_dependent_gone(const LumaMod* dependent) {").unwrap()..];
+    let give_back = gone.find("lumart_fns_gone(dependent);").unwrap();
+    let handler = gone.find("((uint64_t)(uintptr_t)dependent)").unwrap_or_else(|| panic!("{gone}"));
+    assert!(give_back < handler, "values given back before the handlers run:\n{gone}");
+    // A mod with no exports is no one's library: it takes other mods' values as they are.
+    let plain = build("on start {\n    log \"x\"\n}\n").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!plain.contains("lumart_is_library"), "{plain}");
+}
+
+/// M-136, run: lumart.c built with a core of its own, a "dependent" whose function value the library holds through a
+/// proxy. The call goes through while the dependent runs; after lumart_fns_gone for it the value is given back (its
+/// drop runs once, while its code is still there), the proxy's call runs nothing and reports it did not run, and
+/// letting go of the proxy touches nothing of the dependent. Another mod's stop gives back nothing; lumart_end gives
+/// back what is still held.
+#[test]
+fn a_stopped_mods_function_value_is_never_called_by_a_library_run() {
+    let Some(sdk) = common::sdk() else { return };
+    let clang = std::env::var_os("LUMA_CLANG").unwrap_or_else(|| "C:/Program Files/LLVM/bin/clang.exe".into());
+    let rt = format!("{}/rt", env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("lumart-proxy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("t.c"), PROXY_RUN).unwrap();
+    let exe = dir.join("t.exe");
+    let out = std::process::Command::new(&clang)
+        .arg("--target=x86_64-pc-windows-msvc")
+        .arg("-I").arg(&rt).arg("-I").arg(&sdk)
+        .arg(format!("{rt}/lumart.c")).arg(dir.join("t.c")).arg("-o").arg(&exe)
+        .output()
+        .unwrap_or_else(|e| panic!("clang {clang:?}: {e}"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    let said: Vec<String> = String::from_utf8(run.stdout).unwrap().lines().map(str::to_string).collect();
+    assert!(run.status.success(), "exit {:?}: {said:?}", run.status);
+    assert_eq!(
+        said,
+        [
+            "not a library: the value itself, rc 2",
+            "held: proxy, rc 2",
+            "call 0 out 8 calls 1",
+            "again: the same proxy",
+            "other gone: rc 1 drops 0",
+            "gone: rc 0 drops 1",
+            "call 1 out 0 calls 1",
+            "let go: drops 1",
+            "end: drops 2",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const PROXY_RUN: &str = r#"#include "lumart.h"
+#include <stdio.h>
+#include <stdlib.h>
+static void* a(const LumaMod* m, uint64_t s, uint64_t al) { (void)m; return _aligned_malloc((size_t)s, (size_t)al); }
+static void f(const LumaMod* m, void* p) { (void)m; _aligned_free(p); }
+static void rep(const LumaMod* m, const char* file, uint32_t line, uint32_t code, const char* const* args, uint32_t n) {
+    (void)m; (void)args; (void)n; printf("report %s:%u %u\n", file, line, code);
+}
+static void lg(const LumaMod* m, const char* t) { (void)m; printf("log %s\n", t); }
+static int32_t gt(void) { return 1; }
+static LumaCore core;
+static int library_mod, dependent_mod, other_mod;
+const LumaCore* luma_rt_core = &core;
+const LumaMod* luma_rt_self = (const LumaMod*)&library_mod;
+/* The dependent's value, as its own code makes one: owner the address of its luma_rt_self. */
+static const LumaMod* dependent_self = (const LumaMod*)&dependent_mod;
+static int calls, drops;
+static uint64_t add_one(uint64_t s, uint64_t argv, uint64_t out, uint64_t u) {
+    (void)s; (void)u;
+    calls++;
+    *(int32_t*)(uintptr_t)out = **(int32_t* const*)(uintptr_t)argv + 1;
+    return 0;
+}
+static void dropped(lumart_fn_block* b) { (void)b; drops++; }
+static lumart_fn_block value = {1u, (uint32_t)sizeof(lumart_fn_block), dropped, 0, &dependent_self, add_one};
+static lumart_fn_block later = {1u, (uint32_t)sizeof(lumart_fn_block), dropped, 0, &dependent_self, add_one};
+static int32_t call(lumart_fn p, int32_t n, int32_t* out) {
+    int32_t* x = &n;
+    void* const argv[1] = {(void*)&x[0]};
+    *out = 0;
+    return lumart_call_other(p, argv, out);
+}
+int main(void) {
+    core.alloc = a; core.free = f; core.report = rep; core.log = lg; core.game_thread = gt;
+    lumart_fn d = 0;
+    if (lumart_fn_in(&d, &value, "t.c", 1) != 0) return 2;
+    printf("not a library: %s, rc %u\n", d == &value ? "the value itself" : "a proxy", value.rc);
+    lm_rel_lumart_fn(&d);
+    lumart_is_library = 1;
+    lumart_fn p = 0;
+    if (lumart_fn_in(&p, &value, "t.c", 2) != 0) return 3;
+    printf("held: %s, rc %u\n", p != &value ? "proxy" : "the value itself", value.rc);
+    int32_t out = 0;
+    int32_t r = call(p, 7, &out);
+    printf("call %d out %d calls %d\n", r, out, calls);
+    lumart_fn q = 0;
+    if (lumart_fn_in(&q, p, "t.c", 3) != 0) return 4;
+    printf("again: %s\n", q == p ? "the same proxy" : "another proxy");
+    /* The dependent lets go of its own: the library's hold is the last. */
+    value.rc--;
+    lumart_fns_gone((const LumaMod*)&other_mod);
+    printf("other gone: rc %u drops %d\n", value.rc, drops);
+    lumart_fns_gone(dependent_self);
+    printf("gone: rc %u drops %d\n", value.rc, drops);
+    r = call(p, 7, &out);
+    printf("call %d out %d calls %d\n", r, out, calls);
+    lm_rel_lumart_fn(&q);
+    lm_rel_lumart_fn(&p);
+    printf("let go: drops %d\n", drops);
+    lumart_fn kept = 0;
+    if (lumart_fn_in(&kept, &later, "t.c", 4) != 0) return 5;
+    later.rc--;
+    lumart_end();
+    printf("end: drops %d\n", drops);
+    return 0;
+}
+"#;
+
+/// A hook's `text?` parameter against a `text`, the plain side first or second, as LumaKit's text hook compares a
+/// line's message with the id asked for (it was S0800 with the `text` on the left).
+#[test]
+fn a_hooks_optional_text_compares_with_a_text_either_way_round() {
+    let text = "hook after MR::lookup(id, _) -> w {\n    let message = \"Greeting\"\n    if message == id {\n        result = \"a\"\n    }\n    if id == message {\n        result = \"b\"\n    }\n    if message != id {\n        result = \"c\"\n    }\n}\n";
+    let c = build(text).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.matches("lumart_text_keep16(").count(), 3, "{c}");
+}
+
+/// The contract's services (CONTRACT-M1-M2: ui 1.4, input 1.5, system 1.2, mods 1.2, inspect 1.0), each new function
+/// called from a script: corner panels and the title badge, the mouse and input capture, Dev Mode in the facts, the
+/// mods' numbers, the session's fingerprint (a text of the room its comment gives), hot reload events (JSON text), and
+/// every inspect call, with rows of a fixed count read as lists (a stage's star names, a triangle's corners). The C
+/// compiles against the headers. Headers: data/svc/c9 (the contract's, unchanged).
+#[test]
+fn the_contract_services_are_written() {
+    let dir = format!("{}/tests/data/svc/c9", env!("CARGO_MANIFEST_DIR"));
+    let names = ["luma_services.h", "luma_ui.h", "luma_input.h", "luma_system.h", "luma_mods.h", "luma_inspect.h"];
+    let mut headers = std::collections::BTreeMap::new();
+    for f in names {
+        headers.insert(f.to_string(), std::fs::read_to_string(format!("{dir}/{f}")).unwrap());
+    }
+    let (services, errors) = lumascript::svc::Services::of_sdk(&headers);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(services.unreachable().iter().all(|(f, _)| !f.starts_with("inspect.") && !f.starts_with("mods.session_hash")), "{:?}", services.unreachable());
+    let text = r#"use svc.ui
+use svc.input
+use svc.system
+use svc.mods
+use svc.inspect
+
+var reloads: int = 0
+var last: text = ""
+
+fn reloaded(e: mods.Event) {
+    match e {
+        mods.Event.Reload(data) => {
+            reloads += 1
+            last = data
+        }
+        else => return
+    }
+}
+
+on start {
+    let p = ui.panel_open(ui.Corner.TopRight)
+    ui.panel_rows(p, [ui.PanelRow { kind: ui.RowKind.Keys, label: "Reload", value: "", fill: 0.0, accent: color(1, 0.8, 0.2, 1), keys: "key:f5" }])
+    ui.panel_visible(p, true)
+    ui.panel_close(p)
+    ui.set_title_badge("dev", color(1, 1, 1, 1))
+    let w = input.mouse_wheel()
+    let m = input.mouse_state()
+    input.capture_game_input(1)
+    log "{system.facts().dev_mode}"
+    let s = mods.stats()
+    let h = mods.session_hash()
+    mods.watch_reload(reloaded)
+    for st in inspect.stage_list() {
+        log "{st.name} {st.stars[0]}"
+    }
+    let now = inspect.stage_current()
+    inspect.stage_reload()
+    let g = inspect.grand_stars()
+    inspect.set_grand_stars(6)
+    let actors = inspect.scene_actors()
+    let a = inspect.pick_actor(vec3(0, 0, 0), vec3(0, 1, 0), 500.0)
+    if let tris = inspect.collision_near(vec3(0, 0, 0), 100.0) {
+        for t in tris {
+            log "{t.v[0].x}"
+        }
+    }
+    let gs = inspect.gravity_fields(vec3(0, 0, 0), 100.0)
+}
+"#;
+    let (module, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let sources = [Source { path: "main".into(), module }];
+    let mut game = game();
+    game.services = services;
+    lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+        assert!(errors.is_empty(), "the checker refuses: {errors:?}");
+        let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|d| panic!("{d:?}"));
+        let main = out.files.iter().find(|(p, _)| p == "lum/main.c").map(|(_, c)| c.clone()).unwrap();
+        for want in [
+            "->panel_open(luma_rt_self, ",
+            "->panel_rows(luma_rt_self, ",
+            "->set_title_badge(luma_rt_self, ",
+            "->mouse_wheel(luma_rt_self, ",
+            "->mouse_state(luma_rt_self, ",
+            "->capture_game_input(luma_rt_self, ",
+            "->stats(luma_rt_self, ",
+            // The fingerprint's room, from its comment: "LUMA-XXXX-XXXX" and its NUL.
+            "->session_hash(luma_rt_self, (char*)lumart_bytes_p(",
+            ", 15u);",
+            "->watch_reload(luma_rt_self, ",
+            "->stage_list(luma_rt_self, ",
+            "->stage_current(luma_rt_self, ",
+            "->stage_reload(luma_rt_self",
+            "->grand_stars(luma_rt_self, ",
+            "->set_grand_stars(luma_rt_self, ",
+            "->scene_actors(luma_rt_self, ",
+            "->pick_actor(luma_rt_self, ",
+            "->collision_near(luma_rt_self, ",
+            "->gravity_fields(luma_rt_self, ",
+            // Rows of a fixed count: each star name up to its 0, each corner a vec3.
+            "while (n < sizeof s->stars[i] && s->stars[i][n] != 0) n++;",
+            "lm_vec3 e = {s->v[i][0], s->v[i][1], s->v[i][2]};",
+        ] {
+            assert!(main.contains(want), "{want} in
+{main}");
+        }
+        let mut files = out.files.clone();
+        for f in &names[1..] {
+            files.push((format!("lum/{f}"), headers[*f].clone()));
+        }
+        compiles(&files);
+    })
+    .unwrap();
 }

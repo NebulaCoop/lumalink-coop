@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The command line: `new`, `check`, `pack`, `list`, `extract`, `explain`, `verify`, `run`, `convert`,
-//! `add`, `lsp`, `format`, and `build` and `test`. Every
-//! command that reads the game reads the installed one (`lumalink_core::installed`) unless `--game` (and `--names`) name another, or
-//! `--no-installed` leaves it out.
+//! `add`, `lsp`, `format`, `build`, `test`, `target` and `import`. Every command that reads the game reads the chosen
+//! target's (`lumalink_core::targets`): the installed Nebula's game files and self-description when it is one the
+//! target is for, else the target's own SDK and imported game files, unless `--game` (and `--names`) name another, or
+//! `--no-installed` leaves it out. `run` and `test` need the installed Nebula to be ready for the target; when it is
+//! not, they say why and exit 1.
 //!
 //! Exit status: 0 done (Notes may have been shown); 1 the mod has a problem or the command refused, each named;
 //! 2 the command could not run (a file that cannot be read, a wrong argument).
@@ -21,13 +25,17 @@ mod cli_text;
 /// The help of every command and argument is its `LumaLink.Help.*` row, in the chosen language (`cli_text`); the doc
 /// comments here are for the code.
 #[derive(Parser)]
-#[command(name = "lumalink", version, disable_help_subcommand = true)]
+#[command(name = "lumalink", version = concat!(env!("CARGO_PKG_VERSION"), "\nCopyright (C) 2026 keepvaibin, GPL-3.0-only"), disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
     /// The language LumaLink and the validator speak: one of the game's 14, by its name in the game.
     #[arg(long, global = true, value_name = "LANGUAGE", default_value = "UsEnglish")]
     language: String,
+    /// The game target: its id (`nebula-2.0`), its short id (`2.0`) or its name. Default: LUMALINK_TARGET, then the one
+    /// chosen with `lumalink target use`, then the newest.
+    #[arg(long, global = true, value_name = "TARGET")]
+    target: Option<String>,
 }
 
 /// What the validator is given beyond the mod itself. Each input left out keeps its rules from running, and each such
@@ -56,37 +64,89 @@ impl Inputs {
     /// These inputs as the jobs take them, the installed game's game.pak and self-description folder in place of the
     /// ones not named, each one used said once on stderr (stdout may be a report as JSON).
     fn resolved(&self) -> jobs::Inputs {
-        let given = jobs::Inputs { names: self.names.clone(), platforms: self.platforms.clone(), game: self.game.clone(), no_installed: self.no_installed, mods: self.mods.clone() };
+        let given = jobs::Inputs { names: self.names.clone(), platforms: self.platforms.clone(), game: self.game.clone(), no_installed: self.no_installed, nebula: None, mods: self.mods.clone() };
         if self.no_installed || (self.game.is_some() && self.names.is_some()) {
             return given;
         }
-        given.resolved(installed().as_ref())
+        let resolved = given.resolved(session());
+        if self.game.is_none() {
+            said_game(resolved.game.as_deref());
+        }
+        resolved
     }
 }
 
 /// The test extension: a build folder's own, else the test kit's (the runner's HOST["extension"]).
 const TEST_EXTENSION: &str = if cfg!(windows) { "nebula_test_extension.dll" } else { "libnebula_test_extension.so" };
 
-/// The game installed on this computer, said once on stderr the first time it is used.
-fn installed() -> Option<lumalink_core::installed::Installed> {
-    static FOUND: std::sync::OnceLock<Option<lumalink_core::installed::Installed>> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let found = lumalink_core::installed::Installed::find();
-            if let Some(f) = &found {
-                eprintln!("{}", say!("LumaLink.Installed", path = f.pak.display()));
-            }
-            found
-        })
-        .clone()
+/// The chosen target and the installed game against it, found once (`--target` given to [`choose_session`] first).
+static SESSION: std::sync::OnceLock<lumalink_core::targets::Session> = std::sync::OnceLock::new();
+
+/// Finds the session for the target asked for; a name that is no target is refused.
+fn choose_session(asked: Option<&str>) -> Result<()> {
+    let found = lumalink_core::targets::Session::find(asked)?;
+    let _ = SESSION.set(found);
+    Ok(())
 }
 
-/// The game's self-description folder: `names` when given, else the installed game's, else the refusal that names
-/// the option to give.
+/// The session: the chosen target and the installed game against it.
+fn session() -> &'static lumalink_core::targets::Session {
+    SESSION.get_or_init(|| lumalink_core::targets::Session::find(None).unwrap_or_else(|_| lumalink_core::targets::Session::of(lumalink_core::targets::Target::own(), None)))
+}
+
+/// The game files used, said once on stderr: the installed Nebula's, or the target's imported ones, or, when there are
+/// none and a Nebula of another version is installed, why its files are not used.
+fn said_game(game: Option<&Path>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let s = session();
+        match (game, s.installed()) {
+            (Some(pak), Some(_)) => eprintln!("{}", say!("LumaLink.Installed", path = pak.display())),
+            (Some(pak), None) => eprintln!("{}", say!("LumaLink.Target.GameUsed", path = pak.display(), name = s.target.name())),
+            (None, _) => {
+                if let (Some(why), lumalink_core::installed::GameLink::VersionMismatch { .. }) = (s.link.refusal(), &s.link) {
+                    eprintln!("{why}");
+                }
+            }
+        }
+    });
+}
+
+/// The installed game, when it is ready for the target, said once on stderr the first time it is used.
+fn installed() -> Option<lumalink_core::installed::Installed> {
+    let found = session().installed().cloned();
+    if let Some(f) = &found {
+        said_game(Some(&f.pak));
+    }
+    found
+}
+
+/// Why `run` and `test` can't use the installed game, as the command line says it: with no Nebula installed, it
+/// names --bin too, the way to a Nebula folder of the person's own (MODQA-043).
+fn link_refusal() -> Option<String> {
+    match &session().link {
+        lumalink_core::installed::GameLink::NotInstalled { required_nebula, .. } => Some(say!("LumaLink.Link.NoneBin", needed = required_nebula)),
+        link => link.refusal(),
+    }
+}
+
+/// The installed game for `run` and `test`; when it is not ready for the target, why, said on stderr (exit 1).
+fn installed_or_say() -> Option<lumalink_core::installed::Installed> {
+    let found = installed();
+    if found.is_none() {
+        if let Some(why) = link_refusal() {
+            eprintln!("{why}");
+        }
+    }
+    found
+}
+
+/// The game's self-description folder: `names` when given, else the session's (the installed game's when ready, else
+/// the target's SDK), else the refusal that names the option to give.
 fn names_or_installed(names: Option<PathBuf>) -> Result<PathBuf> {
     match names {
         Some(n) => Ok(n),
-        None => installed().and_then(|f| f.self_description()).with_context(|| say!("LumaLink.NoNames")),
+        None => session().names().with_context(|| session().no_names()),
     }
 }
 
@@ -96,9 +156,12 @@ fn sdk_folder(sdk: Option<PathBuf>, names: Option<&Path>) -> Option<PathBuf> {
     jobs::sdk_folder(sdk, names)
 }
 
-/// The installed game's game.pak, or the refusal that names the option to give.
+/// The session's game files (the installed Nebula's when ready, else the target's imported ones), or the refusal that
+/// names what to do.
 fn installed_pak() -> Result<PathBuf> {
-    installed().map(|f| f.pak).with_context(|| say!("LumaLink.NoInstalled"))
+    let game = session().game();
+    said_game(game.as_deref());
+    game.with_context(|| session().no_game())
 }
 
 #[derive(Subcommand)]
@@ -107,7 +170,7 @@ enum Command {
     New {
         /// The folder to make; it must not exist.
         folder: PathBuf,
-        /// The mod's id: 3 to 64 of a-z, 0-9, '-' and '.', starting with a letter.
+        /// The mod's id: 3 to 64 of a-z, 0-9, '-' and '.', starting with a letter, with no '..' and not ending in '.'.
         #[arg(long)]
         id: String,
         /// The mod's name, as players see it.
@@ -119,6 +182,10 @@ enum Command {
         /// Who made it (repeat for several).
         #[arg(long = "author", value_name = "AUTHOR", required = true)]
         authors: Vec<String>,
+        /// The starter: blank (the default), texture-pack, music-pack, gameplay-script, custom-actor, custom-galaxy,
+        /// hud-overlay, library or modpack.
+        #[arg(long, value_name = "TEMPLATE", default_value = "blank", value_parser = lumalink_core::templates::NAMES)]
+        template: String,
     },
     /// Check a mod folder or a .luma with the game's own validator and list every problem.
     Check {
@@ -172,6 +239,46 @@ enum Command {
         #[arg(long = "self", value_name = "FILE")]
         self_description: Option<PathBuf>,
     },
+    /// Write a modpack folder (pack.json, its mods' .luma files under mods/, media/) as a .lumas, after the game's
+    /// pack check passes it as written.
+    PackModpack {
+        /// The modpack folder.
+        folder: PathBuf,
+        /// The .lumas to write. Default: `<id>-<version>.lumas` beside the folder.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
+    /// The player's mod profiles in Nebula: `list` them (the default), or `export` one as a .lumas.
+    Profile {
+        /// list or export.
+        #[arg(value_name = "ACTION", value_parser = ["list", "export"])]
+        action: Option<String>,
+        /// export: the profile, by its name. Default: the active one.
+        #[arg(value_name = "NAME")]
+        profile: Option<String>,
+        /// export: the .lumas to write. Default: `<id>-<version>.lumas` here.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// export: the modpack's id.
+        #[arg(long)]
+        id: Option<String>,
+        /// export: the modpack's name. Default: the profile's.
+        #[arg(long)]
+        name: Option<String>,
+        /// export: one line on what the modpack holds.
+        #[arg(long, value_name = "TEXT")]
+        summary: Option<String>,
+        /// export: who made it (repeat for several).
+        #[arg(long = "author", value_name = "AUTHOR")]
+        authors: Vec<String>,
+        /// export: the modpack's version.
+        #[arg(long = "pack-version", value_name = "VERSION", default_value = "1.0.0")]
+        pack_version: String,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// Say what a validator code (L203, or 203) means, in a language.
     Explain { code: String },
     /// Check that a .luma is exactly what its folder packs to.
@@ -201,9 +308,15 @@ enum Command {
         /// Keep the generated C in this folder. Default: a temporary folder, removed after.
         #[arg(long, value_name = "FOLDER")]
         work: Option<PathBuf>,
-        /// A platform to build for (repeat for several). Default: all nine.
+        /// A platform to build for (repeat for several). Default: every platform the game runs on, and every one the mod lists already.
         #[arg(long = "platform", value_name = "PLATFORM")]
         platforms: Vec<String>,
+        /// The modder's mod folder: the mods a mod needs are taken from it and from the mods the game comes with.
+        #[arg(long, value_name = "FOLDER")]
+        mods: Option<PathBuf>,
+        /// Leave out the installed game: --names names the self-description, and no needed mod comes from its mods.
+        #[arg(long)]
+        no_installed: bool,
     },
     /// Start the installed game with a mod: a folder is packed first (as `pack` packs it), then imported into the
     /// game's mods, then the game starts. A mod folder with code plays in dev mode (lumalink_core::dev): each change of
@@ -211,9 +324,35 @@ enum Command {
     Run {
         /// A mod folder or a .luma file.
         path: PathBuf,
+        /// Dev Mode's saves: isolated (the default), main or preset:120stars.
+        #[arg(long, value_name = "MODE", value_parser = ["isolated", "main", "preset:120stars"])]
+        dev_save: Option<String>,
+        /// Dev Mode without the dev toolkit.
+        #[arg(long)]
+        no_toolkit: bool,
+        /// A Nebula folder to play in place of the installed one: a portable copy (its data stays in its own data
+        /// folder) or an install. Default: LUMALINK_NEBULA, then the installed Nebula.
+        #[arg(long, value_name = "FOLDER")]
+        bin: Option<PathBuf>,
         #[command(flatten)]
         inputs: Inputs,
         /// Arguments for the game after --, as its command line takes them (--seconds, --settings, --data...).
+        #[arg(last = true, value_name = "ARGUMENTS")]
+        args: Vec<OsString>,
+    },
+    /// Import a mod into the installed game's mods without starting the game, as the game's Mods page imports one: a
+    /// folder is packed first, a .luma checked, a modpack passed through the game's pack check; the needs the game's
+    /// mods lack that Nebula ships (LumaKit) imported first.
+    Install {
+        /// A mod folder, a .luma file, a modpack folder or a .lumas file.
+        path: PathBuf,
+        /// A Nebula folder to import into in place of the installed one. Default: LUMALINK_NEBULA, then the installed
+        /// Nebula.
+        #[arg(long, value_name = "FOLDER")]
+        bin: Option<PathBuf>,
+        #[command(flatten)]
+        inputs: Inputs,
+        /// The game's arguments that choose its mods folder, after -- (--data...).
         #[arg(last = true, value_name = "ARGUMENTS")]
         args: Vec<OsString>,
     },
@@ -238,7 +377,7 @@ enum Command {
         /// The run lock. Default: LUMA_TEST_LOCK, then run.lock in the work folder.
         #[arg(long, value_name = "FILE")]
         lock: Option<PathBuf>,
-        /// d3d12 or vulkan. Default: the runner's.
+        /// d3d12, d3d11, vulkan or metal. Default: on Windows each test's own list; vulkan on Linux, metal on macOS.
         #[arg(long, value_name = "RENDERER")]
         renderer: Option<String>,
         /// Your imported game (Nebula's game.pak), the one each run plays. Default: the game.pak of the install the bin
@@ -256,93 +395,7 @@ enum Command {
         check: bool,
     },
     /// Add a character, model or other part to a mod by command.
-    Add {
-        /// What to add: character, need, conflict, after, before, takes-over, author, text, permission, option,
-        /// layer, file, asset, texture, icon, picture, save, script.
-        #[arg(value_name = "ITEM")]
-        what: String,
-        /// What ITEM takes: a model (.glb), a mod's id, a name, a language, a file.
-        #[arg(value_name = "VALUE")]
-        value: String,
-        folder: PathBuf,
-        /// character: the game character or model it stands in for: mario, luigi, or a model's name.
-        #[arg(long, value_name = "NAME")]
-        replaces: Option<String>,
-        /// character: written as the mod's own model layers/base/assets/PATH.glb, drawn on that character's skeleton by
-        /// the mod's code; the game's model and its parts stay.
-        #[arg(long = "as", value_name = "PATH")]
-        as_asset: Option<String>,
-        /// character: GAME=SOURCE, the game's joint GAME follows the model's joint SOURCE whatever the automatic
-        /// match finds; GAME= follows none (repeat for several).
-        #[arg(long = "joint", value_name = "GAME=SOURCE")]
-        joints: Vec<String>,
-        /// need: the versions of the mod that do (a semver range). Default: any.
-        #[arg(long, value_name = "RANGE")]
-        version: Option<String>,
-        /// conflict, permission, save: why, one line shown to the player.
-        #[arg(long, value_name = "TEXT")]
-        why: Option<String>,
-        /// permission net.internet: a host it reaches (repeat for several).
-        #[arg(long = "host", value_name = "HOST")]
-        hosts: Vec<String>,
-        /// permission fs.exchange: a root it reads or writes (repeat for several).
-        #[arg(long = "root", value_name = "ROOT")]
-        roots: Vec<String>,
-        /// option: choice, number, toggle, text or key.
-        #[arg(long, value_name = "KIND")]
-        kind: Option<String>,
-        /// option: its value until the player sets one.
-        #[arg(long, value_name = "VALUE")]
-        default: Option<String>,
-        /// option: its name on the Mods screen; text: the mod's name in that language.
-        #[arg(long, value_name = "TEXT")]
-        name: Option<String>,
-        /// text: the mod's summary in that language.
-        #[arg(long, value_name = "TEXT")]
-        summary: Option<String>,
-        /// option number: the least value.
-        #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
-        min: Option<f64>,
-        /// option number: the most value.
-        #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
-        max: Option<f64>,
-        /// option number: the step between values.
-        #[arg(long, value_name = "NUMBER")]
-        step: Option<f64>,
-        /// option choice: a value, or value=name shown (repeat for each, in order).
-        #[arg(long = "value", value_name = "VALUE")]
-        values: Vec<String>,
-        /// option text: the most characters.
-        #[arg(long, value_name = "COUNT")]
-        max_length: Option<u64>,
-        /// layer: it applies when the option has the value (repeat; a key twice: any of its values).
-        #[arg(long = "when-option", value_name = "SETTING")]
-        when_options: Vec<String>,
-        /// layer: it applies in these regions (repeat for several).
-        #[arg(long = "when-region", value_name = "REGION")]
-        when_regions: Vec<String>,
-        /// layer: it applies in these languages' folders (repeat for several).
-        #[arg(long = "when-language", value_name = "LANGUAGE")]
-        when_languages: Vec<String>,
-        /// layer: it applies on these platforms (repeat for several).
-        #[arg(long = "when-platform", value_name = "PLATFORM")]
-        when_platforms: Vec<String>,
-        /// layer: the mod's code chooses it before content loads.
-        #[arg(long)]
-        when_code: bool,
-        /// file: the game path it is placed at; asset: its path in the mod (default its name); texture: the game
-        /// texture's name (default the file's name).
-        #[arg(long, value_name = "PATH")]
-        at: Option<String>,
-        /// file, asset, texture: the layer it goes into.
-        #[arg(long, value_name = "LAYER", default_value = "base")]
-        layer: String,
-        /// save: the region the save file is for.
-        #[arg(long, value_name = "REGION")]
-        region: Option<String>,
-        #[command(flatten)]
-        inputs: Inputs,
-    },
+    Add(Box<AddArgs>),
     /// Convert a published mod (Riivolution pack, disc-layout folder, loose files, texture pack, Gecko list...) to a
     /// mod folder in the one form, each file cooked as the game cooks it first.
     Convert {
@@ -364,6 +417,10 @@ enum Command {
         /// Write the mod without the files the game cannot use, naming each.
         #[arg(long)]
         accept_losses: bool,
+        /// Your own disc (an image or an extracted folder): patches that write part of a file are applied to its
+        /// bytes, and a changed program is compared with its program.
+        #[arg(long, value_name = "DISC")]
+        base: Option<PathBuf>,
     },
     /// The editor server: the Language Server Protocol over stdin and stdout for a mod's LumaScript.
     Lsp {
@@ -385,6 +442,30 @@ enum Command {
         /// Only what scripts cannot reach.
         #[arg(long)]
         unreachable: bool,
+        /// Each function's form as a script calls it instead: `form`, the service, the function, then the form, or
+        /// `-` for one a script does not call by name; a `wait` line after it for a request a task may wait.
+        #[arg(long, conflicts_with = "unreachable")]
+        forms: bool,
+    },
+    /// The game targets: `list` them (the default), `use` one, `add` a target's SDK (a folder or a .zip), or `sync`
+    /// the installed Nebula's own target.
+    Target {
+        /// list, use, add or sync.
+        #[arg(value_name = "ACTION", value_parser = ["list", "use", "add", "sync"])]
+        action: Option<String>,
+        /// use: the target; add: the SDK's folder or .zip.
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
+    },
+    /// Prepare the game files for the chosen target from your own disc image (.iso, .rvz, .wbfs and the others Nebula
+    /// reads, or an extracted folder), as Nebula's Setup does; or remove them.
+    Import {
+        /// The disc image or folder.
+        #[arg(value_name = "DISC", required_unless_present = "remove")]
+        disc: Option<PathBuf>,
+        /// Remove the target's imported game files.
+        #[arg(long, conflicts_with = "disc")]
+        remove: bool,
     },
     /// Look for a newer LumaLink and install it (Windows); elsewhere, name its page.
     Update {
@@ -399,11 +480,105 @@ enum Command {
     Help { command: Option<String> },
 }
 
+// `add`'s arguments (Command::Add), boxed there: the other commands are a few words each.
+#[derive(clap::Args)]
+struct AddArgs {
+    /// What to add: character, need, conflict, after, before, takes-over, author, text, permission, option,
+    /// layer, file, asset, texture, icon, picture, save, script, patch.
+    #[arg(value_name = "ITEM")]
+    what: String,
+    /// What ITEM takes: a model (.glb), a mod's id, a name, a language, a file.
+    #[arg(value_name = "VALUE")]
+    value: String,
+    folder: PathBuf,
+    /// character: the game character or model it stands in for: mario, luigi, or a model's name.
+    #[arg(long, value_name = "NAME")]
+    replaces: Option<String>,
+    /// character: written as the mod's own model layers/base/assets/PATH.glb, drawn on that character's skeleton by
+    /// the mod's code; the game's model and its parts stay.
+    #[arg(long = "as", value_name = "PATH")]
+    as_asset: Option<String>,
+    /// character: GAME=SOURCE, the game's joint GAME follows the model's joint SOURCE whatever the automatic
+    /// match finds; GAME= follows none (repeat for several).
+    #[arg(long = "joint", value_name = "GAME=SOURCE")]
+    joints: Vec<String>,
+    /// need: the versions of the mod that do (a semver range). Default: any.
+    #[arg(long, value_name = "RANGE")]
+    version: Option<String>,
+    /// conflict, permission, save: why, one line shown to the player.
+    #[arg(long, value_name = "TEXT")]
+    why: Option<String>,
+    /// permission net.internet: a host it reaches (repeat for several).
+    #[arg(long = "host", value_name = "HOST")]
+    hosts: Vec<String>,
+    /// permission fs.exchange: a root it reads or writes (repeat for several).
+    #[arg(long = "root", value_name = "ROOT")]
+    roots: Vec<String>,
+    /// option: choice, number, toggle, text or key.
+    #[arg(long, value_name = "KIND")]
+    kind: Option<String>,
+    /// option: its value until the player sets one. For a key, a JSON object as in luma.json gives each device its own, for example keyboard key:q and pad dpad_up.
+    #[arg(long, value_name = "VALUE")]
+    default: Option<String>,
+    /// option: its name on the Mods screen; text: the mod's name in that language.
+    #[arg(long, value_name = "TEXT")]
+    name: Option<String>,
+    /// text: the mod's summary in that language.
+    #[arg(long, value_name = "TEXT")]
+    summary: Option<String>,
+    /// option number: the least value.
+    #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
+    min: Option<f64>,
+    /// option number: the most value.
+    #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
+    max: Option<f64>,
+    /// option number: the step between values.
+    #[arg(long, value_name = "NUMBER")]
+    step: Option<f64>,
+    /// option choice: a value, or value=name shown (repeat for each, in order).
+    #[arg(long = "value", value_name = "VALUE")]
+    values: Vec<String>,
+    /// option text: the most characters.
+    #[arg(long, value_name = "COUNT")]
+    max_length: Option<u64>,
+    /// layer: it applies when the option has the value (repeat; a key twice: any of its values).
+    #[arg(long = "when-option", value_name = "SETTING")]
+    when_options: Vec<String>,
+    /// layer: it applies in these regions (repeat for several).
+    #[arg(long = "when-region", value_name = "REGION")]
+    when_regions: Vec<String>,
+    /// layer: it applies in these languages' folders (repeat for several).
+    #[arg(long = "when-language", value_name = "LANGUAGE")]
+    when_languages: Vec<String>,
+    /// layer: it applies on these platforms (repeat for several).
+    #[arg(long = "when-platform", value_name = "PLATFORM")]
+    when_platforms: Vec<String>,
+    /// layer: the mod's code chooses it before content loads.
+    #[arg(long)]
+    when_code: bool,
+    /// file: the game path it is placed at; asset: its path in the mod (default its name); texture: the game
+    /// texture's name (default the file's name).
+    #[arg(long, value_name = "PATH")]
+    at: Option<String>,
+    /// file, asset, texture: the layer it goes into.
+    #[arg(long, value_name = "LAYER", default_value = "base")]
+    layer: String,
+    /// save: the region the save file is for.
+    #[arg(long, value_name = "REGION")]
+    region: Option<String>,
+    #[command(flatten)]
+    inputs: Inputs,
+}
+
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Err(why) = cli_text::choose_language(&args) {
         eprintln!("lumalink: {why}");
         return ExitCode::from(2);
+    }
+    // The plain tests' process `lumalink test` starts (test_blocks): no command line of its own, no words but facts.
+    if args.get(1).is_some_and(|a| a == lumalink_core::test_blocks::CHILD_ARG) {
+        return ExitCode::from(lumalink_core::test_blocks::child_main(&args[2..]).clamp(0, 255) as u8);
     }
     let cli = match parse(&args) {
         Ok(cli) => cli,
@@ -459,34 +634,114 @@ fn run(cli: Cli) -> Result<ExitCode> {
     if !text::set_language(&cli.language) {
         bail!(say!("LumaLink.UnknownLanguage", value = cli.language, list = luma_validate::LANGUAGES.join(", ")));
     }
+    // `run --bin`: the Nebula folder named is the installed game for this command, chosen before the session reads it.
+    if let Command::Run { bin: Some(bin), inputs, .. } | Command::Install { bin: Some(bin), inputs, .. } = &cli.command {
+        let bin = std::path::absolute(bin).unwrap_or_else(|_| bin.clone());
+        if lumalink_core::installed::Installed::at(&bin, inputs.game.as_deref()).is_none() {
+            eprintln!("{}", say!("LumaLink.Run.BinNoGame", folder = bin.display()));
+            return Ok(ExitCode::from(1));
+        }
+        lumalink_core::installed::Installed::choose(&bin, inputs.game.as_deref());
+    }
+    if let Err(why) = choose_session(cli.target.as_deref()) {
+        eprintln!("lumalink: {why:#}");
+        return Ok(ExitCode::from(1));
+    }
     match cli.command {
-        Command::New { folder, id, name, summary, authors } => new_mod(&folder, &id, &name, &summary, &authors),
-        Command::Check { path, inputs, json } => {
-            let report = validate(&path, &inputs)?;
+        Command::New { folder, id, name, summary, authors, template } => new_mod(&folder, &template, &id, &name, &summary, &authors),
+        Command::Check { path, inputs, json } if lumalink_core::modpack::is_modpack(&path) => {
+            let report = lumalink_core::modpack::check(&path, &inputs.resolved())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&jobs::report_json(&report))?);
+                println!("{}", serde_json::to_string_pretty(&lumalink_core::modpack::report_json(&report))?);
             } else {
-                print_report(&report);
+                lumalink_core::modpack::report_lines(&report).iter().for_each(|l| println!("{l}"));
             }
             Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Command::Check { path, inputs, json } => {
+            let report = validate(&path, &inputs)?;
+            // Code checked against one game and built against another fails in ways (L505) that do not say so.
+            let resolved = inputs.resolved();
+            let mut script = Vec::new();
+            if let Some(names) = resolved.names.as_deref().filter(|_| path.is_dir() && jobs::has_source(&path)) {
+                let needs = jobs::NeedsFrom::from(&resolved);
+                if jobs::code_out_of_date(&path, names, sdk_folder(None, Some(names)).as_deref(), &needs) {
+                    eprintln!("{}", say!("LumaLink.Check.CodeNotBuiltHere", folder = path.display(), names = names.display()));
+                }
+                // The script checker's notes and errors too, as build says them (MODQA-047). A game it cannot read
+                // is said; the validator's report stands.
+                match jobs::check_scripts(&path, names, sdk_folder(None, Some(names)), &needs) {
+                    Ok(lines) => script = lines,
+                    Err(e) => eprintln!("{e:#}"),
+                }
+            }
+            let script_failed = script.iter().any(|l| l.error && !l.to_stderr);
+            if json {
+                let mut value = jobs::report_json(&report);
+                let lines: Vec<serde_json::Value> = script.iter().map(|l| serde_json::json!({ "text": l.text, "error": l.error })).collect();
+                value["script"] = serde_json::Value::Array(lines);
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                for line in &script {
+                    if line.to_stderr {
+                        eprintln!("{}", line.text);
+                    } else {
+                        println!("{}", line.text);
+                    }
+                }
+                print_report(&report);
+            }
+            Ok(if report.passed() && !script_failed { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Command::Pack { folder, output, inputs } => pack(&folder, output, &inputs),
         Command::List { what, filter, game, self_description } => list(&what, game.as_deref(), self_description.as_deref(), filter.as_deref()),
         Command::Extract { from, names, output, game, self_description } => extract(&from, &names, &output, game.as_deref(), self_description.as_deref()),
         Command::Explain { code } => explain(&code),
+        Command::PackModpack { folder, output, inputs } => pack_modpack(&folder, output, &inputs),
+        Command::Profile { action, profile, output, id, name, summary, authors, pack_version, inputs } => {
+            let about = match (id, summary) {
+                (Some(id), Some(summary)) if !authors.is_empty() => Some(lumalink_core::modpack::About { id, name, version: pack_version, summary, authors }),
+                _ => None,
+            };
+            profile_command(action.as_deref().unwrap_or("list"), profile.as_deref(), output, about, &inputs)
+        }
+        Command::Verify { luma, source } if lumalink_core::modpack::is_modpack(&luma) => {
+            if lumalink_core::modpack::verify(&luma, &source)? {
+                let bytes = std::fs::metadata(&luma).map(|m| m.len()).unwrap_or(0);
+                println!("{}", say!("LumaLink.Verify.Same", luma = luma.display(), folder = source.display(), bytes = bytes));
+                Ok(ExitCode::SUCCESS)
+            } else {
+                println!("{}", say!("LumaLink.Verify.Not", luma = luma.display(), folder = source.display()));
+                Ok(ExitCode::from(1))
+            }
+        }
         Command::Verify { luma, source } => verify(&luma, &source),
-        Command::Build { folder, names, sdk, clang, work, platforms } => build(&folder, &names_or_installed(names)?, sdk, clang, work, &platforms),
-        Command::Run { path, inputs, args } => run_game(&path, &inputs, &args),
+        Command::Build { folder, names, sdk, clang, work, platforms, mods, no_installed } => {
+            let names = if no_installed { names.with_context(|| session().no_names())? } else { names_or_installed(names)? };
+            build(&folder, &names, sdk, clang, work, &platforms, &jobs::NeedsFrom { mods, no_installed })
+        }
+        Command::Run { path, dev_save, no_toolkit, bin: _, inputs, args } => {
+            let saves = dev_save.as_deref().and_then(lumalink_core::dev::Saves::named).unwrap_or_default();
+            run_game(&path, saves, no_toolkit, &inputs, &args)
+        }
+        Command::Install { path, bin: _, inputs, args } => install(&path, &inputs, &args),
         Command::Test { folder, bin, runner, python, work, lock, renderer, game } => test(&folder, bin, runner, python, work, lock, renderer, game),
         Command::Format { paths, check } => format(&paths, check),
-        Command::Add { .. } => add(cli.command),
-        Command::Convert { from, folder, game, name, authors, accept_losses } => {
-            // The installed game places the files and names the textures when no other is named.
-            let game = game.or_else(|| installed().map(|f| f.pak));
-            convert(&from, &folder, game, name, authors, accept_losses)
+        Command::Add(args) => add(*args),
+        Command::Convert { from, folder, game, name, authors, accept_losses, base } => {
+            // The session's game files place the files and name the textures when no other is named.
+            let game = game.or_else(|| {
+                let found = session().game();
+                said_game(found.as_deref());
+                found
+            });
+            convert(&from, &folder, game, name, authors, accept_losses, base)
         }
         Command::Lsp { names, sdk, no_installed } => lsp(names, sdk, no_installed),
-        Command::Services { sdk, unreachable } => services(sdk, unreachable),
+        Command::Services { sdk, unreachable, forms } => services(sdk, unreachable, forms),
+        // A target not there, an SDK or disc that is not one: refused (exit 1), with nothing changed.
+        Command::Target { action, value } => refused_as_1(target(action.as_deref().unwrap_or("list"), value.as_deref(), cli.target.is_some())),
+        Command::Import { disc, remove } => refused_as_1(import(disc.as_deref(), remove)),
         Command::Update { check, check_at_start } => update_lumalink(check, check_at_start.as_deref()),
         // parse prints the help and returns before run.
         Command::Help { .. } => Ok(ExitCode::SUCCESS),
@@ -542,17 +797,73 @@ fn update_lumalink(check: bool, setting: Option<&str>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The installed game started with the mod at `path` (a folder, packed first as `pack` packs it, or a
-/// .luma), imported into the game's mods by the game's own mod tool (`jobs::install`).
-fn run_game(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<ExitCode> {
-    let found = installed().with_context(|| say!("LumaLink.NoInstalled"))?;
+/// What an import said, printed: the needs imported first and the mod, or why it was not (the exit code).
+fn print_install(done: Install) -> Result<std::result::Result<(Option<String>, PathBuf), ExitCode>> {
+    match done {
+        Install::Imported { luma, id, mods, first } => {
+            for line in &first {
+                println!("{line}");
+            }
+            println!("{}", say!("LumaLink.Run.Imported", file = luma.display()));
+            Ok(Ok((id, mods)))
+        }
+        Install::NotImported { luma, why } => {
+            println!("{}", say!("LumaLink.Run.NotImported", file = luma.display(), why = why));
+            Ok(Err(ExitCode::from(1)))
+        }
+        Install::NotPacked(report, outcome) => print_pack(&report, outcome).map(Err),
+        Install::Refused(report) => {
+            print_report(&report);
+            Ok(Err(ExitCode::from(1)))
+        }
+        Install::PackRefused(report) => {
+            lumalink_core::modpack::report_lines(&report).iter().for_each(|l| println!("{l}"));
+            Ok(Err(ExitCode::from(1)))
+        }
+    }
+}
+
+/// `install`: the mod at `path` imported into the installed game's mods (as `run` imports it), the game not started. A
+/// mod folder with code is built first, as `run` builds it.
+fn install(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<ExitCode> {
+    let Some(found) = installed_or_say() else { return Ok(ExitCode::from(1)) };
     let inputs = inputs.resolved();
-    // A mod folder with code is built first, and played in dev mode (reload.md 5).
+    if path.is_dir() && jobs::has_source(path) {
+        let names = found.self_description().or_else(|| session().names());
+        let names = names.as_deref().with_context(|| session().no_names())?;
+        let built = jobs::build_mod(path, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;
+        for line in &built.lines {
+            if line.to_stderr { eprintln!("{}", line.text.trim_end()) } else { println!("{}", line.text.trim_end()) }
+        }
+        if let Some(failed) = &built.failed {
+            if let jobs::BuildFailed::Platforms(why) = failed {
+                eprintln!("{}", why.trim_end());
+            }
+            return Ok(ExitCode::from(1));
+        }
+    }
+    Ok(match print_install(jobs::install(path, &inputs, &found, game_args)?)? {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(code) => code,
+    })
+}
+
+/// The installed game started with the mod at `path` (a folder, packed first as `pack` packs it, or a
+/// .luma), imported into the game's mods by the game's own mod tool (`jobs::install`). A folder plays in dev mode: with
+/// a Nebula that has Dev Mode, in a session (`dev::Session`) on `saves`, with the target's dev toolkit unless
+/// `no_toolkit`, each change reloaded by kind; with an older one, a folder with code, each change of its code reloaded.
+fn run_game(path: &Path, saves: lumalink_core::dev::Saves, no_toolkit: bool, inputs: &Inputs, game_args: &[OsString]) -> Result<ExitCode> {
+    use lumalink_core::dev;
+    // Playing needs a Nebula the target is for: one of another version (or none) is never started.
+    let Some(found) = installed_or_say() else { return Ok(ExitCode::from(1)) };
+    let inputs = inputs.resolved();
+    // A mod folder with code is built first (reload.md 5).
     let coded = path.is_dir() && jobs::has_source(path);
-    let names = found.self_description();
+    let dev_mode = path.is_dir() && found.dev_mode();
+    let names = found.self_description().or_else(|| session().names());
     let build = |folder: &Path| -> Result<(Vec<jobs::BuildLine>, bool)> {
-        let names = names.as_deref().with_context(|| say!("LumaLink.NoNames"))?;
-        let built = jobs::build_mod(folder, names, jobs::sdk_folder(None, Some(names)), None, None, &[])?;
+        let names = names.as_deref().with_context(|| session().no_names())?;
+        let built = jobs::build_mod(folder, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;
         let mut lines = built.lines;
         if let Some(jobs::BuildFailed::Platforms(why)) = &built.failed {
             lines.push(jobs::BuildLine { text: why.clone(), error: true, to_stderr: true });
@@ -571,41 +882,65 @@ fn run_game(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<Exit
             return Ok(ExitCode::from(1));
         }
     }
-    let (id, mods) = match jobs::install(path, &inputs, &found, game_args)? {
-        Install::Imported { luma, id, mods } => {
-            println!("{}", say!("LumaLink.Run.Imported", file = luma.display()));
-            (id, mods)
-        }
-        Install::NotImported { luma, why } => {
-            println!("{}", say!("LumaLink.Run.NotImported", file = luma.display(), why = why));
-            return Ok(ExitCode::from(1));
-        }
-        Install::NotPacked(report, outcome) => return print_pack(&report, outcome),
-        Install::Refused(report) => {
-            print_report(&report);
-            return Ok(ExitCode::from(1));
-        }
+    let (id, mods) = match print_install(jobs::install(path, &inputs, &found, game_args)?)? {
+        Ok(imported) => imported,
+        Err(code) => return Ok(code),
     };
     let pak = inputs.game.clone().unwrap_or_else(|| found.pak.clone());
-    let dev = if coded { id.clone() } else { None };
-    if coded && dev.is_none() {
+    let dev = if coded || dev_mode { id.clone() } else { None };
+    if (coded || dev_mode) && dev.is_none() {
         println!("{}", say!("LumaLink.Run.NoDevId"));
     }
     let mut args = game_args.to_vec();
+    let mut dev_session = None;
     if let Some(id) = &dev {
+        // Named on its own too: a session the game refuses leaves the reload of code as before.
         args.extend(["--mod-dev".into(), id.into()]);
+        if dev_mode {
+            let mut plan = dev::Plan { dev_mods: vec![id.clone()], watch: vec![path.to_path_buf()], saves, mandatory: vec![] };
+            if !no_toolkit {
+                match dev::toolkit_for(session().target.folder.as_deref(), id) {
+                    dev::Toolkit::Bundled(kit) => {
+                        println!("{}", say!("LumaLink.Run.Toolkit", file = kit.display()));
+                        plan.mandatory.push(kit);
+                    }
+                    dev::Toolkit::Own(kit) => println!("{}", say!("LumaLink.Run.OwnToolkit", file = kit.display())),
+                    dev::Toolkit::None => println!("{}", say!("LumaLink.Run.NoToolkit")),
+                }
+            }
+            let written = dev::Session::write(&dev::sessions_folder(), &plan)?;
+            args.extend(written.args());
+            dev_session = Some(written);
+        } else {
+            println!("{}", say!("LumaLink.Run.NoDevMode"));
+        }
     }
-    let (program, game) = jobs::start_game(&found, &pak, &args)?;
+    let (program, mut game) = jobs::start_game(&found, &pak, &args)?;
     println!("{}", say!("LumaLink.Run.Started", program = program.display()));
     let Some(id) = dev else { return Ok(ExitCode::SUCCESS) };
-    println!("{}", say!("LumaLink.Run.DevMode", id = id));
-    let mut watch = lumalink_core::dev::Watch::new(path, &id, &mods, game);
+    let mut served = found.reload_kinds();
+    if let Some(written) = dev_session {
+        match written.wait(&mut game, dev::TAKE_WITHIN) {
+            dev::Took::Taken => println!("{}", lumalink_core::dev::session_words(saves)),
+            _ => {
+                eprintln!("{}", say!("LumaLink.Run.DevSessionOff"));
+                served = [dev::Kind::Code].into();
+            }
+        }
+        written.end();
+    }
+    println!("{}", dev::playing(&id, &served));
+    let mut watch = dev::Watch::new(path, &id, &mods, game).serving(&served);
     let mut install = |folder: &Path| -> Result<Option<String>> {
-        Ok(match jobs::install(folder, &inputs, &found, game_args)? {
+        Ok(match jobs::install_for_reload(folder, &inputs, &found, game_args)? {
             Install::Imported { .. } => None,
             Install::NotImported { why, .. } => Some(why),
             Install::NotPacked(report, _) | Install::Refused(report) => {
                 print_report(&report);
+                Some(say!("LumaLink.Run.NotPacked"))
+            }
+            Install::PackRefused(report) => {
+                lumalink_core::modpack::report_lines(&report).iter().for_each(|l| println!("{l}"));
                 Some(say!("LumaLink.Run.NotPacked"))
             }
         })
@@ -622,15 +957,25 @@ fn run_game(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<Exit
 
 /// One thing dev mode saw, said (`lumalink run`).
 fn dev_event(event: &lumalink_core::dev::Event, print_lines: &dyn Fn(&[jobs::BuildLine])) {
-    use lumalink_core::dev::Event;
+    use lumalink_core::dev::{Event, Kind};
     match event {
         Event::Building => println!("{}", say!("LumaLink.Run.Building")),
         Event::Built { lines, .. } => print_lines(lines),
         Event::NotInstalled(why) => eprintln!("{}", say!("LumaLink.Run.NotReloaded", why = why)),
-        Event::Asked(n) => println!("{}", say!("LumaLink.Run.Asked", n = n)),
-        Event::Reloaded(answer) if answer.ok => println!("{}", say!("LumaLink.Run.Reloaded")),
+        Event::Asked { n, kind: Kind::Code, .. } => println!("{}", say!("LumaLink.Run.Asked", n = n)),
+        Event::Asked { n, kind, paths } => println!("{}", say!("LumaLink.Run.AskedFiles", kind = kind.words(), count = paths, n = n)),
+        Event::Reloaded(answer) if answer.ok && answer.kind == Kind::Code => println!("{}", say!("LumaLink.Run.Reloaded")),
+        Event::Reloaded(answer) if answer.ok => {
+            println!("{}", say!("LumaLink.Run.ReloadedKind", kind = answer.kind.words(), count = answer.count, ms = answer.ms));
+            if !answer.why.is_empty() {
+                println!("{}", answer.why);
+            }
+            if answer.restart {
+                println!("{}", say!("LumaLink.Run.Restart"));
+            }
+        }
         Event::Reloaded(answer) => eprintln!("{}", say!("LumaLink.Run.NotReloaded", why = answer.why)),
-        Event::ContentChanged => println!("{}", say!("LumaLink.Run.ContentLater")),
+        Event::Later(kind) => println!("{}", say!("LumaLink.Run.KindLater", kind = kind.words())),
         Event::GameEnded => println!("{}", say!("LumaLink.Run.GameEnded")),
     }
 }
@@ -639,15 +984,12 @@ fn dev_event(event: &lumalink_core::dev::Event, print_lines: &dyn Fn(&[jobs::Bui
 /// written beside the folder, then the mod's check.
 /// A part of a mod by command (`lumalink_core::add`), or a character. An option the item does not
 /// take, or one it needs and was not given, is refused by name before anything is read.
-fn add(command: Command) -> Result<ExitCode> {
+fn add(args: AddArgs) -> Result<ExitCode> {
     use lumalink_core::add::{self, Added, LayerPart, OptionPart, Part};
-    let Command::Add {
+    let AddArgs {
         what, value, folder, replaces, as_asset, joints, version, why, hosts, roots, kind, default, name, summary, min, max, step, values,
         max_length, when_options, when_regions, when_languages, when_platforms, when_code, at, layer, region, inputs,
-    } = command
-    else {
-        unreachable!("add is called with add")
-    };
+    } = args;
     if !add::Part::WORDS.contains(&what.as_str()) {
         bail!(say!("LumaLink.Add.What", value = what, list = add::Part::WORDS.join(", ")));
     }
@@ -746,6 +1088,7 @@ fn add(command: Command) -> Result<ExitCode> {
         "picture" => Part::Picture { from },
         "save" => Part::Save { from, region: text(region), why: text(why) },
         "script" => Part::Script { name: value },
+        "patch" => Part::Patch { at: value, layer },
         _ => unreachable!("every word of Part::WORDS"),
     };
     match add::add(&folder, &part, &check)? {
@@ -769,7 +1112,7 @@ fn add(command: Command) -> Result<ExitCode> {
 /// The editor server, reading the game from --names, else the installed game's self-description. Without
 /// either it serves the language alone (the game's names are then not known, which its diagnostics say).
 fn lsp(names: Option<PathBuf>, sdk: Option<PathBuf>, no_installed: bool) -> Result<ExitCode> {
-    let folder = names.or_else(|| if no_installed { None } else { installed().and_then(|f| f.self_description()) });
+    let folder = names.or_else(|| if no_installed { None } else { session().names() });
     let sdk = sdk_folder(sdk, folder.as_deref());
     let game = match &folder {
         Some(folder) => {
@@ -792,10 +1135,20 @@ fn lsp(names: Option<PathBuf>, sdk: Option<PathBuf>, no_installed: bool) -> Resu
     Ok(ExitCode::from(code as u8))
 }
 
-/// The mod's tests through the harness (`jobs::test`), each verdict and each check said; exit 0 only when
-/// every test passed on every renderer.
+/// The mod's tests: its `test` blocks (test_blocks) and its test folders through the harness (`jobs::test`), each
+/// verdict and each check said; exit 0 only when every test passed, on every renderer.
 #[allow(clippy::too_many_arguments)]
 fn test(folder: &Path, bin: Option<PathBuf>, runner: Option<PathBuf>, python: Option<PathBuf>, work: Option<PathBuf>, lock: Option<PathBuf>, renderer: Option<String>, game: Option<PathBuf>) -> Result<ExitCode> {
+    use lumalink_core::test_blocks;
+    if !folder.join("luma.json").is_file() {
+        bail!(say!("LumaLink.Add.NoMod", folder = folder.display()));
+    }
+    let blocks = test_blocks::blocks(folder);
+    // The harness runs when the mod has test folders or `test game` blocks; plain blocks alone need no game run.
+    let harness = !jobs::test_folders(folder)?.is_empty() || !blocks.game.is_empty();
+    if !harness && blocks.plain.is_empty() {
+        bail!(say!("LumaLink.Test.NoTests", folder = folder.join("tests").display()));
+    }
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     // Without a bin folder: the installed game's version folder, with the installed game.pak for each run (the folder
     // has no pak.path). A bin folder that is an install's version folder (<install>/versions/<version>) plays that
@@ -808,10 +1161,44 @@ fn test(folder: &Path, bin: Option<PathBuf>, runner: Option<PathBuf>, python: Op
         }
         None => match installed().and_then(|i| i.version.clone().map(|v| (v, i.pak.clone()))) {
             Some((version, pak)) => (version, Some(pak)),
-            None => bail!(say!("LumaLink.Test.NoBin")),
+            // Without a build folder the tests run in the installed Nebula: one of another version (or none) is never
+            // started, and the refusal says what still works and what to do.
+            None => {
+                eprintln!("{}", link_refusal().unwrap_or_else(|| say!("LumaLink.Test.NoBin")));
+                return Ok(ExitCode::from(1));
+            }
         },
     };
     let pak = game.or(pak);
+    let work = work.unwrap_or_else(|| {
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into());
+        folder.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(format!("{name}-tests"))
+    });
+    // A work folder inside the mod folder would be copied into the game with the mod, each run inside the last.
+    let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    if whole(&work).starts_with(whole(folder)) {
+        bail!(say!("LumaLink.Test.WorkInside", work = work.display(), folder = folder.display()));
+    }
+    // The game's self-description folder is `luma` in its program folder, the mods it comes with in its `mods`.
+    let names = env("LUMA_NAMES").unwrap_or_else(|| Some(bin.join("luma")).filter(|p| p.is_dir()).unwrap_or_else(|| bin.clone()));
+    // The test blocks: the mod's test build for this system, in a copy of the mod under the work folder.
+    let under = if blocks.is_empty() { None } else { Some(test_build(folder, &work, &names)?) };
+    let mut blocks_passed = true;
+    if let (Some(under), false) = (&under, blocks.plain.is_empty()) {
+        let exe = std::env::current_exe().with_context(|| say!("LumaLink.Test.Block.NoProcess", path = "lumalink"))?;
+        let outcome = test_blocks::run_plain(&exe, &under.library, &under.folder.join("luma.json"), &blocks.plain, test_blocks::PLAIN_LIMIT)?;
+        eprint!("{}", outcome.said);
+        for line in &outcome.log {
+            println!("{line}");
+        }
+        for line in test_blocks::lines(&outcome, false) {
+            println!("{line}");
+        }
+        blocks_passed = outcome.all_passed() && outcome.before.is_empty();
+    }
+    if !harness {
+        return Ok(if blocks_passed { ExitCode::SUCCESS } else { ExitCode::from(1) });
+    }
     // The test parts: a build folder's own (a Nebula tree's build), else the test kit installed with LumaLink (the
     // game ships none): its runner, its test extension, and the game half built from its source.
     let kit = if bin.join(TEST_EXTENSION).is_file() { None } else { Some(jobs::test_kit().filter(|k| k.join(TEST_EXTENSION).is_file()).with_context(|| say!("LumaLink.Test.NoKit"))?) };
@@ -823,19 +1210,8 @@ fn test(folder: &Path, bin: Option<PathBuf>, runner: Option<PathBuf>, python: Op
         bail!(say!("LumaLink.Test.NoRunner", path = kit.as_deref().unwrap_or(bin.as_path()).join("tools/lumacore/luma_test.py").display()));
     };
     let python = python.or_else(|| env("LUMALINK_PYTHON")).unwrap_or_else(|| PathBuf::from("python"));
-    let work = work.unwrap_or_else(|| {
-        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into());
-        folder.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(format!("{name}-tests"))
-    });
-    // A work folder inside the mod folder would be copied into the game with the mod, each run inside the last.
-    let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    if whole(&work).starts_with(whole(folder)) {
-        bail!(say!("LumaLink.Test.WorkInside", work = work.display(), folder = folder.display()));
-    }
     let lock = lock.or_else(|| env("LUMA_TEST_LOCK")).unwrap_or_else(|| work.join("run.lock"));
     // The mod's code is built by `lumalink build` (every platform) before its tests run.
-    // The game's self-description folder is `luma` in its program folder, the mods it comes with in its `mods`.
-    let names = env("LUMA_NAMES").unwrap_or_else(|| Some(bin.join("luma")).filter(|p| p.is_dir()).unwrap_or_else(|| bin.clone()));
     let build = |f: &Path| build_for_test(f, &names);
     let (extension, half) = match &kit {
         Some(k) => {
@@ -845,7 +1221,17 @@ fn test(folder: &Path, bin: Option<PathBuf>, runner: Option<PathBuf>, python: Op
         }
         None => (None, None),
     };
-    let setup = jobs::TestSetup { bin, pak, runner, python, work, lock, renderer, extension, half };
+    // The `test game` blocks: one more harness test, written beside the test build, whose mod is the test build.
+    let game_test = match &under {
+        Some(under) if !blocks.game.is_empty() => {
+            let at = work.join("game-tests").join(test_blocks::GAME_TEST);
+            test_blocks::write_game_test(&at, &under.folder, &under.id, blocks.game.len(), GAME_TESTS_SECONDS)?;
+            Some(at)
+        }
+        _ => None,
+    };
+    let extra: Vec<PathBuf> = game_test.iter().cloned().collect();
+    let setup = jobs::TestSetup { bin, pak, runner, python, work, lock, renderer, extension, half, extra };
     let mut each = |run: &jobs::TestRun| {
         let name = run.test.display();
         if run.results.is_empty() {
@@ -857,26 +1243,86 @@ fn test(folder: &Path, bin: Option<PathBuf>, runner: Option<PathBuf>, python: Op
             for (check, result, actual) in &r.checks {
                 println!("{}", say!("LumaLink.Test.Check", result = result, check = check, actual = actual));
             }
+            // The game tests one by one, from what the run left (its facts).
+            if let (Some(at), Some(under), Some(run_folder)) = (&game_test, &under, r.file.parent()) {
+                if run.test == *at {
+                    for line in test_blocks::lines(&test_blocks::game_outcome(run_folder, &under.id, &blocks.game), true) {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        for why in &run.unreadable {
+            println!("{why}");
+        }
+        if !run.results.is_empty() {
+            for renderer in run.missing() {
+                println!("{}", say!("LumaLink.Test.NoResultOn", test = name, renderer = renderer));
+            }
         }
     };
     let runs = jobs::test(folder, &setup, &build, &mut each)?;
     let passed = runs.iter().filter(|r| r.passed()).count();
     println!("{}", say!("LumaLink.Test.Summary", passed = passed, count = runs.len(), work = setup.work.display()));
-    Ok(if passed == runs.len() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    Ok(if passed == runs.len() && blocks_passed { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// How long the `test game` blocks may take together, in seconds (the harness test's `limit_seconds`); a mod whose
+/// game tests need longer writes them as a test folder with its own limit.
+const GAME_TESTS_SECONDS: u32 = 600;
+
+/// A mod's test build (test_blocks): the copy it was built in, the mod's id, and the library for this system.
+struct TestBuild {
+    folder: PathBuf,
+    id: String,
+    library: PathBuf,
+}
+
+/// The mod in `folder` copied under `work` and built there as a test build for this system: the `test` blocks written.
+fn test_build(folder: &Path, work: &Path, names: &Path) -> Result<TestBuild> {
+    let Some(host) = lumalink_core::build::HOST else {
+        bail!(say!("LumaLink.Test.NotBuilt", folder = folder.display(), why = say!("LumaLink.Test.Block.NoHost")));
+    };
+    let manifest: serde_json::Value = std::fs::read(folder.join("luma.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .with_context(|| say!("LumaLink.CannotRead", path = folder.join("luma.json").display()))?;
+    let id = manifest.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let copy = work.join("under-test").join(if id.is_empty() { "mod" } else { id.as_str() });
+    lumalink_core::test_blocks::copy_for_tests(folder, &copy)?;
+    let built = jobs::build_mod_as(&copy, names, sdk_folder(None, Some(names)), None, None, &[host.to_string()], &jobs::NeedsFrom { mods: None, no_installed: true }, true)?;
+    for line in &built.lines {
+        if line.to_stderr {
+            eprint!("{}", line.text);
+        } else {
+            println!("{}", line.text);
+        }
+    }
+    match built.failed {
+        Some(jobs::BuildFailed::Script(count)) => bail!(say!("LumaLink.Test.NotBuilt", folder = folder.display(), why = say!("LumaLink.Build.ScriptErrors", count = count))),
+        Some(jobs::BuildFailed::Platforms(why)) => bail!(say!("LumaLink.Test.NotBuilt", folder = folder.display(), why = why)),
+        None => {}
+    }
+    let code = copy.join("code").join(host);
+    let library = std::fs::read_dir(&code)
+        .ok()
+        .and_then(|e| e.flatten().map(|e| e.path()).find(|p| p.is_file() && p.file_stem().is_some_and(|s| s == "mod")))
+        .with_context(|| say!("LumaLink.CannotRead", path = code.display()))?;
+    Ok(TestBuild { folder: copy, id, library })
 }
 
 /// `lumalink build`: the mod's LumaScript checked, written as C and built into `code/<platform>/mod.<ending>` for each
-/// platform given, all nine by default (plans 4.3, 8.4).
-fn build(folder: &Path, names: &Path, sdk: Option<PathBuf>, clang: Option<PathBuf>, work: Option<PathBuf>, platforms: &[String]) -> Result<ExitCode> {
-    Ok(match build_mod(folder, names, sdk, clang, work, platforms)? {
+/// platform given; by default every one the game runs on and every one the mod lists already (build::default_platforms).
+fn build(folder: &Path, names: &Path, sdk: Option<PathBuf>, clang: Option<PathBuf>, work: Option<PathBuf>, platforms: &[String], needs: &jobs::NeedsFrom) -> Result<ExitCode> {
+    Ok(match build_mod(folder, names, sdk, clang, work, platforms, needs)? {
         None => ExitCode::SUCCESS,
         Some(_) => ExitCode::from(1),
     })
 }
 
 /// [`build`]'s work: None built, or the count of script errors (each said).
-fn build_mod(folder: &Path, names: &Path, sdk: Option<PathBuf>, clang: Option<PathBuf>, work: Option<PathBuf>, platforms: &[String]) -> Result<Option<usize>> {
-    let built = jobs::build_mod(folder, names, sdk_folder(sdk, Some(names)), clang, work, platforms)?;
+fn build_mod(folder: &Path, names: &Path, sdk: Option<PathBuf>, clang: Option<PathBuf>, work: Option<PathBuf>, platforms: &[String], needs: &jobs::NeedsFrom) -> Result<Option<usize>> {
+    let built = jobs::build_mod(folder, names, sdk_folder(sdk, Some(names)), clang, work, platforms, needs)?;
     for line in &built.lines {
         if line.to_stderr {
             eprint!("{}", line.text);
@@ -902,7 +1348,8 @@ fn build_for_test(folder: &Path, names: &Path) -> Result<()> {
         .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     let platforms = if listed.is_empty() { lumalink_core::build::HOST.into_iter().map(str::to_string).collect() } else { listed };
-    match build_mod(folder, names, None, None, None, &platforms)? {
+    // The game under test is the bin folder's, not the installed one: no needed mod comes from the installed game.
+    match build_mod(folder, names, None, None, None, &platforms, &jobs::NeedsFrom { mods: None, no_installed: true })? {
         None => Ok(()),
         Some(count) => bail!(say!("LumaLink.Test.NotBuilt", folder = folder.display(), why = say!("LumaLink.Build.ScriptErrors", count = count))),
     }
@@ -923,10 +1370,18 @@ fn print_report(report: &Report) {
     }
 }
 
-fn new_mod(folder: &Path, id: &str, name: &str, summary: &str, authors: &[String]) -> Result<ExitCode> {
-    match jobs::new_mod(folder, id, name, summary, authors)? {
+fn new_mod(folder: &Path, template: &str, id: &str, name: &str, summary: &str, authors: &[String]) -> Result<ExitCode> {
+    use lumalink_core::templates;
+    match jobs::new_from(folder, template, id, name, summary, authors)? {
         NewMod::Made(folder) => {
-            println!("{}", say!("LumaLink.Made", folder = folder.display()));
+            if template == templates::DEFAULT {
+                println!("{}", say!("LumaLink.Made", folder = folder.display()));
+            } else {
+                println!("{}", say!("LumaLink.New.FromTemplate", folder = folder.display(), template = template, about = templates::about(template)));
+            }
+            if templates::spec(template)?.pack {
+                println!("{}", say!("LumaLink.New.ModpackNext", id = id));
+            }
             Ok(ExitCode::SUCCESS)
         }
         NewMod::Refused(report) => {
@@ -937,10 +1392,10 @@ fn new_mod(folder: &Path, id: &str, name: &str, summary: &str, authors: &[String
 }
 
 /// The mod at `from` as the mod folder `folder` in the one form, then checked as `check` checks it.
-fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<String>, authors: Vec<String>, accept_losses: bool) -> Result<ExitCode> {
+fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<String>, authors: Vec<String>, accept_losses: bool, base: Option<PathBuf>) -> Result<ExitCode> {
     use lumalink_core::convert::Given;
     let check = Inputs { names: None, platforms: vec![], game, no_installed: false, mods: None }.resolved();
-    match jobs::convert(from, folder, &Given { name, authors, accept_losses }, &check)? {
+    match jobs::convert(from, folder, &Given { name, authors, accept_losses, base }, &check)? {
         jobs::Convert::Losses(losses) => {
             for (path, why) in &losses.0 {
                 println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
@@ -948,19 +1403,25 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
             println!("{losses}");
             Ok(ExitCode::from(1))
         }
+        jobs::Convert::NeedsGame(why) => bail!("{why}\n{}", say!("LumaLink.Convert.GiveGame")),
         jobs::Convert::Done { converted, report } => {
             for note in &converted.notes {
+                // A loss here was accepted (--accept-losses): it is left out, not an error (MODQA-019).
                 let level = match note.level {
                     lumalink_core::plan::Level::Info => say!("LumaLink.Level.Note"),
-                    _ => say!("LumaLink.Level.Error"),
+                    lumalink_core::plan::Level::Lost => say!("LumaLink.Level.LeftOut"),
+                    lumalink_core::plan::Level::Blocked => say!("LumaLink.Level.Error"),
                 };
                 println!("  {level}: {}", note.text);
             }
             for (path, why) in &converted.left_out {
                 println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
             }
-            println!("{}", say!("LumaLink.Convert.Done", folder = folder.display(), files = converted.files, textures = converted.textures));
-            print_report(&report);
+            println!("{}", lumalink_core::convert::done_line(folder, &converted));
+            let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
+            for line in jobs::check_of_lines(&report, &name) {
+                println!("{line}");
+            }
             Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
     }
@@ -968,16 +1429,70 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
 
 fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<ExitCode> {
     let inputs = inputs.resolved();
-    // Code older than its source is built first, as the window and `lumalink run` do: what is packed is the source.
-    if jobs::code_out_of_date(folder) {
-        let names = inputs.names.clone().with_context(|| say!("LumaLink.NoNames"))?;
-        if build_mod(folder, &names, None, None, None, &[])?.is_some() {
+    // Code not built from what the folder holds now, with this LumaLink and against the self-description pack checks
+    // with, is built first, as the window and `lumalink run` do: what is packed is the source.
+    if jobs::has_source(folder) {
+        let names = inputs.names.clone().with_context(|| session().no_names())?;
+        // Built with the needed mods the check finds them in.
+        let needs = jobs::NeedsFrom::from(&inputs);
+        if jobs::code_out_of_date(folder, &names, sdk_folder(None, Some(&names)).as_deref(), &needs) && build_mod(folder, &names, None, None, None, &[], &needs)?.is_some() {
             println!("{}", say!("LumaLink.NotPacked.Errors"));
             return Ok(ExitCode::from(1));
         }
     }
     let (report, outcome) = jobs::pack(folder, output, &inputs)?;
     print_pack(&report, outcome)
+}
+
+/// `lumalink pack-modpack`: a modpack folder written as a .lumas once the pack check passes it.
+fn pack_modpack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<ExitCode> {
+    let (report, packed) = lumalink_core::modpack::pack_modpack(folder, output, &inputs.resolved())?;
+    lumalink_core::modpack::report_lines(&report).iter().for_each(|l| println!("{l}"));
+    match packed {
+        Some(p) => {
+            println!("{}", say!("LumaLink.Modpack.Packed", file = p.file.display(), members = p.members, bytes = p.bytes));
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            println!("{}", say!("LumaLink.Modpack.NotPacked"));
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+/// `lumalink profile`: the player's mod profiles listed, or one exported as a .lumas.
+fn profile_command(action: &str, profile: Option<&str>, output: Option<PathBuf>, about: Option<lumalink_core::modpack::About>, inputs: &Inputs) -> Result<ExitCode> {
+    use lumalink_core::modpack;
+    let data = lumalink_core::installed::data_folder().with_context(|| say!("LumaLink.Update.NoFolder"))?;
+    match action {
+        "export" => {
+            let about = about.with_context(|| say!("LumaLink.Profile.NeedsAbout"))?;
+            let output = output.unwrap_or_else(|| PathBuf::from(format!("{}-{}.{}", about.id, about.version, modpack::ENDING)));
+            let exported = modpack::export_profile(&data, profile, &about, &output, &inputs.resolved())?;
+            exported.left_out.iter().for_each(|id| println!("{}", say!("LumaLink.Profile.LeftOut", id = id)));
+            modpack::report_lines(&exported.report).iter().for_each(|l| println!("{l}"));
+            match exported.packed {
+                Some(p) => {
+                    println!("{}", say!("LumaLink.Modpack.Packed", file = p.file.display(), members = p.members, bytes = p.bytes));
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => {
+                    println!("{}", say!("LumaLink.Modpack.NotPacked"));
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+        _ => {
+            if profile.is_some() {
+                bail!(say!("LumaLink.Target.NoValue"));
+            }
+            for row in modpack::profiles(&data)? {
+                let mark = if row.active { "*" } else { " " };
+                println!("{mark} {}", say!("LumaLink.Profile.Entry", name = row.name, on = row.on));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 /// A pack's report and what came of it, with the exit status.
@@ -1008,7 +1523,7 @@ fn print_pack(report: &Report, outcome: PackOutcome) -> Result<ExitCode> {
 /// then the names of the files in `store` (columns no name covers are shown by their hash, said on stderr when the
 /// game's names are missing).
 fn column_names(self_description: Option<&Path>, store: &Path) -> Result<ColumnNames> {
-    let installed_self = || installed().and_then(|f| f.self_description()).map(|n| n.join("smg_game.luma-self.json")).filter(|p| p.is_file());
+    let installed_self = || session().names().map(|n| n.join("smg_game.luma-self.json")).filter(|p| p.is_file());
     let mut names = match self_description.map(Path::to_path_buf).or_else(installed_self) {
         Some(path) => ColumnNames::from_self_description(&std::fs::read(&path).with_context(|| say!("LumaLink.CannotRead", path = path.display()))?, &path)?,
         None => ColumnNames::none(),
@@ -1033,6 +1548,24 @@ fn list(what: &str, game: Option<&Path>, self_description: Option<&Path>, filter
     let Some(game) = game else {
         if filter.is_some() {
             bail!(say!("LumaLink.FilterForGame"));
+        }
+        // A modpack: its entries, then its members as its pack.json and the pack check read them.
+        if lumalink_core::modpack::is_modpack(Path::new(what)) && Path::new(what).is_file() {
+            let report = lumalink_core::modpack::check(Path::new(what), &jobs::Inputs::none())?;
+            let Ok(entries) = lumalink_core::luma_file::list(Path::new(what)) else {
+                lumalink_core::modpack::report_lines(&report).iter().for_each(|l| println!("{l}"));
+                return Ok(ExitCode::from(1));
+            };
+            let (stored, deflate) = (say!("LumaLink.Method.Stored"), say!("LumaLink.Method.Deflate"));
+            let width = stored.chars().count().max(deflate.chars().count());
+            for e in entries {
+                println!("{:>12} {:>12} {:<width$} {}", e.unpacked, e.packed, if e.stored { &stored } else { &deflate }, e.name);
+            }
+            for m in &report.members {
+                let place = m.file.clone().or_else(|| m.url.clone()).unwrap_or_default();
+                println!("{}", say!("LumaLink.Modpack.Member", id = m.id, version = m.version, place = place));
+            }
+            return Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) });
         }
         let (entries, damaged) = match jobs::list_luma(Path::new(what))? {
             LumaList::Entries { entries, damaged } => (entries, damaged),
@@ -1063,7 +1596,7 @@ fn list(what: &str, game: Option<&Path>, self_description: Option<&Path>, filter
         }
         "models" => {
             for m in inspect::list_models(game, filter)? {
-                println!("{}", say!("LumaLink.List.Model", path = m.path, count = m.animations.len()));
+                inspect::model_lines(&m, filter.is_some()).iter().for_each(|line| println!("{line}"));
             }
         }
         "sounds" => {
@@ -1140,12 +1673,14 @@ fn format(paths: &[PathBuf], check: bool) -> Result<ExitCode> {
 /// `lumalink services`: what the SDK's services give scripts, a line a part, tab separated, for the services' pages
 /// (they generate from the headers and read whether each function is a script's from here). A header whose face
 /// cannot be read is said as `build` says it.
-fn services(sdk: Option<PathBuf>, unreachable: bool) -> Result<ExitCode> {
-    let names = installed().and_then(|f| f.self_description());
+fn services(sdk: Option<PathBuf>, unreachable: bool, forms: bool) -> Result<ExitCode> {
+    let names = session().names();
     let Some(sdk) = sdk_folder(sdk, names.as_deref()) else {
-        // No game is installed: the place it would have looked is LUMA_INCLUDE.
-        let looked = names.as_deref().map_or_else(|| "LUMA_INCLUDE".to_string(), |n| n.join("sdk").display().to_string());
-        bail!(say!("LumaLink.Build.NoSdk", folder = looked));
+        // No game is installed and no target has an SDK: say so, and the ways to give one.
+        match names {
+            Some(n) => bail!(say!("LumaLink.Build.NoSdk", folder = n.join("sdk").display())),
+            None => bail!(say!("LumaLink.Services.NoSdk")),
+        }
     };
     if !sdk.join("luma.h").is_file() {
         bail!(say!("LumaLink.Build.NoSdk", folder = sdk.display()));
@@ -1154,12 +1689,131 @@ fn services(sdk: Option<PathBuf>, unreachable: bool) -> Result<ExitCode> {
     for e in &unread {
         eprintln!("{}", say!("LumaLink.Build.ServiceUnread", why = e));
     }
-    for (kind, name, reach) in services.reach() {
-        if !(unreachable && reach == "script") {
-            println!("{kind}	{name}	{reach}");
+    if forms {
+        for (service, function, form, wait) in lumascript::check::service_forms(&services) {
+            println!("form	{service}	{function}	{}", form.as_deref().unwrap_or("-"));
+            if let Some(wait) = wait {
+                println!("wait	{service}	{function}	{wait}");
+            }
+        }
+    } else {
+        for (kind, name, reach) in services.reach() {
+            if !(unreachable && reach == "script") {
+                println!("{kind}	{name}	{reach}");
+            }
         }
     }
     Ok(if unread.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// `lumalink target`: `list` each target with its SDK, its game files and the installed Nebula against it; `use` one;
+/// `add` a target's SDK; `sync` the installed Nebula's own.
+fn target(action: &str, value: Option<&str>, asked: bool) -> Result<ExitCode> {
+    use lumalink_core::installed::GameLink;
+    use lumalink_core::targets::{self, Origin, Session};
+    match (action, value) {
+        ("use", Some(name)) => {
+            let t = targets::use_target(name)?;
+            println!("{}", say!("LumaLink.Target.Chosen", name = t.name(), id = t.id()));
+            Ok(ExitCode::SUCCESS)
+        }
+        ("add", Some(from)) => {
+            let t = targets::add(Path::new(from))?;
+            println!("{}", say!("LumaLink.Target.Added", name = t.name(), id = t.id(), folder = t.folder.as_deref().unwrap_or(Path::new("")).display()));
+            let toolkit = match t.folder.as_deref().and_then(lumalink_core::dev::toolkit) {
+                Some(file) => say!("LumaLink.Target.Toolkit", file = file.file_name().unwrap_or_default().to_string_lossy()),
+                None => say!("LumaLink.Target.Toolkit.None"),
+            };
+            println!("{toolkit}");
+            Ok(ExitCode::SUCCESS)
+        }
+        ("sync", None) => {
+            let t = targets::sync()?;
+            println!("{}", say!("LumaLink.Target.Synced", name = t.name(), id = t.id(), folder = t.folder.as_deref().unwrap_or(Path::new("")).display()));
+            Ok(ExitCode::SUCCESS)
+        }
+        ("use" | "add", None) => bail!(say!("LumaLink.Target.NeedsValue", action = action)),
+        (_, Some(_)) => bail!(say!("LumaLink.Target.NoValue")),
+        _ => {
+            let chosen = session().target.id().to_string();
+            let found = lumalink_core::installed::Installed::find();
+            for t in targets::all() {
+                let mark = if t.id() == chosen { "*" } else { " " };
+                println!("{mark} {}", say!("LumaLink.Target.Entry", name = t.name(), id = t.id(), nebula = t.manifest.nebula));
+                let sdk = match (t.origin, &t.folder) {
+                    (Origin::Own, _) | (_, None) => say!("LumaLink.Target.Sdk.None"),
+                    (Origin::Bundled, Some(f)) => say!("LumaLink.Target.Sdk.Bundled", folder = f.display()),
+                    (Origin::Added, Some(f)) => say!("LumaLink.Target.Sdk.Added", folder = f.display()),
+                };
+                println!("    {sdk}");
+                if let Some(folder) = &t.folder {
+                    let toolkit = match lumalink_core::dev::toolkit(folder) {
+                        Some(file) => say!("LumaLink.Target.Toolkit", file = file.file_name().unwrap_or_default().to_string_lossy()),
+                        None => say!("LumaLink.Target.Toolkit.None"),
+                    };
+                    println!("    {toolkit}");
+                }
+                let s = Session::of(t.clone(), found.clone());
+                let game = match (&s.link, t.imported_game()) {
+                    (GameLink::Ready { installed, .. }, _) => say!("LumaLink.Target.Game.Installed", path = installed.pak.display()),
+                    (_, Some(pak)) => say!("LumaLink.Target.Game.Imported", path = pak.display()),
+                    _ => say!("LumaLink.Target.Game.None"),
+                };
+                println!("    {game}");
+                println!("    {}", say!("LumaLink.Target.Nebula", status = s.link.status()));
+            }
+            if asked {
+                println!("{}", say!("LumaLink.Target.AskedOnce"));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// `lumalink import`: the chosen target's game files prepared from the player's disc (`targets::import_disc`), with
+/// its progress on stderr; or removed.
+/// A command's failure said and given exit code 1: the refusals of `target` and `import`, which change nothing.
+fn refused_as_1(done: Result<ExitCode>) -> Result<ExitCode> {
+    done.or_else(|e| {
+        eprintln!("lumalink: {e:#}");
+        Ok(ExitCode::from(1))
+    })
+}
+
+fn import(disc: Option<&Path>, remove: bool) -> Result<ExitCode> {
+    let target = &session().target;
+    if remove {
+        let removed = lumalink_core::targets::remove_imported(target)?;
+        println!("{}", if removed { say!("LumaLink.Import.Removed", name = target.name()) } else { say!("LumaLink.Import.NoneToRemove", name = target.name()) });
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(disc) = disc else { return Ok(ExitCode::from(2)) };
+    use std::io::{IsTerminal, Write};
+    let terminal = std::io::stderr().is_terminal();
+    eprintln!("{}", say!("LumaLink.Import.Reading", disc = disc.display(), name = target.name()));
+    let mut shown = u64::MAX;
+    let mut progress = |done: u64, whole: u64| {
+        let percent = (done * 100).checked_div(whole).unwrap_or(0);
+        // A terminal sees one line that counts up; a log, a line every tenth.
+        if percent != shown && (terminal || percent.is_multiple_of(10)) {
+            shown = percent;
+            let line = say!("LumaLink.Import.Progress", percent = percent);
+            if terminal {
+                eprint!("\r{line}");
+                let _ = std::io::stderr().flush();
+            } else {
+                eprintln!("{line}");
+            }
+        }
+        true
+    };
+    let imported = lumalink_core::targets::import_disc(target, disc, &mut progress);
+    if terminal {
+        eprintln!();
+    }
+    let imported = imported?;
+    println!("{}", say!("LumaLink.Import.Done", name = target.name(), path = imported.pak.display(), game = imported.game_id));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn explain(code: &str) -> Result<ExitCode> {

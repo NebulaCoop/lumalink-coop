@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
+
 // kit.cutscene: scripted scenes of shots and lines, waited on, skippable.
 // A scene is a task: it takes the main camera (kit.camera take: the newest holds it), turns the player's
 // control off, shows the game's own letterbox (CinemaFrame, as the game's demos do), and runs its shots in order.
@@ -18,7 +21,8 @@
 // Skipping: the game's pause button (MR::isPressedPause), read every frame of a skippable scene; a skipped scene ends
 // at once and play gives false. The game's pause menu does not open while a scene plays. Every way out (its end, a
 // skip, a newer scene, its mod stopping) puts everything back: the camera, the letterbox, the world, the player's
-// control, the music.
+// control, the music. A scene's music plays over the kit's (kit.stage's music_over): at its end the galaxy's music a mod
+// gave (kit.stage's music) plays again, else the game's.
 // One scene plays at a time for all mods: a newer one ends the one before (false to its waiter).
 // Data: kit/cutscene/<id>.json of the calling mod, read by find(); actors by placement name
 // (the first live object of that name), eyes as numbers.
@@ -59,7 +63,8 @@ var scene_owner: u64 = 0
 var control: camera.Control? = none
 var holding: bool = false
 var letterboxed: bool = false
-var music_on: bool = false
+// The scene's music claim (kit.stage's music_over); 0: none.
+var music_claim: u64 = 0
 // The pause button that skipped a scene is still held: the game's pause menu waits for it to be let go.
 var skip_held: bool = false
 
@@ -72,7 +77,13 @@ fn hold_world(asked: bool) {
         time.hold()
         holding = true
     }
-    if not held and holding {
+    if not held {
+        let_world_go()
+    }
+}
+
+fn let_world_go() {
+    if holding {
         time.release()
         holding = false
     }
@@ -85,20 +96,23 @@ fn put_back(mine: u32) {
     }
     playing = 0
     scene_owner = 0
-    hold_world(false)
+    let_world_go()
     if let c = control {
         camera.end(c)
     }
     control = none
-    if letterboxed {
-        MR::tryFrameToScreenCinemaFrame()
-        letterboxed = false
+    // A stage that ended took its letterbox and its player with it.
+    if holds("player") {
+        if letterboxed {
+            MR::tryFrameToScreenCinemaFrame()
+        }
+        MR::onPlayerControl(true)
     }
-    if music_on {
-        audio.music_restore(500)
-        music_on = false
+    letterboxed = false
+    if music_claim != 0 {
+        stage.music_end(music_claim)
+        music_claim = 0
     }
-    MR::onPlayerControl(true)
 }
 
 // The scene numbered `mine` still plays and was not skipped this frame.
@@ -131,9 +145,12 @@ fn aim(e: view.Eye) {
     }
 }
 
-// The scene played for the calling mod. true: it ran to its end; false: it was skipped, a newer scene began, or its
-// mod stopped.
+// The scene played for the calling mod. true: it ran to its end; false: it was skipped, a newer scene began, its
+// mod stopped, or its stage ended (the player fell, the stage changed); none plays outside a stage with its player.
 pub task play(s: Scene) -> bool {
+    if not holds("player") {
+        return false
+    }
     next_scene += 1
     let mine = next_scene
     // A scene playing before ends: what it holds passes to this one, put back once at this one's end.
@@ -162,19 +179,25 @@ pub task play(s: Scene) -> bool {
         letterboxed = false
     }
     if let m = s.music {
-        // The scene's music over the game's (svc.audio music: one for every mod); the game's comes back at the end.
-        audio.music(stage.sound_path(scene_owner, m), 500)
-        music_on = true
+        // The scene's music over the kit's (svc.audio music: one for every mod); what played under it again at the end.
+        // A scene that takes over from another keeps one claim: the older scene's music ends.
+        if music_claim != 0 {
+            stage.music_end(music_claim)
+        }
+        music_claim = stage.music_over(m)
     }
     var now_eye = start_eye
     for shot in s.shots {
-        if not goes_on(mine, s.skippable) {
+        if not holds("player") or not goes_on(mine, s.skippable) {
             return false
         }
         match shot {
             Shot.Look(at, from_offset, frames) => {
                 var f: u32 = 0
                 while f < frames {
+                    if not holds("player") {
+                        return false
+                    }
                     hold_world(s.holds_world)
                     // Gone: no longer there, or killed (a killed actor stays in the scene, dead).
                     guard let a = at.get() else {
@@ -194,8 +217,15 @@ pub task play(s: Scene) -> bool {
                 }
             }
             Shot.Move(from, to, frames) => {
+                if frames == 0 {
+                    now_eye = to
+                    aim(now_eye)
+                }
                 var f: u32 = 0
                 while f < frames {
+                    if not holds("player") {
+                        return false
+                    }
                     hold_world(s.holds_world)
                     now_eye = between(from, to, (f as f32 + 1.0) / (frames as f32))
                     aim(now_eye)
@@ -204,10 +234,6 @@ pub task play(s: Scene) -> bool {
                         return false
                     }
                     f += 1
-                }
-                if frames == 0 {
-                    now_eye = to
-                    aim(now_eye)
                 }
             }
             Shot.Line(speaker, line) => {
@@ -234,6 +260,9 @@ pub task play(s: Scene) -> bool {
                         // action that loops never ends by itself).
                         var f: u32 = 0
                         while f < 600 {
+                            if not holds("player") {
+                                return false
+                            }
                             guard let live = who.get() else {
                                 break
                             }
@@ -252,6 +281,9 @@ pub task play(s: Scene) -> bool {
             Shot.Wait(frames) => {
                 var f: u32 = 0
                 while f < frames {
+                    if not holds("player") {
+                        return false
+                    }
                     hold_world(s.holds_world)
                     wait 1 frames
                     if not goes_on(mine, s.skippable) {

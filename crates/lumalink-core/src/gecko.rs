@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Cheat and code lists (Gecko codes), as `.gct` files and as Dolphin's game settings: each plain write in one is a memory write like any patch's,
 //! read for what it changes in the game. Anything else in a list (a condition, a jump, inserted code) can't be read that way and is counted.
 
@@ -14,10 +16,24 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// The pairs of words of a list, in order.
-fn read_pairs(pairs: &[(u32, u32)]) -> CodeList {
+/// The most bytes one list's writes come to: the whole of the 32 MiB a code's address can name. A list past it is
+/// damaged (a real one writes kilobytes); its further lines are counted, not read, so a small file can't make
+/// gigabytes of writes (N-4052).
+pub const LIST_BYTES: usize = 0x0200_0000;
+
+/// The pairs of words of a list, in order; `left`: how many bytes of writes the list may still make (LIST_BYTES
+/// for a whole list).
+fn read_pairs(pairs: &[(u32, u32)], left: &mut usize) -> CodeList {
     let mut list = CodeList::default();
     let mut at = 0;
+    let mut push = |list: &mut CodeList, address: u32, bytes: Vec<u8>| {
+        if bytes.len() > *left {
+            list.other += 1;
+            return;
+        }
+        *left -= bytes.len();
+        list.writes.push((address, bytes));
+    };
     while at < pairs.len() {
         let (first, second) = pairs[at];
         at += 1;
@@ -32,20 +48,12 @@ fn read_pairs(pairs: &[(u32, u32)]) -> CodeList {
             continue;
         }
         let address = 0x8000_0000 | (first & 0x01FF_FFFF);
+        // A fill (8 or 16 bits, 1 to 65 536 times) is one write of its whole run, as a run of bytes (06) is.
+        let times = (second >> 16) as usize + 1;
         match base {
-            0x00 => {
-                let times = (second >> 16) + 1;
-                for i in 0..times.min(0x1000) {
-                    list.writes.push((address + i, vec![second as u8]));
-                }
-            }
-            0x02 => {
-                let times = (second >> 16) + 1;
-                for i in 0..times.min(0x1000) {
-                    list.writes.push((address + i * 2, (second as u16).to_be_bytes().to_vec()));
-                }
-            }
-            0x04 => list.writes.push((address, second.to_be_bytes().to_vec())),
+            0x00 => push(&mut list, address, vec![second as u8; times]),
+            0x02 => push(&mut list, address, (second as u16).to_be_bytes().repeat(times)),
+            0x04 => push(&mut list, address, second.to_be_bytes().to_vec()),
             0x06 => {
                 // A run of bytes, in the pairs that follow.
                 let size = second as usize;
@@ -58,7 +66,7 @@ fn read_pairs(pairs: &[(u32, u32)]) -> CodeList {
                 }
                 at += lines;
                 bytes.truncate(size);
-                list.writes.push((address, bytes));
+                push(&mut list, address, bytes);
             }
             // Inserted code: its lines come after, and it's counted once.
             0xC2 | 0xF2 => {
@@ -74,8 +82,8 @@ fn read_pairs(pairs: &[(u32, u32)]) -> CodeList {
 /// A `.gct`: a header, then pairs of words.
 pub fn from_gct(bytes: &[u8]) -> CodeList {
     let start = if bytes.len() >= 8 && bytes[..8] == [0x00, 0xD0, 0xC0, 0xDE, 0x00, 0xD0, 0xC0, 0xDE] { 8 } else { 0 };
-    let pairs: Vec<(u32, u32)> = bytes[start..].chunks_exact(8).map(|p| (word(&p[..4]), word(&p[4..]))).collect();
-    read_pairs(&pairs)
+    let pairs: Vec<(u32, u32)> = bytes[start..].as_chunks::<8>().0.iter().map(|p| (word(&p[..4]), word(&p[4..]))).collect();
+    read_pairs(&pairs, &mut LIST_BYTES.clone())
 }
 
 /// Where Nebula does a popular code natively.
@@ -148,6 +156,11 @@ const KNOWN: &[(&[&str], KnownCode)] = &[
     (&["star", "pointer"], KnownCode { route: Route::Example("gecko-spin-and-pointer"), what: "LumaLink.Gecko.What.SpinAndPointer" }),
     (&["spin", "start"], KnownCode { route: Route::Example("gecko-spin-and-pointer"), what: "LumaLink.Gecko.What.SpinAndPointer" }),
     (&["fast", "text"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.TextSpeed"), what: "LumaLink.Gecko.What.FastText" }),
+    (&["fps"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.FrameRate"), what: "LumaLink.Gecko.What.FrameRate" }),
+    (&["frame", "rate"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.FrameRate"), what: "LumaLink.Gecko.What.FrameRate" }),
+    (&["widescreen"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.AspectRatio"), what: "LumaLink.Gecko.What.Widescreen" }),
+    (&["16:9"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.AspectRatio"), what: "LumaLink.Gecko.What.Widescreen" }),
+    (&["bloom"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.Bloom"), what: "LumaLink.Gecko.What.Bloom" }),
     (&["text", "speed"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.TextSpeed"), what: "LumaLink.Gecko.What.FastText" }),
     (&["instant", "text"], KnownCode { route: Route::Setting("LumaLink.Gecko.Setting.TextSpeed"), what: "LumaLink.Gecko.What.FastText" }),
 ];
@@ -158,67 +171,185 @@ pub fn known_code(name: &str) -> Option<KnownCode> {
     KNOWN.iter().find(|(words, _)| words.iter().all(|w| lower.contains(w))).map(|(_, code)| *code)
 }
 
-/// One code of Dolphin's game settings: its `$name` (without any `[author]` after it), its pairs, and whether it is on.
+/// The three kinds of code Dolphin's game settings hold, by their sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeKind {
+    /// `[Gecko]`: Gecko codes, pairs of words.
+    Gecko,
+    /// `[ActionReplay]`: Action Replay codes, pairs of words of another form.
+    ActionReplay,
+    /// `[OnFrame]`: Dolphin's own patches, `0xADDRESS:byte|word|dword:0xVALUE`.
+    OnFrame,
+}
+
+impl CodeKind {
+    fn of(section: &str) -> Option<CodeKind> {
+        match section {
+            "gecko" => Some(CodeKind::Gecko),
+            "actionreplay" => Some(CodeKind::ActionReplay),
+            "onframe" => Some(CodeKind::OnFrame),
+            _ => None,
+        }
+    }
+
+    /// The section's name as Dolphin writes it.
+    pub fn section(self) -> &'static str {
+        match self {
+            CodeKind::Gecko => "Gecko",
+            CodeKind::ActionReplay => "ActionReplay",
+            CodeKind::OnFrame => "OnFrame",
+        }
+    }
+}
+
+/// One code of Dolphin's game settings: its `$name` (without any `[author]` after it; a code with none is named by
+/// its section and place, `[Gecko] 1`), its kind, its pairs (a Dolphin patch's writes instead), and whether it is on.
 #[derive(Debug, PartialEq)]
 pub struct NamedCode {
     pub name: String,
+    pub kind: CodeKind,
     pub pairs: Vec<(u32, u32)>,
+    pub writes: Vec<(u32, Vec<u8>)>,
     pub enabled: bool,
 }
 
-/// Dolphin's game settings, code by code.
+/// A Dolphin patch line, `0xADDRESS:byte|word|dword:0xVALUE`, as the write it makes.
+fn patch_write(line: &str) -> Option<(u32, Vec<u8>)> {
+    let mut parts = line.split(':');
+    let hex = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+    let address = hex(parts.next()?)?;
+    let kind = parts.next()?.trim().to_ascii_lowercase();
+    let value = hex(parts.next()?)?;
+    let bytes = match kind.as_str() {
+        "byte" => vec![u8::try_from(value).ok()?],
+        "word" => u16::try_from(value).ok()?.to_be_bytes().to_vec(),
+        "dword" => value.to_be_bytes().to_vec(),
+        _ => return None,
+    };
+    Some((address | 0x8000_0000, bytes))
+}
+
+/// Dolphin's game settings, code by code: `[Gecko]`, `[ActionReplay]` and `[OnFrame]`, each kind on as its own
+/// `_Enabled` section lists (all of it when it has none), off when its `_Disabled` section names it.
 pub fn ini_codes(text: &str) -> Vec<NamedCode> {
     let mut section = String::new();
     let mut codes: Vec<NamedCode> = Vec::new();
-    let mut enabled: Vec<String> = Vec::new();
-    let mut says_enabled = false;
+    let mut enabled: Vec<(CodeKind, String)> = Vec::new();
+    let mut disabled: Vec<(CodeKind, String)> = Vec::new();
+    let mut says_enabled: Vec<CodeKind> = Vec::new();
     let name_of = |line: &str| line.split('[').next().unwrap_or(line).trim().to_string();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             section = line.trim_matches(['[', ']']).to_ascii_lowercase();
-            if section == "gecko_enabled" {
-                says_enabled = true;
+            if let Some(kind) = section.strip_suffix("_enabled").and_then(CodeKind::of) {
+                says_enabled.push(kind);
             }
             continue;
         }
-        if section == "gecko_enabled" {
+        if let Some(kind) = section.strip_suffix("_enabled").and_then(CodeKind::of) {
             if let Some(name) = line.strip_prefix('$') {
-                enabled.push(name_of(name));
+                enabled.push((kind, name_of(name)));
             }
-        } else if section == "gecko" {
+            continue;
+        }
+        if let Some(kind) = section.strip_suffix("_disabled").and_then(CodeKind::of) {
             if let Some(name) = line.strip_prefix('$') {
-                codes.push(NamedCode { name: name_of(name), pairs: Vec::new(), enabled: true });
-            } else if let Some((a, b)) = line.split_once(' ') {
-                if let (Ok(a), Ok(b)) = (u32::from_str_radix(a.trim(), 16), u32::from_str_radix(b.trim(), 16)) {
-                    if codes.is_empty() {
-                        codes.push(NamedCode { name: String::new(), pairs: Vec::new(), enabled: true });
-                    }
-                    if let Some(last) = codes.last_mut() {
-                        last.pairs.push((a, b));
-                    }
+                disabled.push((kind, name_of(name)));
+            }
+            continue;
+        }
+        let Some(kind) = CodeKind::of(&section) else { continue };
+        if let Some(name) = line.strip_prefix('$') {
+            codes.push(NamedCode { name: name_of(name), kind, pairs: Vec::new(), writes: Vec::new(), enabled: true });
+            continue;
+        }
+        // A code's lines before any name: a code of its own, named by its place.
+        let unnamed = |codes: &mut Vec<NamedCode>| {
+            if codes.last().is_none_or(|c| c.kind != kind) {
+                let place = codes.iter().filter(|c| c.kind == kind).count() + 1;
+                codes.push(NamedCode { name: format!("[{}] {place}", kind.section()), kind, pairs: Vec::new(), writes: Vec::new(), enabled: true });
+            }
+        };
+        if kind == CodeKind::OnFrame {
+            if let Some(write) = patch_write(line) {
+                unnamed(&mut codes);
+                if let Some(last) = codes.last_mut() {
+                    last.writes.push(write);
+                }
+            }
+        } else if let Some((a, b)) = line.split_once(' ') {
+            if let (Ok(a), Ok(b)) = (u32::from_str_radix(a.trim(), 16), u32::from_str_radix(b.trim(), 16)) {
+                unnamed(&mut codes);
+                if let Some(last) = codes.last_mut() {
+                    last.pairs.push((a, b));
                 }
             }
         }
     }
-    if says_enabled {
-        for code in &mut codes {
-            code.enabled = enabled.contains(&code.name);
+    for code in &mut codes {
+        if says_enabled.contains(&code.kind) {
+            code.enabled = enabled.iter().any(|(k, n)| *k == code.kind && *n == code.name);
+        }
+        if disabled.iter().any(|(k, n)| *k == code.kind && *n == code.name) {
+            code.enabled = false;
         }
     }
     codes
 }
 
-/// The writes of a list of pairs.
-pub fn from_pairs(pairs: &[(u32, u32)]) -> CodeList {
-    read_pairs(pairs)
+/// Dolphin's settings that are the player's choice in Nebula too: (section, key) in lower case, and the LumaLink row
+/// of the setting's name on Nebula's settings screen.
+const DOLPHIN_SETTINGS: &[(&str, &str, &str)] = &[
+    ("video_settings", "internalresolution", "LumaLink.Gecko.Setting.InternalResolution"),
+    ("video_settings", "aspectratio", "LumaLink.Gecko.Setting.AspectRatio"),
+    ("video_settings", "msaa", "LumaLink.Gecko.Setting.AntiAliasing"),
+    ("video_settings", "ssaa", "LumaLink.Gecko.Setting.AntiAliasing"),
+    ("video_enhancements", "maxanisotropy", "LumaLink.Gecko.Setting.TextureFiltering"),
+    ("video_enhancements", "forcetexturefiltering", "LumaLink.Gecko.Setting.TextureFiltering"),
+    ("video_enhancements", "forcefiltering", "LumaLink.Gecko.Setting.TextureFiltering"),
+    ("video_enhancements", "disablebloom", "LumaLink.Gecko.Setting.Bloom"),
+];
+
+/// Nebula's setting for one of Dolphin's, by its section and key: the row of its name, when it has one.
+pub fn dolphin_setting(section: &str, key: &str) -> Option<&'static str> {
+    let (section, key) = (section.to_ascii_lowercase(), key.to_ascii_lowercase());
+    DOLPHIN_SETTINGS.iter().find(|(s, k, _)| *s == section && *k == key).map(|(_, _, row)| *row)
+}
+
+/// The settings of Dolphin's game settings that are not codes: section, key and value, in order.
+pub fn ini_settings(text: &str) -> Vec<(String, String, String)> {
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.trim_matches(['[', ']']).to_string();
+            continue;
+        }
+        let lower = section.to_ascii_lowercase();
+        let base = lower.trim_end_matches("_enabled").trim_end_matches("_disabled");
+        if CodeKind::of(base).is_some() || line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            out.push((section.clone(), key.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The writes of a list of pairs, one code of a list: `left` is shared by the list's codes (LIST_BYTES to start).
+pub fn from_pairs(pairs: &[(u32, u32)], left: &mut usize) -> CodeList {
+    read_pairs(pairs, left)
 }
 
 /// Dolphin's game settings: lines of two hex words under `[Gecko]`, and `[Gecko_Enabled]` saying which by their `$name`. A list with no enabled section has all on.
 pub fn from_ini(text: &str) -> CodeList {
     let mut list = CodeList::default();
-    for code in ini_codes(text).into_iter().filter(|c| c.enabled) {
-        let one = read_pairs(&code.pairs);
+    let mut left = LIST_BYTES;
+    for code in ini_codes(text).into_iter().filter(|c| c.enabled && c.kind == CodeKind::Gecko) {
+        let one = read_pairs(&code.pairs, &mut left);
         list.writes.extend(one.writes);
         list.other += one.other;
     }
@@ -289,8 +420,16 @@ mod tests {
     /// A damaged list or program is read as far as it goes, never trusted for its sizes.
     #[test]
     fn damaged_sizes_are_not_trusted() {
-        let list = read_pairs(&[(0x0600_1000, 0xFFFF_FFFF), (0x1122_3344, 0x5566_7788)]);
+        let list = read_pairs(&[(0x0600_1000, 0xFFFF_FFFF), (0x1122_3344, 0x5566_7788)], &mut LIST_BYTES.clone());
         assert_eq!(list.writes, vec![(0x8000_1000, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])]);
+        // N-4052: a fill is one write of its whole run, up to 65 536 times (cut at 4 096 before, one write per
+        // byte, so a 1 MB list of fills made 500 million writes), and a list's writes stop at LIST_BYTES.
+        let list = read_pairs(&[(0x0000_2000, 0xFFFF_00AB), (0x0200_4000, 0x0002_1234)], &mut LIST_BYTES.clone());
+        assert_eq!(list.writes, vec![(0x8000_2000, vec![0xAB; 0x1_0000]), (0x8000_4000, [0x12, 0x34].repeat(3))]);
+        let fills = vec![(0x0200_0000, 0xFFFF_0000); 600];
+        let list = read_pairs(&fills, &mut LIST_BYTES.clone());
+        assert_eq!((list.writes.len(), list.other), (LIST_BYTES / 0x2_0000, 600 - LIST_BYTES / 0x2_0000));
+        assert_eq!(list.writes.iter().map(|w| w.1.len()).sum::<usize>(), LIST_BYTES);
         let mut original = vec![0u8; 0x200];
         original[0x48..0x4C].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
         original[0..4].copy_from_slice(&0x100u32.to_be_bytes());
@@ -316,6 +455,30 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_code_and_setting_is_read_by_name() {
+        let text = "[Core]\nCPUThread = True\n[Video_Settings]\nInternalResolution = 3\n[OnFrame]\n$No Bloom\n0x8004A1C0:dword:0x60000000\n0x80001000:byte:0x7\n[OnFrame_Enabled]\n$No Bloom\n[ActionReplay]\n$Health (AR)\n04382F14 00000003\n[Gecko]\n0400D2AC 38600001\n$On\n04000000 00000001\n$Off\n04000004 00000001\n[Gecko_Enabled]\n$On\n$Off\n[Gecko_Disabled]\n$Off\n";
+        let codes = ini_codes(text);
+        let seen: Vec<(&str, CodeKind, bool)> = codes.iter().map(|c| (c.name.as_str(), c.kind, c.enabled)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("No Bloom", CodeKind::OnFrame, true),
+                ("Health (AR)", CodeKind::ActionReplay, true),
+                ("[Gecko] 1", CodeKind::Gecko, false),
+                ("On", CodeKind::Gecko, true),
+                ("Off", CodeKind::Gecko, false),
+            ],
+            "an unnamed code is named by its place; one the enabled list leaves out is off; _Disabled turns one off"
+        );
+        assert_eq!(codes[0].writes, vec![(0x8004_A1C0, vec![0x60, 0, 0, 0]), (0x8000_1000, vec![7])]);
+        assert_eq!(patch_write("0x80001000:word:0x12345"), None, "a value too big for its size");
+        let settings = ini_settings(text);
+        assert_eq!(settings, vec![("Core".to_string(), "CPUThread".to_string(), "True".to_string()), ("Video_Settings".to_string(), "InternalResolution".to_string(), "3".to_string())]);
+        assert_eq!(dolphin_setting("Video_Settings", "InternalResolution"), Some("LumaLink.Gecko.Setting.InternalResolution"));
+        assert_eq!(dolphin_setting("Core", "CPUThread"), None);
+    }
+
+    #[test]
     fn dolphin_settings_say_which_are_on() {
         let text = "[Gecko]\n$High jump [someone]\n045B0678 42700000\n$Other\n04000000 00000001\n[Gecko_Enabled]\n$High jump [someone]\n";
         let list = from_ini(text);
@@ -335,8 +498,11 @@ mod tests {
         assert_eq!(route("No Spin Cooldown"), Some(Route::Example("gecko-no-spin-cooldown")));
         assert_eq!(route("Star Pointer from the start"), Some(Route::Example("gecko-spin-and-pointer")));
         assert_eq!(route("Fast Text"), Some(Route::Setting("LumaLink.Gecko.Setting.TextSpeed")));
+        assert_eq!(route("60 FPS [QA]"), Some(Route::Setting("LumaLink.Gecko.Setting.FrameRate")));
+        assert_eq!(route("16:9 Widescreen"), Some(Route::Setting("LumaLink.Gecko.Setting.AspectRatio")));
+        assert_eq!(route("Widescreen Fix"), Some(Route::Setting("LumaLink.Gecko.Setting.AspectRatio")));
+        assert_eq!(route("Disable Bloom (patch)"), Some(Route::Setting("LumaLink.Gecko.Setting.Bloom")));
         // Route::Example names a mod this code becomes.
-        assert_eq!(known_code("Widescreen Fix"), None);
         let codes = ini_codes("[Gecko]\n$Moon Jump [someone]\n04001000 00000001\n$Other\n04001004 00000002\n[Gecko_Enabled]\n$Moon Jump\n");
         assert_eq!(codes.len(), 2);
         assert_eq!((codes[0].name.as_str(), codes[0].enabled, codes[0].pairs.len()), ("Moon Jump", true, 1));

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A converted mod's code patches that are the game's numbers: `source/main.lum`, which sets each with
 //! LumaCore's set_number while its layer's `when` holds, from the mod's start. The kernel puts every number back when
 //! the mod goes. The mod's code is built like any other (`lumalink build`).
@@ -71,7 +73,7 @@ pub fn text(name: &str, layers: &[LayerNumbers]) -> Made {
 }
 
 /// `when` as a LumaScript test: Some(None) when it always holds, None when it names what the program cannot test.
-fn condition(when: Option<&Value>, options: &mut bool, regions: &mut bool) -> Option<Option<String>> {
+pub(crate) fn condition(when: Option<&Value>, options: &mut bool, regions: &mut bool) -> Option<Option<String>> {
     let Some(when) = when.and_then(Value::as_object) else { return Some(None) };
     let mut all = Vec::new();
     for (key, value) in when {
@@ -119,7 +121,7 @@ fn one_of(any: Vec<String>) -> String {
 }
 
 /// A LumaScript text literal.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {

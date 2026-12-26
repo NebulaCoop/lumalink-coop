@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! LumaLink's updates, the way Nebula's launcher does them. The releases are the GitHub releases of
 //! [`REPOSITORY`]; a beta updates to betas only and a release to releases only.
 //!
@@ -25,6 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// This LumaLink's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The copyright line the programs show (NOTICE). A name and a license, so it is not translated.
+pub const COPYRIGHT: &str = "Copyright (C) 2026 keepvaibin, GPL-3.0-only";
 /// The GitHub repository whose releases are LumaLink's.
 pub const REPOSITORY: &str = "keepvaibin/lumalink";
 /// The least time between two checks, in seconds.
@@ -71,6 +76,19 @@ pub fn releases_url() -> String {
         .ok()
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30"))
+}
+
+/// Whether `version` is a release's version as LumaLink's tags give it: `MAJOR.MINOR.PATCH` or
+/// `MAJOR.MINOR.PATCH-beta.N`, each part digits. Nothing else is taken from a release list: the version names the
+/// download's folder (`update-<version>`), so a tag with a `/` or `..` would put it elsewhere (N-4039).
+pub fn is_version(version: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit());
+    let (numbers, beta) = match version.split_once("-beta.") {
+        Some((n, b)) => (n, Some(b)),
+        None => (version, None),
+    };
+    let parts: Vec<&str> = numbers.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| digits(p)) && beta.is_none_or(digits)
 }
 
 /// Whether `version` is a beta (`1.2.0-beta.3`).
@@ -126,7 +144,7 @@ pub fn select_newer(json: &str, installed: &str) -> Result<Option<Release>> {
         }
         let tag = text("tag_name");
         let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-        if version.is_empty() || is_beta(&version) != beta {
+        if !is_version(&version) || is_beta(&version) != beta {
             continue;
         }
         let floor = best.as_ref().map_or(installed, |b| b.version.as_str());
@@ -146,7 +164,9 @@ pub fn select_newer(json: &str, installed: &str) -> Result<Option<Release>> {
             }
         }
         let (Some(package_url), Some(signature_url)) = (package_url.filter(|u| secure(u)), signature_url.filter(|u| secure(u))) else { continue };
-        best = Some(Release { version, tag, notes: text("body"), page: text("html_url"), package_url, signature_url: Some(signature_url), package_size });
+        // The page is opened in the browser: held to HTTPS as the downloads are, else there is none (N-4066).
+        let page = Some(text("html_url")).filter(|u| secure(u)).unwrap_or_default();
+        best = Some(Release { version, tag, notes: text("body"), page, package_url, signature_url: Some(signature_url), package_size });
     }
     Ok(best)
 }
@@ -194,6 +214,16 @@ pub struct Settings {
     /// When the command line last told of a newer version (seconds since 1970).
     #[serde(default)]
     pub last_notice: u64,
+    /// The chosen game target's id (`lumalink target use`, the window's Settings); none: the newest
+    /// (crate::targets::chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The language chosen in the window's Settings; none: the system's (LUMALINK_LANGUAGE comes first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_language: Option<String>,
+    /// The window's Home tiles, in their order: the files and folders it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_tiles: Vec<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -202,34 +232,36 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { check_for_updates: true, skipped_version: None, last_notice: 0 }
+        Settings { check_for_updates: true, skipped_version: None, last_notice: 0, target: None, window_language: None, window_tiles: Vec::new() }
     }
 }
 
 impl Settings {
     /// The saved settings; the defaults when there are none or they do not read.
     pub fn load() -> Settings {
-        data_folder()
-            .and_then(|d| std::fs::read(d.join("settings.json")).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        data_folder().map(|d| Settings::load_from(&d)).unwrap_or_default()
+    }
+
+    /// The settings saved in `folder` (a data folder); the defaults when there are none or they do not read.
+    pub fn load_from(folder: &Path) -> Settings {
+        std::fs::read(folder.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
         let folder = data_folder().ok_or_else(|| anyhow::anyhow!(crate::say!("LumaLink.Update.NoFolder")))?;
+        self.save_to(&folder)
+    }
+
+    pub fn save_to(&self, folder: &Path) -> Result<()> {
         write_atomically(&folder.join("settings.json"), &serde_json::to_vec_pretty(self)?)
     }
 }
 
-/// Writes `file` through a temporary file beside it, so a process stopped midway leaves the old one whole.
+/// Writes `file` whole or not at all ([`crate::files::write_whole`]), making its folder first.
 fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
     let folder = file.parent().context("no folder")?;
     std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
-    let part = folder.join(format!(".{}.{}.part", file.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
-    std::fs::write(&part, bytes).with_context(|| part.display().to_string())?;
-    std::fs::rename(&part, file).with_context(|| file.display().to_string()).inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+    crate::files::write_whole(file, bytes).with_context(|| file.display().to_string())
 }
 
 fn now() -> u64 {
@@ -448,7 +480,7 @@ pub mod signature {
             }
             self.update(&bits.to_be_bytes());
             let mut out = [0u8; 32];
-            for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
                 chunk.copy_from_slice(&word.to_be_bytes());
             }
             out
@@ -456,8 +488,8 @@ pub mod signature {
 
         fn compress(&mut self, block: &[u8; 64]) {
             let mut w = [0u32; 64];
-            for (i, chunk) in block.chunks_exact(4).enumerate() {
-                w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(*chunk);
             }
             for i in 16..64 {
                 let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -754,16 +786,98 @@ pub fn start_setup(setup: &Path, open_window: bool) -> Result<()> {
 
 /// Removes downloaded Setups of versions no newer than this one (an update that has been installed).
 pub fn remove_old_downloads() {
-    let Some(data) = data_folder() else { return };
-    let Ok(entries) = std::fs::read_dir(&data) else { return };
+    if let Some(data) = data_folder() {
+        remove_old_downloads_in(&data);
+    }
+}
+
+/// [`remove_old_downloads`] in `data`: in each `update-<version>` folder no newer than this LumaLink, the files
+/// [`download`] wrote, then the folder when that leaves it empty.
+pub fn remove_old_downloads_in(data: &Path) {
+    let Ok(entries) = std::fs::read_dir(data) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(version) = name.strip_prefix("update-") {
-            if compare_versions(version, VERSION) != std::cmp::Ordering::Greater {
-                let _ = std::fs::remove_dir_all(entry.path());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && compare_versions(version, VERSION) != std::cmp::Ordering::Greater {
+                for f in download_files(&entry.path()) {
+                    let _ = std::fs::remove_file(f);
+                }
+                let _ = std::fs::remove_dir(entry.path());
             }
         }
     }
+}
+
+/// The files LumaLink keeps in its data folder ([`data_folder`]): the update choices, the last check's answer and
+/// Setup's record. Each downloaded Setup is in an `update-<version>` folder beside them. Nothing else in the folder is
+/// LumaLink's: `LUMALINK_DATA` may name a folder that holds other things.
+pub const DATA_FILES: [&str; 3] = ["settings.json", "update-check.json", "setup.json"];
+
+/// LumaLink's own files in `data`: [`DATA_FILES`], a write of one of them left half done (`.<name>.<process>.part`),
+/// in each `update-<version>` folder the downloaded Setup and a download left half done, in `builds` the build records
+/// (`<16 hex digits>.txt`, crate::jobs::record_build) and their half-done writes, and in `running` the window's job
+/// files (crate::running). Links are not followed.
+pub fn own_data_files(data: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_file() && (DATA_FILES.contains(&name.as_str()) || half_written(&name)) {
+            out.push(entry.path());
+        } else if kind.is_dir() && name.strip_prefix("update-").is_some_and(|v| !v.is_empty()) {
+            out.extend(download_files(&entry.path()));
+        } else if kind.is_dir() && name == crate::jobs::BUILDS_FOLDER {
+            out.extend(build_records(&entry.path()));
+        } else if kind.is_dir() && name == crate::running::RUNNING_FOLDER {
+            out.extend(std::fs::read_dir(entry.path()).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| crate::running::is_job_file(p)));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Whether `name` is [`write_atomically`]'s half-done write of one of [`DATA_FILES`].
+fn half_written(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|r| r.strip_suffix(".part")) else { return false };
+    let Some((file, process)) = rest.rsplit_once('.') else { return false };
+    DATA_FILES.contains(&file) && !process.is_empty() && process.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The build records in `builds` (as files, not links): `<16 hex digits>.txt`, and `.<that>.<process>.part`.
+fn build_records(folder: &Path) -> Vec<PathBuf> {
+    let record = |n: &str| n.strip_suffix(".txt").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let half = |n: &str| {
+        n.strip_prefix('.').and_then(|r| r.strip_suffix(".part")).and_then(|r| r.rsplit_once('.')).is_some_and(|(f, p)| record(f) && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|t| t.is_file()) && (record(&name) || half(&name)) {
+            out.push(entry.path());
+        }
+    }
+    out
+}
+
+/// The files [`download`] writes in an `update-<version>` folder, those that are there (as files, not links).
+fn download_files(folder: &Path) -> Vec<PathBuf> {
+    [SETUP_NAME.to_string(), format!("{SETUP_NAME}.part")]
+        .iter()
+        .map(|n| folder.join(n))
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .collect()
+}
+
+/// Removes LumaLink's own files from `data` ([`own_data_files`]), then each folder that leaves empty, `data` included.
+/// Anything else in `data` stays, and so does every folder that holds it.
+pub fn remove_own_data(data: &Path) {
+    for f in own_data_files(data) {
+        let _ = std::fs::remove_file(&f);
+        if let Some(folder) = f.parent().filter(|p| *p != data) {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+    let _ = std::fs::remove_dir(data);
 }
 
 pub mod http {
@@ -980,6 +1094,64 @@ pub mod http {
 mod tests {
     use super::*;
 
+    /// M-153: removing LumaLink's data takes only LumaLink's own files from the folder (LUMALINK_DATA may name one that
+    /// holds other things), and the folder only when that leaves it empty.
+    #[test]
+    fn removing_lumalinks_data_leaves_everything_else_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let put = |rel: &str| {
+            let f = data.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        };
+        let ours = ["settings.json", "update-check.json", "setup.json", ".settings.json.4242.part"];
+        for f in ours {
+            put(f);
+        }
+        put(&format!("update-9.9.9/{SETUP_NAME}"));
+        put(&format!("update-9.9.9/{SETUP_NAME}.part"));
+        put("builds/0123456789abcdef.txt");
+        put("builds/.0123456789abcdef.txt.77.part");
+        put("running/4242-7.txt");
+        let theirs = ["notes.txt", "photos/a.jpg", "update-photos/b.jpg", ".notes.txt.12.part", "settings.json.bak", "builds/mine.txt"];
+        for f in theirs {
+            put(f);
+        }
+        remove_own_data(&data);
+        for f in ours {
+            assert!(!data.join(f).exists(), "{f} stayed");
+        }
+        assert!(!data.join("update-9.9.9").exists(), "the emptied download folder stayed");
+        assert!(!data.join("builds/0123456789abcdef.txt").exists() && !data.join("builds/.0123456789abcdef.txt.77.part").exists(), "a build record stayed");
+        assert!(!data.join("running").exists(), "a job file stayed");
+        for f in theirs {
+            assert!(data.join(f).is_file(), "{f} was removed");
+        }
+        // A folder that held only LumaLink's files goes.
+        let alone = dir.path().join("alone");
+        std::fs::create_dir_all(alone.join("update-1.0.0")).unwrap();
+        std::fs::write(alone.join("settings.json"), "x").unwrap();
+        std::fs::write(alone.join("update-1.0.0").join(SETUP_NAME), "x").unwrap();
+        remove_own_data(&alone);
+        assert!(!alone.exists());
+    }
+
+    /// M-153: old downloads go file by file; a folder named like one that holds other files keeps them.
+    #[test]
+    fn old_downloads_take_only_the_setups_they_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::create_dir_all(data.join("update-0.0.1")).unwrap();
+        std::fs::write(data.join("update-0.0.1").join(SETUP_NAME), "x").unwrap();
+        std::fs::create_dir_all(data.join("update-notes")).unwrap();
+        std::fs::write(data.join("update-notes").join("plan.txt"), "x").unwrap();
+        std::fs::write(data.join("update-notes").join(SETUP_NAME), "x").unwrap();
+        remove_old_downloads_in(data);
+        assert!(!data.join("update-0.0.1").exists());
+        assert!(data.join("update-notes").join("plan.txt").is_file());
+    }
+
     fn list(releases: &[(&str, bool, &[&str])]) -> String {
         let items: Vec<serde_json::Value> = releases
             .iter()
@@ -1039,10 +1211,42 @@ mod tests {
         assert!(select_newer("not json", "1.0.0").is_err());
     }
 
+    /// N-4039: a tag that is no version is passed over: its version would name the download's folder, and a `/` or
+    /// `..` in it would put the download outside LumaLink's folder (fails before: offered as 9.0.0/../../x).
+    #[test]
+    fn a_tag_that_is_no_version_is_passed_over() {
+        for tag in ["v9.0.0/../../x", "v9.0.0/..", "v9.0.0-beta.1/../x", "v..\\9.0.0", "v9.0", "v9.0.0.1", "v9.0.0-rc.1", "v9.0.0-beta.", "v 9.0.0"] {
+            let version = tag.strip_prefix('v').unwrap();
+            let sig = format!("{}.sig", package_name(version));
+            let json = list(&[(tag, false, &[&package_name(version), &sig])]);
+            assert!(select_newer(&json, "1.0.0").unwrap().is_none(), "{tag}");
+            assert!(select_newer(&json, "1.0.0-beta.1").unwrap().is_none(), "{tag}");
+        }
+        for good in ["1.0.0", "10.20.30", "2.0.0-beta.12"] {
+            assert!(is_version(good), "{good}");
+        }
+    }
+
     #[test]
     fn an_unsigned_setup_is_never_offered() {
         let json = list(&[("v9.0.0", false, &[&package_name("9.0.0")])]);
         assert!(select_newer(&json, "1.0.0").unwrap().is_none());
+    }
+
+    /// N-4066: a release's page is opened in the browser, so it is held to HTTPS as its downloads are: a page that is
+    /// another kind of address (a file, a script, plain HTTP, a share) is no page. Before, it was opened as given.
+    #[test]
+    fn a_release_page_that_is_not_https_is_no_page() {
+        let assets = packages("9.0.0");
+        let names: Vec<&str> = assets.iter().map(String::as_str).collect();
+        let json = list(&[("v9.0.0", false, names.as_slice())]);
+        assert_eq!(select_newer(&json, "1.0.0").unwrap().unwrap().page, format!("https://github.com/{REPOSITORY}/releases/tag/v9.0.0"));
+        for page in ["file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "http://example.com/x", "\\\\host\\share\\x.exe", "calc.exe"] {
+            let mut items: serde_json::Value = serde_json::from_str(&json).unwrap();
+            items[0]["html_url"] = page.into();
+            let found = select_newer(&items.to_string(), "1.0.0").unwrap().expect("still offered, with its signed Setup");
+            assert_eq!(found.page, "", "{page}");
+        }
     }
 
     #[test]

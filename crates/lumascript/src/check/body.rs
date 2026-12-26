@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Part (c): bodies (design section 4, pass 4; revisions 2 to 4). Every expression of the mod's modules gets its type
 //! and every name, member and call what it stands for, in [`super::Checked`]. Lookup is in this order: locals, the
 //! module, its uses, the class's members, the standard names, then the game's. Literals take the type their place
@@ -21,17 +23,21 @@
 
 mod call;
 mod expr;
+mod needs;
 mod pat;
 mod service;
 
-pub(crate) use service::{answer_ty, event_name, sty as service_sty};
+pub(crate) use needs::Needs;
+
+pub(crate) use service::{answer_ty, event_name, form_of as service_form, sty as service_sty, wait_form_of as service_wait_form};
 pub(crate) use call::{builtins_of, STD_NAMES};
 
-use super::{nearest, Checker, ItemRef, ModRef, Name, Owner, Sort, Ty};
+use super::{nearest, Checker, ItemRef, ModRef, Name, Owner, Ty};
 use crate::ast::{self, AssignOp, Block, ClassMember, Expr, ExprId, ExprKind, ItemKind, Pos, Stmt, StmtKind};
 use crate::diag::{code, Arg, Diagnostic};
 use crate::game::{GameTy, Scalar, Value};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// A local's index in [`super::Checked::locals`].
 pub type LocalId = u32;
@@ -98,6 +104,10 @@ pub enum Resolved {
     BaseCall,
     /// An optional service's alias tested against `none` (`use optional svc.<name>`): whether the service was given.
     ServiceGiven(String),
+    /// `can(F)`: whether everything each of F's rows needs is there now (LumaCore.can_call of each).
+    Can { name: String, signatures: Vec<String> },
+    /// `holds("SET")`: LumaCore.holds of a set the game proves (luma_functions.json "guarantees").
+    Holds { set: String },
 }
 
 /// A hook's game function as part (e) chose it (4.3 writes the hook's row from it).
@@ -128,8 +138,8 @@ struct HookCx {
 /// A branch that leaves takes its path with it; the paths of branches that go on are joined.
 #[derive(Clone, Debug)]
 pub(super) struct Path {
-    /// The waits on some path, their tick and place, in tick order (S0104).
-    waits: Vec<(u32, Pos)>,
+    /// The waits on some path, their tick and place (S0104).
+    waits: Waits,
     /// A `proceed()` on some path: the first one's place (S0122).
     proceeded: Option<Pos>,
     /// On every path the hooked function's result is given: `proceed()` ran or `result` was set (S0123, S0124).
@@ -138,7 +148,7 @@ pub(super) struct Path {
 
 impl Path {
     fn new() -> Path {
-        Path { waits: Vec::new(), proceeded: None, given: true }
+        Path { waits: Waits::default(), proceeded: None, given: true }
     }
 
     /// `from` joined into `into` (None: no path yet, so `from` itself).
@@ -146,7 +156,7 @@ impl Path {
         match into {
             None => *into = Some(from.clone()),
             Some(p) => {
-                join_waits(&mut p.waits, &from.waits);
+                p.waits = Waits::join(&p.waits, &from.waits);
                 p.proceeded = p.proceeded.or(from.proceeded);
                 p.given &= from.given;
             }
@@ -229,6 +239,14 @@ struct Frame {
     event: Option<&'static str>,
     /// An `override fn`'s own body (docs/modding/language/language.md, section 5.5): what `base.<name>(...)` calls.
     pub(super) override_of: Option<OverrideCx>,
+    /// Part (g): the needs proved here, each with its tick, and where each open scope's start them.
+    proved: Vec<(String, u32)>,
+    proved_marks: Vec<usize>,
+    /// Part (g): the needs proved for the whole body, which no `wait` ends: a class's state machine runs only inside
+    /// its object's `control`, each part and each resumption after a wait alike (needs.rs, `prove_machine`).
+    lasting: Vec<String>,
+    /// Part (g): the function of the mod this body is (or runs at once inside), when its callers prove its needs.
+    fn_key: Option<needs::FnKey>,
 }
 
 /// The virtual an `override fn` replaces, as `base.` calls it: its name, parameter types, result (None: none).
@@ -260,6 +278,10 @@ impl Frame {
             machine: None,
             event: None,
             override_of: None,
+            proved: Vec::new(),
+            proved_marks: Vec::new(),
+            lasting: Vec::new(),
+            fn_key: None,
         }
     }
 }
@@ -276,16 +298,108 @@ struct LoopMark {
     rounds: Option<Path>,
     /// The paths that leave by `break`.
     exits: Option<Path>,
+    /// Part (g): the calls kept from the loop's start on.
+    sites: usize,
 }
 
-/// Adds the waits of `from` that `into` lacks, keeping tick order.
-fn join_waits(into: &mut Vec<(u32, Pos)>, from: &[(u32, Pos)]) {
-    for w in from {
-        if !into.iter().any(|x| x.0 == w.0) {
-            into.push(*w);
+/// The waits on some path to a place, newest first. A branch's path is its base's with what the branch added in front,
+/// and shares the base's list: a copy costs nothing and a join costs what the branches added, not every wait before
+/// them (each wait compared with each, in every join, was a cube of the waits: N-4030). A wait's tick is its own, and
+/// is above every tick before it.
+#[derive(Clone, Default)]
+pub(super) struct Waits(Option<Rc<WaitNode>>);
+
+struct WaitNode {
+    tick: u32,
+    at: Pos,
+    next: Waits,
+}
+
+impl Waits {
+    /// A wait after every one here.
+    fn push(&mut self, tick: u32, at: Pos) {
+        debug_assert!(self.last().is_none_or(|t| t < tick), "a wait's tick is above every one before it");
+        let next = std::mem::take(self);
+        self.0 = Some(Rc::new(WaitNode { tick, at, next }));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The newest wait's tick.
+    fn last(&self) -> Option<u32> {
+        self.0.as_ref().map(|n| n.tick)
+    }
+
+    /// The place of the first wait with a tick of `from` or later.
+    fn first_from(&self, from: u32) -> Option<Pos> {
+        let mut found = None;
+        let mut at = &self.0;
+        while let Some(n) = at {
+            if n.tick < from {
+                break;
+            }
+            found = Some(n.at);
+            at = &n.next.0;
+        }
+        found
+    }
+
+    /// The waits of both, each once, newest first; the tail both share (or the rest of one when the other ends) is
+    /// kept as it is.
+    fn join(a: &Waits, b: &Waits) -> Waits {
+        let mut head: Vec<(u32, Pos)> = Vec::new();
+        let (mut x, mut y) = (&a.0, &b.0);
+        let tail = loop {
+            match (x, y) {
+                (Some(p), Some(q)) if Rc::ptr_eq(p, q) => break x,
+                (Some(p), Some(q)) => {
+                    let newer = if p.tick >= q.tick { p } else { q };
+                    head.push((newer.tick, newer.at));
+                    let (pt, qt) = (p.tick, q.tick);
+                    if pt >= qt {
+                        x = &p.next.0;
+                    }
+                    if qt >= pt {
+                        y = &q.next.0;
+                    }
+                }
+                (_, None) => break x,
+                (None, _) => break y,
+            }
+        };
+        let mut out = Waits(tail.clone());
+        for (tick, at) in head.into_iter().rev() {
+            out.push(tick, at);
+        }
+        out
+    }
+}
+
+/// Dropped node by node: a long list dropped by recursion would end the compiler's stack.
+impl Drop for Waits {
+    fn drop(&mut self) {
+        let mut at = self.0.take();
+        while let Some(node) = at {
+            match Rc::try_unwrap(node) {
+                Ok(mut n) => at = n.next.0.take(),
+                Err(_) => break,
+            }
         }
     }
-    into.sort_by_key(|w| w.0);
+}
+
+impl std::fmt::Debug for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        let mut at = &self.0;
+        while let Some(n) = at {
+            list.entry(&(n.tick, n.at));
+            at = &n.next.0;
+        }
+        list.finish()
+    }
 }
 
 /// What a value reads first: through `( )`, `!`, `-`, `not`, a binary's left, a member's or index's base, `as`, a
@@ -294,7 +408,7 @@ fn first_read(e: &Expr) -> &Expr {
     let mut inner = e;
     loop {
         inner = match &inner.kind {
-            ExprKind::Paren(x) | ExprKind::Unwrap(x) | ExprKind::Neg(x) | ExprKind::Not(x) => x,
+            ExprKind::Paren(x) | ExprKind::Unwrap(x) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::Optional(x) => x,
             ExprKind::Binary { left, .. } => left,
             ExprKind::Member { base, .. } | ExprKind::Index { base, .. } => base,
             ExprKind::As { value, .. } => value,
@@ -345,6 +459,8 @@ pub(super) struct Walk<'w, 'a> {
     captured: std::collections::HashSet<ExprId>,
     /// Game fields, globals and elements a script may not write, with the phrase that says why.
     read_only: HashMap<ExprId, &'static str>,
+    /// Game fields a write gives a `T` only (PlaceTy::takes_some), by the member expression: the field's name.
+    takes_some: HashMap<ExprId, String>,
     /// The locals that are parameters (S0064 says "a parameter" for them).
     params: std::collections::HashSet<LocalId>,
     /// Inside an expression of literals whose whole was fit-checked (A42C-2): its parts are not checked again.
@@ -352,6 +468,8 @@ pub(super) struct Walk<'w, 'a> {
     /// Part (d): a counter of binds, loop starts and waits, in walk order, and each local's tick when bound.
     tick: u32,
     bound_tick: HashMap<LocalId, u32>,
+    /// The frame that holds each local (its index in `frames`, which stays while the local is in scope).
+    holder: HashMap<LocalId, usize>,
     /// Locals already said by S0104 (once each).
     across_said: std::collections::HashSet<LocalId>,
     /// The next closure walked is a built-in's closure argument (call.rs sets it just before).
@@ -363,7 +481,19 @@ pub(super) struct Walk<'w, 'a> {
     /// `given_marks`; its end forgets what it learned. A service given at load stays given, so no wait undoes it.
     given: Vec<String>,
     given_marks: Vec<usize>,
+    /// The next body walked is this function of the mod's (part g).
+    next_fn_key: Option<needs::FnKey>,
+    /// A quiet walk of a module value for the work list ([`Walk::infer_listed`]): the module values it reads that are
+    /// not found yet are noted here, not found.
+    probe: bool,
+    wanted: Vec<(ItemRef, Pos)>,
 }
+
+/// How many module values may be being found, one inside the walk of another, before the next is found by a work
+/// list ([`Walk::infer_listed`]) instead. Each holds a walk of its value, up to [`crate::MAX_DEPTH`] deep, on the
+/// compiler's stack, so one: a chain of values, each found from the next, ended the stack (N-4032: 100,000 plain ones,
+/// or 2,000 of 500 brackets each, past 32 deep).
+const INFER_DEPTH: usize = 1;
 
 /// Part (c) over the mod's modules. Libraries are read only where the mod uses them (a module `let`'s type).
 pub(super) fn bodies(c: &mut Checker<'_>) {
@@ -381,6 +511,7 @@ pub(super) fn bodies(c: &mut Checker<'_>) {
                 ast::OnEvent::Start => ("start", Some(m)),
                 ast::OnEvent::Stop => ("stop", Some(m)),
                 ast::OnEvent::Event { .. } if on.event.is_kit_stopped() => ("mods.stopped", Some(m)),
+                ast::OnEvent::Event { .. } if on.event.is_kit_cut() => ("mods.cut", Some(m)),
                 ast::OnEvent::Load => ("load", None),
                 ast::OnEvent::Layers(_) => ("layers", None),
                 ast::OnEvent::Step(_) => ("step", None),
@@ -405,6 +536,7 @@ pub(super) fn bodies(c: &mut Checker<'_>) {
         }
         w.finish();
     }
+    needs::say(c);
 }
 
 /// Every name a script may write for a game enum's value.
@@ -449,15 +581,20 @@ impl<'w, 'a> Walk<'w, 'a> {
             game_places: Default::default(),
             captured: Default::default(),
             read_only: HashMap::new(),
+            takes_some: HashMap::new(),
             params: Default::default(),
             folding: false,
             tick: 0,
             bound_tick: HashMap::new(),
+            holder: HashMap::new(),
             across_said: Default::default(),
             next_runs_now: false,
             whole_wait: None,
             given: Vec::new(),
             given_marks: Vec::new(),
+            next_fn_key: None,
+            probe: false,
+            wanted: Vec::new(),
         }
     }
 
@@ -489,6 +626,11 @@ impl<'w, 'a> Walk<'w, 'a> {
         &self.module_of(item.module_ref()).items[item.item]
     }
 
+    /// `item`'s members by name ([`crate::check::MemberIndex`]).
+    fn members_of(&self, item: ItemRef) -> std::rc::Rc<crate::check::MemberIndex> {
+        crate::check::members_of(&self.c.member_index, item, self.item_of(item))
+    }
+
     fn game(&self) -> &'a crate::game::Game {
         self.c.facts.game
     }
@@ -504,12 +646,18 @@ impl<'w, 'a> Walk<'w, 'a> {
     }
 
     fn scope_push(&mut self) {
-        self.frame_mut().scopes.push(HashMap::new());
+        let frame = self.frame_mut();
+        frame.scopes.push(HashMap::new());
+        frame.proved_marks.push(frame.proved.len());
         self.given_marks.push(self.given.len());
     }
 
     fn scope_pop(&mut self) {
-        self.frame_mut().scopes.pop();
+        let frame = self.frame_mut();
+        frame.scopes.pop();
+        if let Some(n) = frame.proved_marks.pop() {
+            frame.proved.truncate(n);
+        }
         if let Some(n) = self.given_marks.pop() {
             self.given.truncate(n);
         }
@@ -581,6 +729,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         list.push(local);
         let tick = self.next_tick();
         self.bound_tick.insert(id, tick);
+        self.holder.insert(id, self.frames.len() - 1);
         self.frame_mut().scopes.last_mut().expect("a frame has a scope").insert(name.name.clone(), id);
         self.named.insert(name.at, Resolved::Local(id));
         id
@@ -635,8 +784,9 @@ impl<'w, 'a> Walk<'w, 'a> {
     }
 
     fn unknown_name(&mut self, at: Pos, name: &str) {
-        let known = self.known_names();
-        let near = nearest(name, known.iter().map(String::as_str));
+        // The names in scope are listed only while the check's budget for them lasts (N-4027).
+        let known = if self.c.near_budget > 0 && self.c.quiet == 0 { self.known_names() } else { Vec::new() };
+        let near = nearest(name, known.iter().map(String::as_str), &mut self.c.near_budget);
         let d = if near.is_empty() {
             Diagnostic::new(code::UNKNOWN_NAME, at).with("found", Arg::Text(name.to_string()))
         } else {
@@ -709,8 +859,8 @@ impl<'w, 'a> Walk<'w, 'a> {
         // Any local read after a `wait` it was bound before, in the body that binds it (part e: a task's field).
         if self.record && !captured {
             let bound = self.bound_tick.get(&id).copied().unwrap_or(0);
-            let holder = self.frames.iter().rposition(|f| f.scopes.iter().any(|s| s.values().any(|v| *v == id)));
-            if holder.is_some_and(|h| self.frames[h].path.waits.iter().any(|(t, _)| *t > bound)) {
+            let holder = self.holder.get(&id).and_then(|h| self.frames.get(*h));
+            if holder.is_some_and(|h| h.path.waits.last().is_some_and(|t| t > bound)) {
                 self.c.out.across_wait.insert(id);
             }
         }
@@ -723,21 +873,21 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
         // A built-in's closure argument runs where it is written: its read of a local around it is a read in the body
         // that holds the local, against that body's waits and loops (A42D-1).
-        let holder = self.frames.iter().rposition(|f| f.scopes.iter().any(|s| s.values().any(|v| *v == id))).unwrap_or(self.frames.len() - 1);
+        let holder = self.holder.get(&id).copied().filter(|h| *h < self.frames.len()).unwrap_or(self.frames.len() - 1);
         let bound = self.bound_tick.get(&id).copied().unwrap_or(0);
         let frame = &mut self.frames[holder];
         if frame.later_from.is_some_and(|since| bound < since) {
             self.kept(&ty, &name, at, "Script.Keep.State");
             return;
         }
-        let crossed = frame.path.waits.iter().find(|(t, _)| *t > bound).map(|(_, p)| *p);
-        match crossed {
-            Some(w) => self.across(id, &name, at, w),
-            None => {
-                if let Some(mark) = frame.loop_marks.last_mut() {
-                    mark.uses.push((id, at));
-                }
+        if frame.path.waits.last().is_some_and(|t| t > bound) {
+            // Said once a local: the wait it crossed is looked for only the first time.
+            if !self.across_said.contains(&id) {
+                let w = frame.path.waits.first_from(bound + 1).expect("a wait after it");
+                self.across(id, &name, at, w);
             }
+        } else if let Some(mark) = frame.loop_marks.last_mut() {
+            mark.uses.push((id, at));
         }
     }
 
@@ -752,7 +902,8 @@ impl<'w, 'a> Walk<'w, 'a> {
     fn loop_start(&mut self) {
         let start = self.next_tick();
         let entry = self.frame().path.clone();
-        self.frame_mut().loop_marks.push(LoopMark { start, broke: false, uses: Vec::new(), entry, rounds: None, exits: None });
+        let sites = self.sites_mark();
+        self.frame_mut().loop_marks.push(LoopMark { start, broke: false, uses: Vec::new(), entry, rounds: None, exits: None, sites });
     }
 
     /// The place where the loop may end without a `break` (after a `while`'s condition, at a `for`'s start): its path.
@@ -787,7 +938,11 @@ impl<'w, 'a> Walk<'w, 'a> {
             let end = self.frame().path.clone();
             Path::join(&mut round, &end);
         }
-        let first_wait = round.as_ref().and_then(|r| r.waits.iter().find(|(t, _)| *t > mark.start).map(|(_, p)| *p));
+        let first_wait = round.as_ref().and_then(|r| r.waits.first_from(mark.start + 1));
+        // Part (g): what was proved before the loop does not stand the next time round.
+        if first_wait.is_some() {
+            self.loop_waited(mark.sites, mark.start);
+        }
         // A `proceed()` in the loop on a path back round runs again the next time round (S0122).
         if let (Some(p), None) = (round.as_ref().and_then(|r| r.proceeded), mark.entry.proceeded) {
             self.say(Diagnostic::new(code::PROCEED_TWICE, p).with("line", Arg::Text(p.line.to_string())));
@@ -817,7 +972,7 @@ impl<'w, 'a> Walk<'w, 'a> {
 
     /// The waits on this path from tick `from` on.
     fn waited_from(&self, from: u32) -> Option<Pos> {
-        self.frame().path.waits.iter().find(|(t, _)| *t >= from).map(|(_, p)| *p)
+        self.frame().path.waits.first_from(from)
     }
 
     /// Branches (an `if`'s arms, a `match`'s): each starts from `base`; what follows has the waits of the arms that go
@@ -852,7 +1007,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
         if ok {
             let t = self.next_tick();
-            self.frame_mut().path.waits.push((t, e.at));
+            self.frame_mut().path.waits.push(t, e.at);
         }
     }
 
@@ -957,6 +1112,7 @@ impl<'w, 'a> Walk<'w, 'a> {
     /// A function of the module (`key` ""), of a struct (`.name`, `self_ty` the struct) or of a class.
     fn function(&mut self, owner: ItemRef, key: &str, f: &'a ast::FnDecl, self_ty: Option<Ty>, members: Option<Members>) {
         let ret = f.ret.as_ref().map(|_| self.declared(owner, &format!("{key}->")));
+        self.next_fn_key = Some((owner, key.to_string()));
         self.body_with_params(Kind::Fn, ret, owner, key, &f.params, &f.body, self_ty, members);
     }
 
@@ -974,6 +1130,9 @@ impl<'w, 'a> Walk<'w, 'a> {
         frame.self_ty = self_ty;
         frame.waits_ok = kind == Kind::Task;
         self.frames.push(frame);
+        if let Some(k) = self.next_fn_key.take() {
+            self.needs_are_callers(k);
+        }
         for (i, p) in params.iter().enumerate() {
             if p.is_self {
                 self.frame_mut().self_var = p.var;
@@ -1073,12 +1232,78 @@ impl<'w, 'a> Walk<'w, 'a> {
         if let Some(t) = self.c.inferred.get(&key) {
             return t.clone();
         }
-        if self.c.inferring.contains(&(item, "=".to_string())) {
+        if self.probe {
+            self.wanted.push((item, at));
+            return Ty::Error;
+        }
+        // Being found now, by the recursion or by the work list below this one: its value reads itself.
+        if self.c.inferring.contains(&(item, "=".to_string())) || self.c.listed.contains(&item) {
             self.say(Diagnostic::new(code::TYPE_NEEDS_WRITING, at).with("found", Arg::Text(name.to_string())));
             return Ty::Error;
         }
-        self.module_binding(item);
+        if self.c.inferring.len() < INFER_DEPTH {
+            self.module_binding(item);
+        } else {
+            self.infer_listed(item);
+        }
         self.c.inferred.get(&key).cloned().unwrap_or(Ty::Error)
+    }
+
+    /// Module values found by a work list, not inside one another: each value is walked quietly for the module values
+    /// it reads that are not found yet, those are found first, then it is found as [`Walk::module_binding`] finds it.
+    /// A read of one whose reads are being found (on the path from `start` to it) is a cycle, said by its walk as the
+    /// recursion would say it; a read of one only waiting on the list is none, and is found first (N-4043).
+    fn infer_listed(&mut self, start: ItemRef) {
+        let found = |c: &Checker<'_>, item: &ItemRef| c.inferred.contains_key(&(*item, "=".to_string()));
+        // Each value on the list, and whether its reads were listed above it (it is then in `listed`, on the path). A
+        // value read by two may be on the list twice; the lower one is found by then and let go.
+        let mut list: Vec<(ItemRef, bool)> = vec![(start, false)];
+        while let Some(&(top, opened)) = list.last() {
+            if found(self.c, &top) || (!opened && self.c.listed.contains(&top)) {
+                list.pop();
+                continue;
+            }
+            if !opened {
+                if let Some(last) = list.last_mut() {
+                    last.1 = true;
+                }
+                self.c.listed.insert(top);
+                for (item, _) in self.reads_of_module_value(top) {
+                    let busy = self.c.inferring.contains(&(item, "=".to_string()));
+                    if !found(self.c, &item) && !busy && !self.c.listed.contains(&item) {
+                        list.push((item, false));
+                    }
+                }
+                continue;
+            }
+            self.c.listed.remove(&top);
+            self.module_binding(top);
+            list.pop();
+        }
+    }
+
+    /// The module values not found yet that a module value's value reads: a quiet walk of it, which says nothing.
+    fn reads_of_module_value(&mut self, item: ItemRef) -> Vec<(ItemRef, Pos)> {
+        let ItemKind::Binding(b) = &self.item_of(item).kind else { return Vec::new() };
+        let Some(value) = &b.value else { return Vec::new() };
+        let declared = self.c.out.types.get(&(item, String::new())).cloned();
+        self.c.quiet += 1;
+        let mut w = Walk::new(&mut *self.c, item.module_ref());
+        w.record = false;
+        w.probe = true;
+        w.frames.push(Frame::new(Kind::Init, None));
+        match &declared {
+            Some(t) => {
+                w.expr(value, Want::Ty(t));
+            }
+            None => {
+                w.expr(value, Want::Any);
+            }
+        }
+        let wanted = std::mem::take(&mut w.wanted);
+        drop(w);
+        self.c.quiet -= 1;
+        wanted
     }
 
     /// A class: its fields' values, functions, overrides and hooks, each with the class's members in reach.
@@ -1172,6 +1397,12 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
         frame.override_of = Some(OverrideCx { name: f.name.name.clone(), params: types, ret: ret.clone() });
         self.frames.push(frame);
+        // Part (g): the game is calling the virtual's row on the class's object: what it needs is there. And the
+        // object exists only while the scene's objects of the set `stage` do (needs.rs, `prove_object`).
+        if let Some((n, s)) = &row {
+            self.prove_rows(&[(n.clone(), s.clone())]);
+        }
+        self.prove_object();
         for (p, ty, var) in binds {
             if let Some(name) = &p.name {
                 let id = self.bind(name, ty, var);
@@ -1202,12 +1433,9 @@ impl<'w, 'a> Walk<'w, 'a> {
             return Ty::Error;
         }
         let ItemKind::Class(cd) = &self.item_of(class).kind else { return Ty::Error };
-        let Some(b) = cd.members.iter().find_map(|m| match m {
-            ClassMember::Binding(b) => {
-                let mut idents = Vec::new();
-                super::pattern_names(&b.pattern, &mut idents);
-                idents.iter().any(|i| i.name == name).then_some(b)
-            }
+        let index = self.members_of(class);
+        let Some(b) = index.members.of(name).iter().find_map(|&i| match &cd.members[i] {
+            ClassMember::Binding(b) => Some(b),
             _ => None,
         }) else {
             return Ty::Error;
@@ -1294,13 +1522,13 @@ impl<'w, 'a> Walk<'w, 'a> {
             facts = match self.game().facts.as_ref() {
                 Some(ff) => {
                     let f = ff.get(n, row).cloned();
-                    if f.is_none() && self.c.noted.insert(format!("{n}{row}")) {
+                    if f.is_none() && self.c.quiet == 0 && self.c.noted.insert(format!("{n}{row}")) {
                         self.say(Diagnostic::new(code::NOT_DESCRIBED, at).with("found", Arg::Text(format!("{n}{row}"))).with("what", Arg::Phrase("Script.What.FunctionKinds")));
                     }
                     f
                 }
                 None => {
-                    if self.c.noted.insert(n.clone()) {
+                    if self.c.quiet == 0 && self.c.noted.insert(n.clone()) {
                         self.say(Diagnostic::new(code::NOT_DESCRIBED, at).with("found", Arg::Text(n.clone())).with("what", Arg::Phrase("Script.What.FunctionKinds")));
                     }
                     None
@@ -1404,6 +1632,12 @@ impl<'w, 'a> Walk<'w, 'a> {
         frame.path.given = !matches!(h.kind, ast::HookKind::Wrap | ast::HookKind::Replace) || result.is_none();
         frame.hook = Some(HookCx { kind: h.kind, name: name.clone(), result: result.clone(), not_yet_said: false });
         self.frames.push(frame);
+        // Part (g): the game is calling the row (each override with `every override of`): what it needs is there.
+        if let Some((n, row, _)) = &chosen {
+            let mut rows = vec![(n.clone(), row.clone())];
+            rows.extend(overrides.iter().cloned());
+            self.prove_rows(&rows);
+        }
         if let Some(params) = &h.params {
             let expected = fnty.as_ref().map(|f| f.params.len());
             if let Some(n) = expected.filter(|n| *n != params.len()) {
@@ -1520,16 +1754,29 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
     }
 
-    /// Every row the function facts say overrides (name, signature), directly or through another override.
+    /// Every row the function facts say overrides (name, signature), directly or through another override. The
+    /// facts' rows are read once a check, into each virtual's direct overrides (N-4033: every row was read again for
+    /// each override found).
     fn overrides_of(&self, name: &str, signature: &str) -> Vec<(String, String)> {
         let Some(ff) = self.game().facts.as_ref() else { return Vec::new() };
-        let mut found: Vec<(String, String)> = Vec::new();
-        let mut todo = vec![(name.to_string(), signature.to_string())];
-        while let Some((n, s)) = todo.pop() {
+        let direct = self.c.overriders.get_or_init(|| {
+            let mut by: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
             for ((rn, rs), f) in &ff.rows {
-                if f.overrides.iter().any(|o| o.name == n && o.signature == s) && !found.iter().any(|(a, b)| a == rn && b == rs) {
-                    found.push((rn.clone(), rs.clone()));
-                    todo.push((rn.clone(), rs.clone()));
+                for o in &f.overrides {
+                    by.entry((o.name.clone(), o.signature.clone())).or_default().push((rn.clone(), rs.clone()));
+                }
+            }
+            by
+        });
+        let mut seen: std::collections::HashSet<&(String, String)> = std::collections::HashSet::new();
+        let mut found: Vec<(String, String)> = Vec::new();
+        let start = (name.to_string(), signature.to_string());
+        let mut todo = vec![&start];
+        while let Some(at) = todo.pop() {
+            for row in direct.get(at).map(Vec::as_slice).unwrap_or(&[]) {
+                if seen.insert(row) {
+                    found.push(row.clone());
+                    todo.push(row);
                 }
             }
         }
@@ -1610,20 +1857,30 @@ impl<'w, 'a> Walk<'w, 'a> {
         Ty::Unit
     }
 
-    /// The `states` machines of a mod class, over the mod's modules: their items.
-    fn machines_of(&self, class: ItemRef) -> Vec<ItemRef> {
-        let mut out = Vec::new();
-        for (k, source) in self.c.modules.iter().enumerate() {
-            let m = ModRef::of_mod(k);
-            for (i, item) in source.module.items.iter().enumerate() {
-                if let ItemKind::States(s) = &item.kind {
-                    if self.c.scope_type(m, &s.class.name) == Some(Ty::Class(class)) {
-                        out.push(m.item(i));
+    /// The mod's `states` machines by class, name and state ([`super::Machines`]), found the first time one is asked.
+    fn machines(&self) -> &super::Machines {
+        let c: &Checker<'a> = self.c;
+        c.machines.get_or_init(|| {
+            let mut out = super::Machines::default();
+            for (k, source) in c.modules.iter().enumerate() {
+                let m = ModRef::of_mod(k);
+                for (i, item) in source.module.items.iter().enumerate() {
+                    let ItemKind::States(s) = &item.kind else { continue };
+                    let me = m.item(i);
+                    out.states.insert(me, s.states.iter().map(|st| st.name.name.clone()).collect());
+                    if let Some(Ty::Class(class)) = c.scope_type(m, &s.class.name) {
+                        out.of_class.entry(class).or_default().push(me);
+                        out.by_name.entry((class, s.name.name.clone())).or_insert(me);
                     }
                 }
             }
-        }
-        out
+            out
+        })
+    }
+
+    /// The `states` machines of a mod class, over the mod's modules: their items.
+    fn machines_of(&self, class: ItemRef) -> &[ItemRef] {
+        self.machines().of_class.get(&class).map_or(&[], Vec::as_slice)
     }
 
     fn machine_of(&self, item: ItemRef) -> Option<&'a ast::States> {
@@ -1733,15 +1990,19 @@ impl<'w, 'a> Walk<'w, 'a> {
             self.say(here());
             return;
         }
-        let machines: Vec<ItemRef> = match class {
-            Some(c) => self.machines_of(c),
-            None => own.into_iter().collect(),
+        // The machines named in a message: the class's, else this one.
+        let machines = |w: &Self| -> Vec<ItemRef> {
+            match class {
+                Some(c) => w.machines_of(c).to_vec(),
+                None => own.into_iter().collect(),
+            }
         };
         let names = |w: &Self, list: &[ItemRef]| list.iter().filter_map(|m| w.machine_of(*m)).map(|s| s.name.name.clone()).collect::<Vec<_>>().join(", ");
         let (machine, state) = match path {
             [s] => match own {
                 Some(m) => (m, s),
                 None => {
+                    let machines = machines(self);
                     let listed = names(self, &machines);
                     if machines.is_empty() {
                         self.say(here());
@@ -1752,28 +2013,37 @@ impl<'w, 'a> Walk<'w, 'a> {
                     return;
                 }
             },
-            [m, s] => match machines.iter().find(|x| self.machine_of(**x).is_some_and(|st| st.name.name == m.name)) {
-                Some(x) => (*x, s),
+            [m, s] => match self.machine_named(class, own, &m.name) {
+                Some(x) => (x, s),
                 None => {
-                    let listed = names(self, &machines);
+                    let listed = names(self, &machines(self));
                     self.say(Diagnostic::new(code::GO_UNKNOWN, m.at).with("found", Arg::Text(m.name.clone())).with("machine", Arg::Text(listed)));
                     return;
                 }
             },
             _ => {
                 let written = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
-                let listed = names(self, &machines);
+                let listed = names(self, &machines(self));
                 self.say(Diagnostic::new(code::GO_UNKNOWN, at).with("found", Arg::Text(written)).with("machine", Arg::Text(listed)));
                 return;
             }
         };
         let state: &ast::Ident = state;
         let Some(st) = self.machine_of(machine) else { return };
-        if st.states.iter().any(|x| x.name.name == state.name) {
+        if self.machines().states.get(&machine).is_some_and(|names| names.contains(&state.name)) {
             self.named.insert(state.at, Resolved::State { machine, state: state.name.clone() });
         } else {
             let mname = st.name.name.clone();
             self.say(Diagnostic::new(code::GO_UNKNOWN, state.at).with("found", Arg::Text(state.name.clone())).with("machine", Arg::Text(mname)));
+        }
+    }
+
+    /// The machine `M` of `go M.S` names: the class's machine of that name, else (no class) this machine when it is
+    /// named so.
+    fn machine_named(&self, class: Option<ItemRef>, own: Option<ItemRef>, name: &str) -> Option<ItemRef> {
+        match class {
+            Some(c) => self.machines().by_name.get(&(c, name.to_string())).copied(),
+            None => own.filter(|m| self.machine_of(*m).is_some_and(|st| st.name.name == name)),
         }
     }
 
@@ -1803,13 +2073,17 @@ impl<'w, 'a> Walk<'w, 'a> {
         let mut frame = Frame::new(Kind::Handler, ret.clone());
         // The compiler makes a task of a handler of start, a stage, an option or an event that waits; the others
         // run inside one call (stop, frame, load, draw, layers, step).
-        frame.waits_ok = matches!(on.event, ast::OnEvent::Start | ast::OnEvent::Stage(_) | ast::OnEvent::Option(_) | ast::OnEvent::Event { .. });
+        frame.waits_ok = matches!(
+            on.event,
+            ast::OnEvent::Start | ast::OnEvent::Stage(_) | ast::OnEvent::StageReady | ast::OnEvent::StageEnded | ast::OnEvent::PlayerReady | ast::OnEvent::Option(_) | ast::OnEvent::Event { .. }
+        );
         frame.event = match on.event {
             ast::OnEvent::Start => Some("start"),
             ast::OnEvent::Stop => Some("stop"),
             _ => None,
         };
         self.frames.push(frame);
+        self.prove_handler(&on.event);
         // `on option x`: an option of the mod's luma.json (docs/modding/language/language.md, section 10).
         if let ast::OnEvent::Option(key) = &on.event {
             if !self.c.facts.options.iter().any(|o| o.key == key.name) {
@@ -1826,9 +2100,10 @@ impl<'w, 'a> Walk<'w, 'a> {
                 _ => None,
             };
             let stopped = on.event.is_kit_stopped();
+            let cut = on.event.is_kit_cut();
             match service {
                 // A service's event (part f); svc.mods' STOPPED only with its record type written.
-                Some((s, kind)) if !stopped => {
+                Some((s, kind)) if !stopped && !cut => {
                     // A type written on its name is the event's record, or a mismatch.
                     if let (Some(t), Some(first)) = (ty, names.as_ref().and_then(|n| n.first())) {
                         let m = self.m;
@@ -1847,6 +2122,15 @@ impl<'w, 'a> Walk<'w, 'a> {
                     self.frame_mut().waits_ok = false;
                     for n in names.iter().flatten() {
                         let id = self.bind(n, Ty::Int(Scalar::U64), false);
+                        self.params.insert(id);
+                    }
+                }
+                // `on mods.cut(name)`: a call of this mod's code was cut short by a fault in another mod's; `name` the
+                // export it was in, or "". It runs before any other code of the mod on that thread, and waits on nothing.
+                _ if cut => {
+                    self.frame_mut().waits_ok = false;
+                    for n in names.iter().flatten() {
+                        let id = self.bind(n, Ty::Text, false);
                         self.params.insert(id);
                     }
                 }
@@ -1882,6 +2166,9 @@ impl<'w, 'a> Walk<'w, 'a> {
             frame.members = class.map(Members::Mod);
             frame.machine = Some(me);
             self.frames.push(frame);
+            if let Some(c) = class {
+                self.prove_machine(c);
+            }
             // `enter`, `update` and `exit` once a state (S0129).
             let mut seen: HashMap<&'static str, Pos> = HashMap::new();
             for part in &state.parts {
@@ -2028,7 +2315,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 self.shown(&t, value.at);
                 false
             }
-            StmtKind::Expect(e) => {
+            StmtKind::Expect { value: e, .. } => {
                 self.expr(e, Want::Ty(&Ty::Bool));
                 false
             }
@@ -2044,7 +2331,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 let before = self.path_waits();
                 if let Some(w) = conds.iter().map(|c| first_read(&c.value)).find(|x| matches!(x.kind, ExprKind::Wait { .. } | ExprKind::WaitUntil(_))) {
                     let t = self.next_tick();
-                    self.frame_mut().path.waits.push((t, w.at));
+                    self.frame_mut().path.waits.push(t, w.at);
                 }
                 if self.block(otherwise, Want::Drop) != Ty::Never {
                     self.say(Diagnostic::new(code::GUARD_STAYS, otherwise.at));
@@ -2294,6 +2581,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         frame.self_ty = self_ty;
         frame.runs_now = std::mem::take(&mut self.next_runs_now);
         self.frames.push(frame);
+        self.closure_inherits();
         for (p, t) in params.iter().zip(tys.iter()) {
             if p.is_self {
                 self.say(Diagnostic::new(code::SELF_OUTSIDE, p.at));
@@ -2321,6 +2609,9 @@ impl<'w, 'a> Walk<'w, 'a> {
                     let mut shown = Vec::new();
                     self.given_by(&c.value, true, &mut shown);
                     self.given.extend(shown);
+                    let mut proved = Vec::new();
+                    self.proved_by(&c.value, true, &mut proved);
+                    self.prove(proved);
                 }
                 Some(p) => {
                     let t = self.expr(&c.value, Want::Any);
@@ -2341,6 +2632,9 @@ impl<'w, 'a> Walk<'w, 'a> {
                             self.pattern(p, &other, false);
                         }
                     }
+                    // Part (g): `if let x = G()`: what G's result is null without.
+                    let proved = self.proved_by_let(&c.value);
+                    self.prove(proved);
                 }
             }
         }
@@ -2368,7 +2662,13 @@ impl<'w, 'a> Walk<'w, 'a> {
             self.say(Diagnostic::new(code::NOT_A_PLACE, target.at).with("why", Arg::Phrase(why)));
         }
         let Some(bin) = assign_op(op) else {
-            self.expr(value, Want::Ty(&t));
+            let v = self.expr(value, Want::Ty(&t));
+            // M-123: a field the game reads without a test takes a value, never `none` or a `T?`; clearing it is a
+            // choice made in C (S0163 names the form).
+            if let (Some(field), Ty::Opt(inner), Ty::Opt(_)) = (self.takes_some.get(&target.id), &t, &v) {
+                let (field, expected) = (field.clone(), self.ty_text(inner));
+                self.say(Diagnostic::new(code::FIELD_TAKES_SOME, value.at).with("field", Arg::Text(field)).with("expected", Arg::Text(expected)));
+            }
             // `a.x = wait p`: the place is written after the wait, through a view made before it (S0104).
             let waited = self.waited_from(from);
             if let (Some(w), Some(id)) = (waited, self.root_local(target)) {
@@ -2408,13 +2708,11 @@ impl<'w, 'a> Walk<'w, 'a> {
                         Err("Script.Place.Let")
                     }
                 }
-                Some(Resolved::Item(item)) => match self.c.scope(item.module_ref()).names.values().find_map(|n| match n {
-                    Name::Item { item: i, sort, .. } if *i == item.item => Some(*sort),
-                    _ => None,
-                }) {
-                    Some(Sort::Var) => Ok(()),
-                    Some(Sort::Option) => Err("Script.Place.Option"),
-                    Some(Sort::Let) => Err("Script.Place.Let"),
+                // By the item itself: a scan of its module's names made each write cost the module's size (N-4044).
+                Some(Resolved::Item(item)) => match &self.item_of(*item).kind {
+                    ItemKind::Binding(b) if b.var => Ok(()),
+                    ItemKind::Binding(_) => Err("Script.Place.Let"),
+                    ItemKind::Option { .. } => Err("Script.Place.Option"),
                     _ => Err("Script.Place.Value"),
                 },
                 Some(Resolved::Member { .. }) => Ok(()),
@@ -2533,7 +2831,7 @@ impl<'w, 'a> Walk<'w, 'a> {
             GameTy::Value(v) => value_text(*v).into(),
             GameTy::Enum(n) | GameTy::Struct(n) => n.clone(),
             GameTy::View { record, .. } => record.clone(),
-            GameTy::Text => "text".into(),
+            GameTy::Text | GameTy::Runs => "text".into(),
             GameTy::Place { of, .. } => self.game_text(of),
             GameTy::Opt(of) => format!("{}?", self.game_text(of)),
             GameTy::Bits { of, .. } => scalar_text(*of).into(),

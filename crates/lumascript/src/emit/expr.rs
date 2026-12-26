@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Expressions: numbers, names, operators (integers checked, docs/modding/language/compiled-form.md, section 6), conversions, the mod's values (tuples, structs,
 //! enum cases, options), calls of the mod's functions and the game's (docs/modding/language/compiled-form.md, section 5), the standard functions, and text
 //! and JSON as log and facts write them.
 
+use super::Ny;
+use super::closure::Apply;
 use super::{lost, counted, c_string, c_bytes, components, f32_c, f64_c, float_bounds, int_fits, is_view, limit_c, scalar_c, scalar_name, signed, unescape, value_c, Ex, Fx, Gen, NotWritten};
 use crate::ast::{self, BinOp, Expr, ExprKind, ItemKind, Pos, StrPart, StrPrefix};
 use crate::check::{ItemRef, Owner, Resolved, Ty};
@@ -11,22 +15,21 @@ use luma_validate::names::FunctionKind;
 use std::fmt::Write as _;
 
 impl<'a> Gen<'a> {
-    pub(super) fn not_yet<T>(&mut self, fx: &Fx, e: &Expr, what: &str) -> Result<T, NotWritten> {
+    pub(super) fn not_yet<T>(&mut self, fx: &Fx, e: &Expr, what: Ny) -> Result<T, NotWritten> {
         self.say(fx.module, e.at, what);
         Err(NotWritten)
     }
 
-    pub(super) fn say_at<T>(&mut self, fx: &Fx, at: Pos, what: &str) -> Result<T, NotWritten> {
+    pub(super) fn say_at<T>(&mut self, fx: &Fx, at: Pos, what: Ny) -> Result<T, NotWritten> {
         self.say(fx.module, at, what);
         Err(NotWritten)
     }
 
-    pub(super) fn item_value(&self, item: ItemRef) -> String {
-        let ItemKind::Binding(b) = &self.item(item).kind else { return "0".into() };
-        match &b.pattern.kind {
-            ast::PatternKind::Path { path, .. } => super::global_name(item.module, &path[0].name),
-            _ => "0".into(),
-        }
+    /// A module value's global by the name it is read by: a `let` or `var` of one name, or one name of a module pattern
+    /// (`let (a, b) = ..`), each its own global.
+    pub(super) fn item_value(&self, item: ItemRef, name: &str) -> String {
+        let ItemKind::Binding(_) = &self.item(item).kind else { return "0".into() };
+        super::global_name(item.module, name)
     }
 
     /// `v` of type `from` where a `to` goes: the same, or a value put in an option. Other differences the
@@ -99,8 +102,8 @@ impl<'a> Gen<'a> {
                 Ok(fx.temp(&ct, &format!("({ct}){{{o} != 0, {copy}}}")))
             }
             _ => {
-                let what = format!("{} where {} goes", self.ty_text(from), self.ty_text(to));
-                self.say_at(fx, at, &what)
+                let what = ny!("WhereGoes", "from" => self.ty_text(from), "to" => self.ty_text(to));
+                self.say_at(fx, at, what)
             }
         }
     }
@@ -118,7 +121,7 @@ impl<'a> Gen<'a> {
         if let Ty::Game(GameTy::Struct(record)) = &t {
             if matches!(e.kind, ExprKind::Member { optional: false, .. } | ExprKind::Game(_) | ExprKind::Index { .. } | ExprKind::Name { .. }) {
                 if let Some(p) = self.game_place_of(fx, e) {
-                    let super::game::GamePlace::Address(a) = p? else { return self.not_yet(fx, e, "a copy of a game struct") };
+                    let super::game::GamePlace::Address(a) = p? else { return self.not_yet(fx, e, ny!("GameStructCopy")) };
                     let record = record.clone();
                     return Ok(self.record_copy(fx, e.at.line, &a, &record));
                 }
@@ -134,7 +137,7 @@ impl<'a> Gen<'a> {
             if let Some(p) = self.game_place_of(fx, e) {
                 let p = p?;
                 if let super::game::GamePlace::Array { .. } = p {
-                    return self.not_yet(fx, e, "a game array as a whole");
+                    return self.not_yet(fx, e, ny!("GameArrayWhole"));
                 }
                 let v = self.game_read(fx, p)?;
                 let ct = self.c_type(&t).ok_or_else(lost)?;
@@ -168,16 +171,16 @@ impl<'a> Gen<'a> {
                     let ct = self.c_type(&t).ok_or_else(lost)?;
                     Ok(fx.temp(&ct, &format!("({ct}){{0}}")))
                 }
-                _ => self.not_yet(fx, e, "none of this type"),
+                _ => self.not_yet(fx, e, ny!("NoneType")),
             },
             ExprKind::SelfValue => match (&fx.self_c, &fx.hook) {
                 (Some(c), _) => Ok(c.clone()),
                 (None, Some(_)) => Ok("call->args[0]".into()),
-                (None, None) => self.not_yet(fx, e, "self here"),
+                (None, None) => self.not_yet(fx, e, ny!("SelfHere")),
             },
-            ExprKind::Name { .. } => match self.resolved(m, e) {
+            ExprKind::Name { name, .. } => match self.resolved(m, e) {
                 Some(Resolved::Local(id)) => Ok(fx.local(*id)),
-                Some(Resolved::Item(item)) if item.owner == Owner::Mod && matches!(self.item(*item).kind, ItemKind::Binding(_)) => Ok(self.item_value(*item)),
+                Some(Resolved::Item(item)) if item.owner == Owner::Mod && matches!(self.item(*item).kind, ItemKind::Binding(_)) => Ok(self.item_value(*item, &name.name)),
                 // A function of the mod as a value (5.4): its static block.
                 Some(Resolved::Item(item)) if item.owner == Owner::Mod && matches!(self.item(*item).kind, ItemKind::Fn(_)) => {
                     let item = *item;
@@ -192,15 +195,18 @@ impl<'a> Gen<'a> {
                 }
                 Some(Resolved::GameEnumValue { number, .. }) => Ok(format!("((int32_t){number})")),
                 Some(Resolved::Limit { ty, max }) => Ok(limit_c(*ty, *max)),
-                _ => self.not_yet(fx, e, "this name as a value"),
+                _ => self.not_yet(fx, e, ny!("NameAsValue")),
             },
             ExprKind::Result => match fx.hook.as_ref().and_then(|h| h.result_c.clone()) {
-                Some(rc) => Ok(fx.temp(&rc, &format!("LUMA_RESULT(call, {rc})"))),
-                None => self.not_yet(fx, e, "result"),
+                Some(_) => {
+                    let t = self.ty(m, e);
+                    self.result_value(fx, &t, e.at.line)
+                }
+                None => self.not_yet(fx, e, ny!("Result")),
             },
             ExprKind::Member { base, optional: false, .. } => match self.resolved(m, e) {
                 Some(Resolved::Component(i)) => {
-                    let Ty::Value(v) = self.ty(m, base) else { return self.not_yet(fx, e, "a component of this value") };
+                    let Ty::Value(v) = self.ty(m, base) else { return self.not_yet(fx, e, ny!("ComponentOf")) };
                     let b = self.expr(fx, base)?;
                     Ok(format!("{b}.{}", components(v)[*i]))
                 }
@@ -225,20 +231,20 @@ impl<'a> Gen<'a> {
                 Some(Resolved::ServiceField { service, record, field }) => {
                     let (service, record, field) = (service.clone(), record.clone(), field.clone());
                     let bt = self.ty(m, base);
-                    let Some(ct) = self.c_type(&bt) else { return self.not_yet(fx, e, "a field of this service struct") };
+                    let Some(ct) = self.c_type(&bt) else { return self.not_yet(fx, e, ny!("ServiceStructField")) };
                     let b = self.expr(fx, base)?;
                     let b = fx.temp(&ct, &b);
                     match self.service_field_get(fx, e.at.line, &b, &service, &record, &field) {
                         Some(v) => Ok(v),
-                        None => self.not_yet(fx, e, "this field of a service struct"),
+                        None => self.not_yet(fx, e, ny!("ServiceStructFieldThis")),
                     }
                 }
-                _ => self.not_yet(fx, e, "this member"),
+                _ => self.not_yet(fx, e, ny!("ThisMember")),
             },
             // `a?.b`: none when a is none, else a's b (an option of it, unless it is one already).
             ExprKind::Member { base, optional: true, .. } => {
                 let bt = self.ty(m, base);
-                let Ty::Opt(inner_t) = &bt else { return self.not_yet(fx, e, "?. on this type") };
+                let Ty::Opt(inner_t) = &bt else { return self.not_yet(fx, e, ny!("OptOnType")) };
                 let inner_t = (**inner_t).clone();
                 let bct = self.c_type(&bt).ok_or_else(lost)?;
                 let ct = self.c_type(&t).ok_or_else(lost)?;
@@ -284,13 +290,14 @@ impl<'a> Gen<'a> {
                         let parts: Vec<String> = components(*val).iter().map(|c| format!("-{v}.{c}")).collect();
                         Ok(fx.temp(value_c(*val), &format!("({}){{{}}}", value_c(*val), parts.join(", "))))
                     }
-                    _ => self.not_yet(fx, e, "- on this type"),
+                    _ => self.not_yet(fx, e, ny!("MinusOnType")),
                 }
             }
             ExprKind::Not(x) => {
                 let v = self.expr(fx, x)?;
                 Ok(format!("((uint8_t)!({v}))"))
             }
+            ExprKind::Optional(call) => self.optional_game(fx, call, &t),
             ExprKind::Binary { op: op @ (BinOp::And | BinOp::Or), left, right } => {
                 // Short-circuit: the right side's reads and errors happen only when it is read.
                 let is_and = *op == BinOp::And;
@@ -386,7 +393,7 @@ impl<'a> Gen<'a> {
                 let (has, inner) = match &xt {
                     Ty::Opt(y) if is_view(y) => (format!("{tmp} != 0"), tmp.clone()),
                     Ty::Opt(_) => (format!("{tmp}.some"), format!("{tmp}.value")),
-                    _ => return self.not_yet(fx, e, "! on this type"),
+                    _ => return self.not_yet(fx, e, ny!("BangOnType")),
                 };
                 let src = c_string(&expr_text(x));
                 fx.fail_if(&format!("!({has}) && lumart_raise({}, {}, 906, 1, (const char* const[]){{{src}}})", c_string(&fx.file), e.at.line));
@@ -394,7 +401,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Tuple(items) => {
                 let ct = self.c_type(&t).ok_or_else(lost)?;
-                let Ty::Tuple(ts) = &t else { return self.not_yet(fx, e, "this tuple") };
+                let Ty::Tuple(ts) = &t else { return self.not_yet(fx, e, ny!("ThisTuple")) };
                 let ts = ts.clone();
                 let mut parts = Vec::new();
                 let last = items.len().saturating_sub(1);
@@ -417,7 +424,7 @@ impl<'a> Gen<'a> {
                 let Some(a) = args.first() else { return Err(lost()) };
                 // A mod's class's object is its game base's object (the kernel made it so): the same slot.
                 if !matches!(self.ty(m, &a.value), Ty::Game(GameTy::View { .. }) | Ty::Class(_)) {
-                    return self.not_yet(fx, e, "ref of this value");
+                    return self.not_yet(fx, e, ny!("RefOfValue"));
                 }
                 let v = self.expr(fx, &a.value)?;
                 let nameobj = self.class_slot("NameObj");
@@ -433,8 +440,8 @@ impl<'a> Gen<'a> {
                     return Ok(String::new());
                 }
                 let ct = self.c_type(&t).ok_or_else(|| {
-                    let what = format!("if or match giving {}", self.ty_text(&t));
-                    self.say(m, e.at, &what);
+                    let what = ny!("IfMatchGiving", "type" => self.ty_text(&t));
+                    self.say(m, e.at, what);
                     NotWritten
                 })?;
                 let r = fx.fresh(&ct);
@@ -443,7 +450,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Call { callee, args } => self.call(fx, e, callee, args, &t),
             // A closure where a value goes (5.4; closure.rs); one given to a builtin is written in place (flow.rs).
-            ExprKind::Closure { params, body, .. } => self.closure_value(fx, e, params, body, &t),
+            ExprKind::Closure { params, body, .. } => self.closure_value(fx, e.at, params, body, &t, None),
             // In a wrap: the next body of this mod's wraps on the function, at the last the game's own code (docs/modding/language/compiled-form.md, section 4).
             ExprKind::Proceed => match fx.hook.as_ref().map(|h| h.kind) {
                 Some(ast::HookKind::Wrap) => {
@@ -457,7 +464,7 @@ impl<'a> Gen<'a> {
                     fx.place_args_in();
                     Ok(String::new())
                 }
-                _ => self.not_yet(fx, e, "proceed() outside a wrap"),
+                _ => self.not_yet(fx, e, ny!("ProceedOutsideWrap")),
             },
             ExprKind::Str(_) => self.text_value(fx, e, &t),
             ExprKind::Content { word, path, args } if word == "text" => self.text_row(fx, e, path, args.as_deref().unwrap_or(&[])),
@@ -467,7 +474,7 @@ impl<'a> Gen<'a> {
                 for part in &path.parts {
                     match part {
                         StrPart::Text(raw) => bytes.extend(if path.prefix == StrPrefix::Raw { raw.as_bytes().to_vec() } else { unescape(raw) }),
-                        _ => return self.not_yet(fx, e, "a content name made at run time (write `<kind>_named(..)`)"),
+                        _ => return self.not_yet(fx, e, ny!("ContentRuntime")),
                     }
                 }
                 // A model is the game's resource name: a mod's own "Luma/<id>/<path>" (its cooked archive), a needed
@@ -499,11 +506,11 @@ impl<'a> Gen<'a> {
         match self.resolved(m, e).cloned() {
             Some(Resolved::Component(i)) => match bt {
                 Ty::Value(v) => Ok((format!("{b}.{}", components(*v)[i]), Ty::Float(Scalar::F32))),
-                _ => self.not_yet(fx, e, "a component of this value"),
+                _ => self.not_yet(fx, e, ny!("ComponentOf")),
             },
             Some(Resolved::TupleIndex(i)) => match bt {
                 Ty::Tuple(xs) if i < xs.len() => Ok((format!("{b}._{i}"), xs[i].clone())),
-                _ => self.not_yet(fx, e, "this tuple index"),
+                _ => self.not_yet(fx, e, ny!("TupleIndex")),
             },
             Some(Resolved::Member { owner, name }) if matches!(bt, Ty::Struct(_)) => Ok((format!("{b}.{name}"), self.declared_ty(owner, &format!(".{name}")))),
             Some(Resolved::GameField { record, field }) if is_view(bt) => {
@@ -512,14 +519,14 @@ impl<'a> Gen<'a> {
                 // A plain game struct is the script's copy, here as after `.`: never its address in the
                 // game, which a count taken or given back would write over.
                 if let Ty::Game(GameTy::Struct(rec)) = own {
-                    let super::game::GamePlace::Address(a) = p else { return self.not_yet(fx, e, "a copy of this game struct after ?.") };
+                    let super::game::GamePlace::Address(a) = p else { return self.not_yet(fx, e, ny!("GameStructCopyOpt")) };
                     let rec = rec.clone();
                     return Ok((self.record_copy(fx, e.at.line, &a, &rec), own.clone()));
                 }
                 let v = self.game_read(fx, p)?;
                 Ok((v, own.clone()))
             }
-            _ => self.not_yet(fx, e, "this member after ?."),
+            _ => self.not_yet(fx, e, ny!("ThisMemberOpt")),
         }
     }
 
@@ -527,7 +534,7 @@ impl<'a> Gen<'a> {
         let (digits, radix) = number_text(text);
         match t {
             Ty::Int(s) => {
-                let Ok(v) = u128::from_str_radix(&digits, radix) else { return self.not_yet(fx, e, "this number") };
+                let Ok(v) = u128::from_str_radix(&digits, radix) else { return self.not_yet(fx, e, ny!("ThisNumber")) };
                 // A literal is non-negative (`-` is an operator); written unsigned and cast, exact for every width.
                 Ok(format!("(({})0x{v:x}ull)", scalar_c(*s)))
             }
@@ -539,7 +546,7 @@ impl<'a> Gen<'a> {
                 let v: f32 = if radix == 10 { digits.parse().unwrap_or(0.0) } else { u128::from_str_radix(&digits, radix).unwrap_or(0) as f32 };
                 Ok(f32_c(v))
             }
-            _ => self.not_yet(fx, e, "a number of this type"),
+            _ => self.not_yet(fx, e, ny!("NumberType")),
         }
     }
 
@@ -549,6 +556,18 @@ impl<'a> Gen<'a> {
         let file = c_string(&fx.file);
         let src = c_string(source);
         let line = at.line;
+        // `x == y?` is `y? == x`: the plain side is made the optional (it holds a value), as the right side is when the
+        // optional is on the left. Both sides are already read, in order.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let Ty::Opt(inner) = rt {
+                if **inner == *lt {
+                    let ct = self.c_type(rt).ok_or_else(lost)?;
+                    let wide = self.coerce(fx, l, lt, rt, at)?;
+                    let wide = fx.temp(&ct, &wide);
+                    return self.binary_values(fx, op, &wide, rt, r, rt, t, source, at);
+                }
+            }
+        }
         let cmp = |o: &str| format!("((uint8_t)({l} {o} {r}))");
         match (op, lt, rt) {
             (BinOp::Eq | BinOp::Ne, Ty::Value(v), Ty::Value(_)) if !components(*v).is_empty() => {
@@ -569,8 +588,8 @@ impl<'a> Gen<'a> {
                 let r = if rt == lt { r.to_string() } else { self.coerce(fx, r, rt, lt, at)? };
                 let b = fx.temp(&ct, &r);
                 let Some(eq) = self.eq_c(&a, &b, lt) else {
-                    let what = format!("== on {}", self.ty_text(lt));
-                    return self.say_at(fx, at, &what);
+                    let what = ny!("EqOn", "type" => self.ty_text(lt));
+                    return self.say_at(fx, at, what);
                 };
                 Ok(fx.temp("uint8_t", &if op == BinOp::Eq { format!("(uint8_t){eq}") } else { format!("(uint8_t)!{eq}") }))
             }
@@ -640,7 +659,12 @@ impl<'a> Gen<'a> {
                 let o = binop_text(op);
                 Ok(fx.temp(scalar_c(*s), &format!("{l} {o} {r}")))
             }
-            (BinOp::Rem, Ty::Float(_), _) => self.say_at(fx, at, "% on floats"),
+            // As `%` on integers: the remainder of the quotient rounded toward zero, with the left side's sign (lumart's
+            // own, exact; no C library is linked).
+            (BinOp::Rem, Ty::Float(s), Ty::Float(_)) => {
+                let (ct, f) = if matches!(s, Scalar::F64) { ("double", "lumart_fmod") } else { ("float", "lumart_fmodf") };
+                Ok(fx.temp(ct, &format!("{f}(({ct}){l}, ({ct}){r})")))
+            }
             (BinOp::Add | BinOp::Sub, Ty::Value(v), Ty::Value(_)) if !components(*v).is_empty() => {
                 let o = binop_text(op);
                 let parts: Vec<String> = components(*v).iter().map(|c| format!("{l}.{c} {o} {r}.{c}")).collect();
@@ -660,8 +684,8 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 let _ = t;
-                let what = format!("{} on {} and {}", binop_text(op), self.ty_text(lt), self.ty_text(rt));
-                self.say_at(fx, at, &what)
+                let what = ny!("BinaryOn", "op" => binop_text(op).to_string(), "left" => self.ty_text(lt), "right" => self.ty_text(rt));
+                self.say_at(fx, at, what)
             }
         }
     }
@@ -710,7 +734,7 @@ impl<'a> Gen<'a> {
                 fx.emit("}".into());
                 Ok(format!("(({}){tmp})", scalar_c(*b)))
             }
-            _ => self.not_yet(fx, e, "this conversion"),
+            _ => self.not_yet(fx, e, ny!("ThisConversion")),
         }
     }
 
@@ -742,6 +766,7 @@ impl<'a> Gen<'a> {
         let m = fx.module;
         let mut given: Vec<Option<&Expr>> = vec![None; fields.len()];
         let mut next = 0;
+        let mut by_name: Option<std::collections::HashMap<&str, usize>> = None;
         for a in args {
             match &a.name {
                 None => {
@@ -751,8 +776,8 @@ impl<'a> Gen<'a> {
                     next += 1;
                 }
                 Some(n) => {
-                    if let Some(i) = fields.iter().position(|f| f.name.name == n.name) {
-                        given[i] = Some(&a.value);
+                    if let Some(i) = by_name.get_or_insert_with(|| field_places(fields)).get(n.name.as_str()) {
+                        given[*i] = Some(&a.value);
                     }
                 }
             }
@@ -762,7 +787,7 @@ impl<'a> Gen<'a> {
             let ft = self.declared_ty(owner, &format!("{prefix}{}", f.name.name));
             let x = match g.or(f.default.as_ref()) {
                 Some(x) => x,
-                None => return self.not_yet(fx, e, "a value missing its field"),
+                None => return self.not_yet(fx, e, ny!("ValueMissingField")),
             };
             let in_owner = g.is_none();
             // A library's default is filled in by the caller, a literal (it has no expression types here).
@@ -807,10 +832,10 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                         Some(Resolved::Item(item)) => {
-                            args.push((ident.clone(), Err(self.item_value(*item))));
+                            args.push((ident.clone(), Err(self.item_value(*item, &ident.name))));
                             continue;
                         }
-                        _ => return self.not_yet(fx, e, "this shorthand field"),
+                        _ => return self.not_yet(fx, e, ny!("ShorthandField")),
                     }
                 }
             };
@@ -824,23 +849,24 @@ impl<'a> Gen<'a> {
             Ty::Enum(item) => {
                 let case = match self.checked.named.get(&(m, path[path.len() - 1].at)) {
                     Some(Resolved::Case { case, .. }) => case.clone(),
-                    _ => return self.not_yet(fx, e, "this case"),
+                    _ => return self.not_yet(fx, e, ny!("ThisCase")),
                 };
                 let ItemKind::Enum(d) = &self.item(*item).kind else { return Err(lost()) };
-                let c = d.cases.iter().find(|c| c.name.name == case).ok_or_else(lost)?;
+                let c = &d.cases[self.members_of(*item).cases.first(&case).ok_or_else(lost)?];
                 (*item, format!("{case}."), c.fields.clone(), Some(case))
             }
             Ty::Service { service, name } => {
                 let (service, name) = (service.clone(), name.clone());
                 return self.service_struct_lit(fx, e, &args, &service, &name);
             }
-            _ => return self.not_yet(fx, e, "this literal"),
+            _ => return self.not_yet(fx, e, ny!("ThisLiteral")),
         };
         let ct = self.c_type(t).ok_or_else(lost)?;
         // Fields in the order written (their reads and errors), then the defaults of the rest in declared order.
         let mut values: Vec<Option<String>> = vec![None; decl_fields.len()];
+        let places = field_places(&decl_fields);
         for (ident, value) in &args {
-            let Some(i) = decl_fields.iter().position(|f| f.name.name == ident.name) else { continue };
+            let Some(&i) = places.get(ident.name.as_str()) else { continue };
             let ft = self.declared_ty(item, &format!("{prefix}{}", ident.name));
             let v = match value {
                 Ok(x) => {
@@ -856,7 +882,7 @@ impl<'a> Gen<'a> {
             if values[i].is_some() {
                 continue;
             }
-            let Some(d) = &f.default else { return self.not_yet(fx, e, "a value missing its field") };
+            let Some(d) = &f.default else { return self.not_yet(fx, e, ny!("ValueMissingField")) };
             let ft = self.declared_ty(item, &format!("{prefix}{}", f.name.name));
             // A library's struct or case: its default is a literal the caller fills in (its expression was not
             // checked in this mod).
@@ -912,9 +938,8 @@ impl<'a> Gen<'a> {
             Some(Resolved::Case { item, case }) => self.case_value(fx, e, item, &case, args),
             Some(Resolved::Item(item)) if item.owner == Owner::Mod => match &self.item(item).kind {
                 ItemKind::Fn(f) => {
-                    let f = f.clone();
                     let c_name = self.item_c(item, &f.name.name);
-                    self.call_fn(fx, e, item, "", &c_name, &f, None, args)
+                    self.call_fn(fx, e, item, "", &c_name, f, None, args)
                 }
                 // Language 13: the mod's C function, called directly.
                 ItemKind::Extern { name, params, ret } => {
@@ -923,7 +948,7 @@ impl<'a> Gen<'a> {
                 }
                 // An exported function called from the script: the script's own function (docs/modding/language/compiled-form.md, section 2's `lm_m__f`).
                 ItemKind::Export { name, params, ret, body } => {
-                    let f = ast::FnDecl { name: name.clone(), params: params.clone(), ret: ret.clone(), body: body.clone() };
+                    let f = signature_of(name, params, ret.clone(), body);
                     let c_name = self.item_c(item, &f.name.name);
                     self.call_fn(fx, e, item, "", &c_name, &f, None, args)
                 }
@@ -933,53 +958,78 @@ impl<'a> Gen<'a> {
                 ItemKind::Task { .. } => self.task_pending(fx, e, item, args),
                 // C6: `T()`, the struct of its defaults.
                 ItemKind::Struct(_) => self.struct_lit(fx, e, &[], &[], t),
-                _ => self.not_yet(fx, e, "a call of this item"),
+                _ => self.not_yet(fx, e, ny!("CallItem")),
             },
             // A needed library mod's function, through its kind 6 import (docs/modding/language/compiled-form.md).
             Some(Resolved::Item(item)) if matches!(item.owner, Owner::Library(_)) => match &self.item(item).kind {
-                ItemKind::Fn(f) => {
-                    let f = f.clone();
-                    self.call_library(fx, e, item, "", None, &f, args, false)
-                }
+                ItemKind::Fn(f) => self.call_library(fx, e, item, "", None, f, args, false),
                 // A library's task: its export starts it and gives its pending (11.1a).
                 ItemKind::Task { name, params, body, .. } => {
-                    let f = ast::FnDecl { name: name.clone(), params: params.clone(), ret: None, body: body.clone() };
+                    let f = signature_of(name, params, None, body);
                     self.call_library(fx, e, item, "", None, &f, args, true)
                 }
                 ItemKind::Struct(_) => self.struct_lit(fx, e, &[], &[], t),
-                _ => self.not_yet(fx, e, "a call of this item of another mod"),
+                _ => self.not_yet(fx, e, ny!("CallModItem")),
             },
             // A needed library's struct's function: `v.f(...)` through its kind 6 import, v its `self`.
             Some(Resolved::Member { owner, name }) if matches!(owner.owner, Owner::Library(_)) && matches!(self.item(owner).kind, ItemKind::Struct(_)) => {
                 let ItemKind::Struct(st) = &self.item(owner).kind else { return Err(lost()) };
-                let Some(f) = st.fns.iter().find(|f| f.name.name == name).cloned() else {
+                let Some(f) = self.members_of(owner).fns.first(&name).map(|i| &st.fns[i]) else {
                     if matches!(self.ty(m, callee), Ty::Fn(..)) {
                         return self.call_fn_value(fx, e, callee, args);
                     }
-                    return self.not_yet(fx, e, "this struct function of another mod");
+                    return self.not_yet(fx, e, ny!("ModStructFn"));
                 };
                 let recv = match &callee.kind {
                     ExprKind::Member { base, .. } if matches!(self.ty(m, base), Ty::Struct(_)) => Some(&**base),
                     _ => None,
                 };
-                self.call_library(fx, e, owner, &format!(".{name}"), recv, &f, args, false)
+                self.call_library(fx, e, owner, &format!(".{name}"), recv, f, args, false)
             }
             // A struct's function: `v.f(...)` (self is v) or `S.f(...)` (no self).
             Some(Resolved::Member { owner, name }) if owner.owner == Owner::Mod && matches!(self.item(owner).kind, ItemKind::Struct(_)) => {
                 let ItemKind::Struct(st) = &self.item(owner).kind else { return Err(lost()) };
-                let Some(f) = st.fns.iter().find(|f| f.name.name == name).cloned() else {
+                let Some(f) = self.members_of(owner).fns.first(&name).map(|i| &st.fns[i]) else {
                     // A field of function type, called (5.4).
                     if matches!(self.ty(m, callee), Ty::Fn(..)) {
                         return self.call_fn_value(fx, e, callee, args);
                     }
-                    return self.not_yet(fx, e, "this struct function");
+                    return self.not_yet(fx, e, ny!("StructFn"));
                 };
                 let c_name = self.struct_fn_c(owner, &f.name.name);
                 let receiver = match &callee.kind {
                     ExprKind::Member { base, .. } if matches!(self.ty(m, base), Ty::Struct(_)) => Some(Recv::Expr(base)),
                     _ => None,
                 };
-                self.call_fn(fx, e, owner, &format!(".{name}"), &c_name, &f, receiver, args)
+                self.call_fn(fx, e, owner, &format!(".{name}"), &c_name, f, receiver, args)
+            }
+            // A class's own function: `obj.f(...)`, `self.f(...)`, or `f(...)` in the class's body (self the object).
+            Some(Resolved::Member { owner, name }) if owner.owner == Owner::Mod && matches!(self.item(owner).kind, ItemKind::Class(_)) => {
+                let ItemKind::Class(cd) = &self.item(owner).kind else { return Err(lost()) };
+                let Some(f) = cd.members.iter().find_map(|mb| match mb {
+                    ast::ClassMember::Fn(f) if f.name.name == name => Some(f),
+                    _ => None,
+                }) else {
+                    if matches!(self.ty(m, callee), Ty::Fn(..)) {
+                        return self.call_fn_value(fx, e, callee, args);
+                    }
+                    return self.not_yet(fx, e, ny!("ClassOwnFn"));
+                };
+                let c_name = self.class_fn_c(owner, &f.name.name);
+                // One with no `self` (`W.f()`) takes no object.
+                let receiver = if !f.params.iter().any(|p| p.is_self) {
+                    None
+                } else {
+                    Some(match &callee.kind {
+                        ExprKind::Member { base, .. } if matches!(self.ty(m, base), Ty::Class(_)) => Recv::Expr(base),
+                        _ => match (&fx.self_c, &fx.hook) {
+                            (Some(c), _) => Recv::Value(c.clone()),
+                            (None, Some(_)) => Recv::Value("call->args[0]".into()),
+                            (None, None) => return self.not_yet(fx, e, ny!("SelfHere")),
+                        },
+                    })
+                };
+                self.call_fn(fx, e, owner, &format!(".{name}"), &c_name, f, receiver, args)
             }
             Some(Resolved::GameFn { name, signature }) => {
                 let receiver = match &callee.kind {
@@ -989,6 +1039,13 @@ impl<'a> Gen<'a> {
                 self.call_game(fx, e, receiver, &name, &signature, args, t)
             }
             Some(Resolved::Std("is_state")) => self.is_state_value(fx, e, args),
+            // `can(F)`: LumaCore.can_call of each of F's rows (lumart_can_call), all of them.
+            Some(Resolved::Can { name, signatures }) => {
+                let tests: Vec<String> = signatures.iter().map(|s| format!("lumart_can_call({})", self.slot(&name, s))).collect();
+                Ok(format!("((uint8_t)({}))", tests.join(" && ")))
+            }
+            // `holds("SET")`: LumaCore.holds (lumart_holds); a kernel without it (-1) holds nothing. The name is a-z and _.
+            Some(Resolved::Holds { set }) => Ok(format!("((uint8_t)(lumart_holds(\"{set}\") == 1))")),
             Some(Resolved::Std(s)) => self.call_std(fx, e, s, args, t),
             Some(Resolved::Table { write, name, offset, indexes, leaf }) => self.table_place(fx, e, args, write, &name, offset, &indexes, &leaf, t),
             Some(Resolved::Method(name)) => match &callee.kind {
@@ -1000,8 +1057,51 @@ impl<'a> Gen<'a> {
             Some(Resolved::ServiceFn { service, name, waited }) => self.call_service(fx, e, &service, &name, waited, args),
             // A value of function type: a local, a field, an element, any expression (5.4; closure.rs).
             _ if matches!(self.ty(m, callee), Ty::Fn(..)) => self.call_fn_value(fx, e, callee, args),
-            _ => self.not_yet(fx, e, "a call of this kind"),
+            _ => self.not_yet(fx, e, ny!("CallKind")),
         }
+    }
+
+    /// `optional <game call>`: the slot the call goes through tested first (the loader leaves an optional row's slot
+    /// empty when the game lacks the function); when it is empty nothing of the call runs, its arguments included, and
+    /// the result is none (false for a function with no result).
+    fn optional_game(&mut self, fx: &mut Fx, call: &Expr, t: &Ty) -> Ex {
+        let m = fx.module;
+        let ExprKind::Call { callee, .. } = &call.kind else { return Err(lost()) };
+        let Some(Resolved::GameFn { name, signature }) = self.resolved(m, call).cloned() else { return Err(lost()) };
+        // call_game's slot: a member call the facts mark virtual goes through its kind 8 row.
+        let member = matches!(callee.kind, ExprKind::Member { .. });
+        let slot = if member && self.game.dispatched(&name, &signature).is_some() { self.method_slot_of(&name, &signature) } else { self.slot_of(&name, &signature) };
+        let it = self.ty(m, call);
+        let ct = self.c_type(t).ok_or_else(lost)?;
+        let none = match t {
+            Ty::Opt(y) if !is_view(y) => format!("({ct}){{0}}"),
+            _ => "0".to_string(),
+        };
+        let r = fx.temp(&ct, &none);
+        fx.emit(format!("if ({slot} != 0) {{"));
+        fx.depth += 1;
+        // The mark of an `optional` call this one is an argument of comes back after it: that call is still to take it.
+        let outer = self.optional_next.replace(slot);
+        let v = self.expr(fx, call);
+        self.optional_next = outer;
+        let v = match v {
+            Ok(v) => v,
+            Err(n) => {
+                fx.depth -= 1;
+                fx.emit("}".into());
+                return Err(n);
+            }
+        };
+        if it == Ty::Unit {
+            fx.set(&r, "1", &ct);
+        } else if it == *t || matches!(t, Ty::Opt(y) if is_view(y)) {
+            fx.set(&r, &v, &ct);
+        } else {
+            fx.set(&r, &format!("({ct}){{1, {v}}}"), &ct);
+        }
+        fx.depth -= 1;
+        fx.emit("}".into());
+        Ok(r)
     }
 
     /// `a?.f(...)`: `a` read once; when it is none nothing is called and the result is none; else `f` is
@@ -1010,17 +1110,17 @@ impl<'a> Gen<'a> {
     fn optional_call(&mut self, fx: &mut Fx, e: &Expr, base: &Expr, res: Option<Resolved>, args: &[ast::Arg], t: &Ty) -> Ex {
         let m = fx.module;
         let bt = self.ty(m, base);
-        let Ty::Opt(x) = &bt else { return self.not_yet(fx, e, "?. on this type") };
+        let Ty::Opt(x) = &bt else { return self.not_yet(fx, e, ny!("OptOnType")) };
         let x = (**x).clone();
         // What the call gives on a value, and how the value is passed.
-        enum Target {
+        enum Target<'f> {
             Game { name: String, signature: String, inner: Ty },
             Method { name: &'static str, inner: Ty },
-            Struct { owner: ItemRef, f: ast::FnDecl, var_self: bool, inner: Ty },
+            Struct { owner: ItemRef, f: &'f ast::FnDecl, var_self: bool, inner: Ty },
         }
         let target = match res {
             Some(Resolved::GameFn { name, signature }) => {
-                let Ok(fnty) = self.game.call_signature(&name, &signature) else { return self.not_yet(fx, e, "a game call whose signature does not cross") };
+                let Ok(fnty) = self.game.call_signature(&name, &signature) else { return self.not_yet(fx, e, ny!("GameCallNoCross")) };
                 let inner = match (&fnty.result, t) {
                     (GameTy::Opt(_), _) => t.clone(),
                     (_, Ty::Opt(y)) => (**y).clone(),
@@ -1030,7 +1130,7 @@ impl<'a> Gen<'a> {
             }
             Some(Resolved::Member { owner, name }) if owner.owner == Owner::Mod && matches!(self.item(owner).kind, ItemKind::Struct(_)) => {
                 let ItemKind::Struct(st) = &self.item(owner).kind else { return Err(lost()) };
-                let Some(f) = st.fns.iter().find(|f| f.name.name == name).cloned() else { return self.not_yet(fx, e, "this struct function") };
+                let Some(f) = self.members_of(owner).fns.first(&name).map(|i| &st.fns[i]) else { return self.not_yet(fx, e, ny!("StructFn")) };
                 let inner = self.checked.types.get(&(owner, format!(".{name}->"))).cloned().unwrap_or(Ty::Unit);
                 let var_self = f.params.iter().any(|p| p.is_self && p.var);
                 Target::Struct { owner, f, var_self, inner }
@@ -1038,6 +1138,15 @@ impl<'a> Gen<'a> {
             // A builtin method that reads its receiver (text, json.Value): an option it gives stays one.
             Some(Resolved::Method(name)) if matches!(x, Ty::Text | Ty::Json) => {
                 let gives_opt = x == Ty::Json || matches!(name, "find" | "parse_int" | "parse_float");
+                let inner = match t {
+                    Ty::Opt(y) if !gives_opt => (**y).clone(),
+                    _ => t.clone(),
+                };
+                Target::Method { name, inner }
+            }
+            // A list's, map's, set's or bytes' method (`xs?.len()`, `xs?.push(v)`): an option it gives stays one.
+            Some(Resolved::Method(name)) if matches!(x, Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Bytes) => {
+                let gives_opt = matches!((&x, name), (Ty::List(_), "get" | "pop" | "first" | "last") | (Ty::Map(..), "get" | "remove"));
                 let inner = match t {
                     Ty::Opt(y) if !gives_opt => (**y).clone(),
                     _ => t.clone(),
@@ -1052,10 +1161,12 @@ impl<'a> Gen<'a> {
                 };
                 Target::Method { name, inner }
             }
-            _ => return self.not_yet(fx, e, "?. on a call of this kind"),
+            _ => return self.not_yet(fx, e, ny!("OptOnCall")),
         };
         // The value: a view is its address; an option of a value is read once, or by its place for `var self`.
         let var_self = matches!(target, Target::Struct { var_self: true, .. });
+        // A method that writes its container (`push`, `add`, `write_u32` ..) writes the option's value where it is.
+        let writes = matches!(&target, Target::Method { name, .. } if receiver_writes(&x, name));
         let (has, value) = if is_view(&x) {
             let b = self.expr(fx, base)?;
             let a = fx.temp("void*", &b);
@@ -1063,6 +1174,9 @@ impl<'a> Gen<'a> {
         } else if var_self {
             let p = self.place(fx, base)?;
             (format!("{p}.some"), format!("&{p}.value"))
+        } else if writes {
+            let p = self.place(fx, base)?;
+            (format!("{p}.some"), format!("{p}.value"))
         } else {
             let ct = self.c_type(&bt).ok_or_else(lost)?;
             let b = self.expr(fx, base)?;
@@ -1089,7 +1203,7 @@ impl<'a> Gen<'a> {
             Target::Struct { owner, f, inner, .. } => {
                 let c_name = self.struct_fn_c(owner, &f.name.name);
                 let key = format!(".{}", f.name.name);
-                (self.call_fn(fx, e, owner, &key, &c_name, &f, Some(Recv::Value(value)), args), inner)
+                (self.call_fn(fx, e, owner, &key, &c_name, f, Some(Recv::Value(value)), args), inner)
             }
         };
         let v = match v {
@@ -1137,12 +1251,13 @@ impl<'a> Gen<'a> {
         let mut held: Vec<(String, String)> = Vec::new();
         if let Some(sp) = f.params.iter().find(|p| p.is_self) {
             let v = match receiver {
-                None => return self.not_yet(fx, e, "a struct function called without its value"),
+                None => return self.not_yet(fx, e, ny!("StructFnNoValue")),
                 // Read already (`a?.f()`): the value, or for `var self` its place's address.
                 Some(Recv::Value(v)) => v,
                 Some(Recv::Expr(base)) => {
                     let st = self.ty(m, base);
-                    if sp.var {
+                    // A class's object is passed as it is: its `self` is the object, never a copy or a place.
+                    if sp.var && !matches!(st, Ty::Class(_)) {
                         format!("&{}", self.place(fx, base)?)
                     } else {
                         let v = self.expr(fx, base)?;
@@ -1160,17 +1275,22 @@ impl<'a> Gen<'a> {
         let pkey = |i: usize, p: &ast::Param| format!("{key}({})", p.name.as_ref().map_or_else(|| i.to_string(), |n| n.name.clone()));
         let mut slots: Vec<Option<String>> = vec![None; params.len()];
         let mut next = 0;
+        let mut by_name: Option<std::collections::HashMap<&str, usize>> = None;
         for a in args {
             let k = match &a.name {
                 None => {
                     next += 1;
                     next - 1
                 }
-                Some(n) => params.iter().position(|(_, p)| p.name.as_ref().is_some_and(|pn| pn.name == n.name)).ok_or_else(lost)?,
+                Some(n) => *by_name.get_or_insert_with(|| param_places(params.iter().map(|(_, p)| *p))).get(n.name.as_str()).ok_or_else(lost)?,
             };
             let (i, p) = *params.get(k).ok_or_else(lost)?;
             let pt = self.declared_ty(item, &pkey(i, p));
-            let v = if p.var {
+            let v = if p.var && pt == Ty::Bool {
+                // A `c struct`'s bool field is C's `bool` (N-4023), one byte as the script's uint8_t on every target; a
+                // char type may point at it, and the script writes 0 or 1 only.
+                format!("(uint8_t*)&{}", self.place(fx, &a.value)?)
+            } else if p.var {
                 format!("&{}", self.place(fx, &a.value)?)
             } else {
                 let v = self.expr(fx, &a.value)?;
@@ -1187,7 +1307,7 @@ impl<'a> Gen<'a> {
             if slots[k].is_some() {
                 continue;
             }
-            let Some(d) = &p.default else { return self.not_yet(fx, e, "a call missing an argument") };
+            let Some(d) = &p.default else { return self.not_yet(fx, e, ny!("CallMissingArg")) };
             let pt = self.declared_ty(item, &pkey(*i, p));
             let saved = fx.module;
             fx.module = item.module;
@@ -1229,14 +1349,14 @@ impl<'a> Gen<'a> {
     #[allow(clippy::too_many_arguments)]
     fn call_game(&mut self, fx: &mut Fx, e: &Expr, receiver: Option<Recv>, name: &str, signature: &str, args: &[ast::Arg], t: &Ty) -> Ex {
         let m = fx.module;
-        let Ok(fnty) = self.game.call_signature(name, signature) else { return self.not_yet(fx, e, "a game call whose signature does not cross") };
-        let Ok(sig) = ctype::parse_signature(signature) else { return self.not_yet(fx, e, "a game call whose signature does not read") };
+        let Ok(fnty) = self.game.call_signature(name, signature) else { return self.not_yet(fx, e, ny!("GameCallNoCross")) };
+        let Ok(sig) = ctype::parse_signature(signature) else { return self.not_yet(fx, e, ny!("GameCallUnread")) };
         if !fnty.counts.is_empty() {
-            return self.not_yet(fx, e, "a game call with a counted list");
+            return self.not_yet(fx, e, ny!("GameCallCountedList"));
         }
         // One argument per parameter: the invoker reads exactly that many.
         if args.len() != fnty.params.len() {
-            return self.not_yet(fx, e, "a game call with another number of arguments than its parameters");
+            return self.not_yet(fx, e, ny!("GameCallArgCount"));
         }
         // docs/modding/language/objects.md: a member called on an object (`obj.f()`, `obj?.f()`, or by its bare name in a hook) that the
         // facts mark virtual runs the object's own class's function, as in C++ (kind 8); one written qualified
@@ -1275,7 +1395,7 @@ impl<'a> Gen<'a> {
                 if method {
                     match &fx.hook {
                         Some(_) => Some("call->args[0]".to_string()),
-                        None => return self.not_yet(fx, e, "a member function called on self outside a hook"),
+                        None => return self.not_yet(fx, e, ny!("SelfMemberOutsideHook")),
                     }
                 } else {
                     None
@@ -1286,7 +1406,7 @@ impl<'a> Gen<'a> {
         // The scratch's mark before the first text made for the call alone, given back once it returns.
         let mut scratch_mark: Option<String> = None;
         for (i, (a, p)) in args.iter().zip(fnty.params.iter()).enumerate() {
-            let Some(c) = sig.params.get(fnty.c_index(i)).cloned() else { return self.not_yet(fx, e, "a game argument past its signature") };
+            let Some(c) = sig.params.get(fnty.c_index(i)).cloned() else { return self.not_yet(fx, e, ny!("GameArgPast")) };
             let at = &a.value;
             let from = self.ty(m, at);
             // A marked pointer (`T *` marked in, out or inout; nullable or not): the place it points at.
@@ -1307,6 +1427,24 @@ impl<'a> Gen<'a> {
                         format!("(void*)&{}", self.place(fx, at)?)
                     } else if matches!(strip(at).kind, ExprKind::None) {
                         "(void*)0".to_string()
+                    } else if let (GameTy::Opt(_), Ty::Opt(inner)) = (p, &from) {
+                        // A `T?` (M-118): none as null, a value as the address of its copy.
+                        let want = game_scalar_ty(of).ok_or_else(lost)?;
+                        let v = self.expr(fx, at)?;
+                        let oct = self.c_type(&from).ok_or_else(lost)?;
+                        let o = fx.temp(&oct, &v);
+                        let ct = self.c_type(&want).ok_or_else(lost)?;
+                        let value = self.coerce(fx, &format!("{o}.value"), inner, &want, at.at)?;
+                        let copy = fx.fresh(&ct);
+                        let addr = fx.fresh("void*");
+                        fx.emit(format!("{addr} = (void*)0;"));
+                        fx.emit(format!("if ({o}.some) {{"));
+                        fx.depth += 1;
+                        fx.emit(format!("{copy} = {value};"));
+                        fx.emit(format!("{addr} = (void*)&{copy};"));
+                        fx.depth -= 1;
+                        fx.emit("}".into());
+                        addr
                     } else {
                         let want = game_scalar_ty(of).ok_or_else(lost)?;
                         let v = self.expr(fx, at)?;
@@ -1410,11 +1548,22 @@ impl<'a> Gen<'a> {
                     let v = self.expr(fx, at)?;
                     fx.temp("void*", &v)
                 }
+                // The game's runs (by value or `const TextRuns &`): the text made into runs by the kernel, kept while
+                // the mod runs, one per distinct text (LumaCore.text_runs); args[n] points at them. A NUL byte inside
+                // is S0918.
+                (GameTy::Runs, _) => {
+                    let v = self.expr(fx, at)?;
+                    let v = self.coerce(fx, &v, &from, &Ty::Text, at.at)?;
+                    let tv = fx.temp("lumart_text", &v);
+                    let r = fx.fresh(super::RUNS_C);
+                    fx.fail_if(&format!("lumart_text_runs({tv}, &{r}, {}, {}, {}, \"{}\")", c_string(&fx.file), at.at.line, c_string(name), i + 1));
+                    fx.temp("void*", &format!("(void*)&{r}"))
+                }
                 // A record by value: args[n] points at its bytes, the game's object itself when the argument is one
                 // (the callee takes its own copy), else the script's copy.
                 (GameTy::Struct(_), _) => match self.game_place_of(fx, at) {
                     Some(Ok(super::game::GamePlace::Address(a))) => fx.temp("void*", &format!("(void*)({a})")),
-                    Some(Ok(_)) => return self.not_yet(fx, e, "a game record argument of this kind"),
+                    Some(Ok(_)) => return self.not_yet(fx, e, ny!("GameRecordArg")),
                     Some(Err(x)) => return Err(x),
                     None => {
                         let v = self.expr(fx, at)?;
@@ -1422,7 +1571,7 @@ impl<'a> Gen<'a> {
                         fx.temp("void*", &format!("(void*)lumart_bytes_p({b})"))
                     }
                 },
-                _ => return self.not_yet(fx, e, &format!("a game argument of type {p:?}")),
+                _ => return self.not_yet(fx, e, ny!("GameArgType", "type" => super::game_ty_text(p))),
             };
             slots.push(slot);
         }
@@ -1464,6 +1613,11 @@ impl<'a> Gen<'a> {
                 let r = fx.fresh("void*");
                 (r.clone(), format!("&{r}"))
             }
+            // The game's runs: read as a new text once the call returns (below).
+            GameTy::Runs => {
+                let r = fx.fresh(super::RUNS_C);
+                (r.clone(), format!("&{r}"))
+            }
             // A record by value: made in a new block of its size row's bytes, the script's copy.
             GameTy::Struct(record) => {
                 let size = self.size_slot(record);
@@ -1477,11 +1631,18 @@ impl<'a> Gen<'a> {
                 let r = fx.fresh("void*");
                 (r.clone(), format!("&{r}"))
             }
-            other => return self.not_yet(fx, e, &format!("a game result of type {other:?}")),
+            other => return self.not_yet(fx, e, ny!("GameResultType", "type" => super::game_ty_text(other))),
         };
         fx.emit(format!("{slot}->invoke({argv}, {out});"));
         if let Some(mark) = scratch_mark {
             fx.emit(format!("lumart_scratch_release({mark});"));
+        }
+        // The game's runs as a new text (LumaCore.runs_text): they may change or go after the call.
+        if fnty.result == GameTy::Runs {
+            let ct = self.c_type(t).ok_or_else(lost)?;
+            let tx = fx.fresh("lumart_text");
+            fx.fail_if(&format!("lumart_text_from_runs(&{tx}, &{r}, {}, {})", c_string(&fx.file), e.at.line));
+            return Ok(fx.temp(&ct, &tx));
         }
         // The value at the reference, copied: the game's storage may change or go after the call (a script keeps no
         // place, D4.7's reads).
@@ -1580,6 +1741,84 @@ impl<'a> Gen<'a> {
         };
         let ct = self.c_type(t).ok_or_else(lost)?;
         Ok(fx.temp(&ct, &format!("{some} ? ({ct}){{1, {value}}} : ({ct}){{0}}")))
+    }
+
+    /// The hooked call's result as the script's type `t` (M-127), as a game call's result crosses: a `const char *` or
+    /// `const char16_t *` a new text of its characters (none for null), a pointer to a number its value copied (none
+    /// for null), anything else as it is.
+    pub(super) fn result_value(&mut self, fx: &mut Fx, t: &Ty, line: u32) -> Ex {
+        let rc = fx.hook.as_ref().and_then(|h| h.result_c.clone()).ok_or_else(lost)?;
+        let raw = format!("LUMA_RESULT(call, {rc})");
+        // The game's runs: a new text of them (LumaCore.runs_text).
+        if rc == super::RUNS_C {
+            let ct = self.c_type(t).ok_or_else(lost)?;
+            let tx = fx.fresh("lumart_text");
+            fx.fail_if(&format!("lumart_text_from_runs(&{tx}, &{raw}, {}, {line})", c_string(&fx.file)));
+            return Ok(fx.temp(&ct, &tx));
+        }
+        match t {
+            Ty::Opt(x) if **x == Ty::Text => {
+                let ct = self.c_type(t).ok_or_else(lost)?;
+                let p = fx.temp(&rc, &raw);
+                let tx = fx.fresh("lumart_text");
+                let file = c_string(&fx.file);
+                if rc == "const uint16_t*" {
+                    fx.fail_if(&format!("lumart_text_from_game16(&{tx}, {p}, {file}, {line})"));
+                } else {
+                    fx.fail_if(&format!("lumart_text_from_game(&{tx}, (const char*){p}, {file}, {line})"));
+                }
+                Ok(fx.temp(&ct, &format!("({ct}){{{p} != 0, {tx}}}")))
+            }
+            Ty::Opt(x) if !super::is_view(x) => {
+                let ct = self.c_type(t).ok_or_else(lost)?;
+                let inner = self.c_type(x).ok_or_else(lost)?;
+                let p = fx.temp(&rc, &raw);
+                Ok(fx.temp(&ct, &format!("{p} != 0 ? ({ct}){{1, *({inner}*){p}}} : ({ct}){{0}}")))
+            }
+            _ => Ok(fx.temp(&rc, &raw)),
+        }
+    }
+
+    /// `v` (of type `from`) as the hooked call's result (M-126): a text its kept copy (the game may hold the pointer; a
+    /// NUL byte inside is S0918), null for none; anything else as it is. `kept` names a value that is no literal, for
+    /// the kept texts' report.
+    pub(super) fn result_put(&mut self, fx: &mut Fx, v: &str, from: &Ty, at: Pos, kept: bool) -> Result<(), NotWritten> {
+        let rc = fx.hook.as_ref().and_then(|h| h.result_c.clone()).ok_or_else(lost)?;
+        // The game's runs: the text made into runs by the kernel, kept while the mod runs (LumaCore.text_runs).
+        if rc == super::RUNS_C {
+            if *from != Ty::Text {
+                return Err(NotWritten);
+            }
+            fx.fail_if(&format!("lumart_text_runs({v}, &LUMA_RESULT(call, {rc}), {}, {}, \"result\", \"result\")", c_string(&fx.file), at.line));
+            return Ok(());
+        }
+        let text = *from == Ty::Text || matches!(from, Ty::Opt(x) if **x == Ty::Text);
+        if !text {
+            if matches!(from, Ty::Opt(x) if !super::is_view(x)) {
+                return Err(NotWritten);
+            }
+            fx.emit(format!("LUMA_RESULT(call, {rc}) = {v};"));
+            return Ok(());
+        }
+        let want = Ty::Opt(Box::new(Ty::Text));
+        let v = self.coerce(fx, v, from, &want, at)?;
+        let ct = self.c_type(&want).ok_or_else(lost)?;
+        if kept {
+            self.kept.push((fx.file.clone(), at.line, "result".to_string()));
+        }
+        let o = fx.temp(&ct, &v);
+        // A `const char16_t *` result: the text's UTF-16 kept copy, made once.
+        let (kc, keep) = if rc == "const uint16_t*" { ("const uint16_t*", "lumart_text_keep16") } else { ("const char*", "lumart_text_keep") };
+        let k = fx.fresh(kc);
+        fx.emit(format!("{k} = 0;"));
+        fx.emit(format!("if ({o}.some) {{"));
+        fx.depth += 1;
+        fx.emit(format!("{k} = {keep}({o}.value, {}, {}, \"result\", \"result\");", c_string(&fx.file), at.line));
+        fx.fail_if(&format!("{k} == 0"));
+        fx.depth -= 1;
+        fx.emit("}".into());
+        fx.emit(format!("LUMA_RESULT(call, {rc}) = ({rc}){k};"));
+        Ok(())
     }
 
     /// The standard functions that are values and arithmetic.
@@ -1708,6 +1947,16 @@ impl<'a> Gen<'a> {
                 Ok(fx.temp(&ct, &format!("{o} != 0 ? ({ct}){{1, {o}}} : ({ct}){{0}}")))
             }
             // C4: lm_mat34's rows.
+            // The defaults (M-122): zero, but no turn, opaque black and the identity.
+            "vec2" | "vec3" | "vec4" if vals.is_empty() => {
+                let ct = self.c_type(t).ok_or_else(lost)?;
+                Ok(fx.temp(&ct, &format!("({ct}){{0}}")))
+            }
+            "quat" | "color" if vals.is_empty() => {
+                let ct = self.c_type(t).ok_or_else(lost)?;
+                Ok(fx.temp(&ct, &format!("({ct}){{0.0f, 0.0f, 0.0f, 1.0f}}")))
+            }
+            "mat34" if vals.is_empty() => Ok(fx.temp("lm_mat34", "(lm_mat34){{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}}}")),
             "mat34" => {
                 let row = |r: String| format!("{{{r}.x, {r}.y, {r}.z, {r}.w}}");
                 Ok(fx.temp("lm_mat34", &format!("(lm_mat34){{{{{}, {}, {}}}}}", row(v(0)), row(v(1)), row(v(2)))))
@@ -1744,6 +1993,8 @@ impl<'a> Gen<'a> {
             }
             "clamp" => {
                 let ct = self.c_type(t).ok_or_else(lost)?;
+                // lo above hi has no answer: a wrong call (S0914), not lo for every value below hi (M-131).
+                fx.fail_if(&format!("{} > {} && lumart_wrong_call({file}, {line}, \"clamp\", \"lo\", \"more than hi\", \"at most hi\")", v(1), v(2)));
                 Ok(fx.temp(&ct, &format!("{} < {} ? {} : ({} > {} ? {} : {})", v(0), v(1), v(1), v(0), v(2), v(2), v(0))))
             }
             "abs" => match t {
@@ -1753,7 +2004,7 @@ impl<'a> Gen<'a> {
                     Ok(fx.temp(ct, &format!("{} < 0 ? ({ct})-{} : {}", v(0), v(0), v(0))))
                 }
                 Ty::Float(sc) => Ok(fx.temp(scalar_c(*sc), &format!("{} < 0 ? -{} : {}", v(0), v(0), v(0)))),
-                _ => self.not_yet(fx, e, "abs of this type"),
+                _ => self.not_yet(fx, e, ny!("AbsType")),
             },
             "lerp" => {
                 let ct = self.c_type(t).ok_or_else(lost)?;
@@ -1763,11 +2014,11 @@ impl<'a> Gen<'a> {
                         let parts: Vec<String> = components(*val).iter().map(|c| format!("{a}.{c} + ({b}.{c} - {a}.{c}) * {k}", a = v(0), b = v(1), k = v(2))).collect();
                         Ok(fx.temp(&ct, &format!("({ct}){{{}}}", parts.join(", "))))
                     }
-                    _ => self.not_yet(fx, e, "lerp of this type"),
+                    _ => self.not_yet(fx, e, ny!("LerpType")),
                 }
             }
             "dot" => {
-                let Ty::Value(val) = vals[0].1 else { return self.not_yet(fx, e, "dot of this type") };
+                let Ty::Value(val) = vals[0].1 else { return self.not_yet(fx, e, ny!("DotType")) };
                 let parts: Vec<String> = components(val).iter().map(|c| format!("{}.{c} * {}.{c}", v(0), v(1))).collect();
                 Ok(fx.temp("float", &parts.join(" + ")))
             }
@@ -1776,7 +2027,7 @@ impl<'a> Gen<'a> {
                 Ok(fx.temp("lm_vec3", &format!("(lm_vec3){{{a}.y * {b}.z - {a}.z * {b}.y, {a}.z * {b}.x - {a}.x * {b}.z, {a}.x * {b}.y - {a}.y * {b}.x}}")))
             }
             "length" | "normal" => {
-                let Ty::Value(val) = vals[0].1 else { return self.not_yet(fx, e, "length of this type") };
+                let Ty::Value(val) = vals[0].1 else { return self.not_yet(fx, e, ny!("LengthType")) };
                 let sq: Vec<String> = components(val).iter().map(|c| format!("{}.{c} * {}.{c}", v(0), v(0))).collect();
                 let len = fx.temp("float", &format!("lumart_sqrtf({})", sq.join(" + ")));
                 if s == "length" {
@@ -1821,10 +2072,10 @@ impl<'a> Gen<'a> {
                         Ty::Opt(y) => (&**y, true),
                         y => (y, false),
                     };
-                    let Ty::Service { service, name } = handle else { return self.not_yet(fx, e, "same() of these values") };
+                    let Ty::Service { service, name } = handle else { return self.not_yet(fx, e, ny!("SameOf")) };
                     // A handle (uint64_t) or an enum (int32_t), compared as numbers; a struct is not a handle.
                     if !matches!(self.service_c_type(service, name).as_deref(), Some("uint64_t" | "int32_t")) {
-                        return self.not_yet(fx, e, "same() of these values");
+                        return self.not_yet(fx, e, ny!("SameOf"));
                     }
                     sides.push(if opt { (format!("{x}.some"), format!("{x}.value")) } else { ("1".to_string(), x.clone()) });
                 }
@@ -1838,9 +2089,9 @@ impl<'a> Gen<'a> {
             // An integer's low bits as type T: C's conversion to the unsigned width, then to T.
             "low_bits" => match t {
                 Ty::Int(sc) => Ok(fx.temp(scalar_c(*sc), &format!("({})({})(uint64_t){}", scalar_c(*sc), scalar_c(unsigned_of(*sc)), v(0)))),
-                _ => self.not_yet(fx, e, "low_bits of this type"),
+                _ => self.not_yet(fx, e, ny!("LowBitsType")),
             },
-            other => self.not_yet(fx, e, &format!("{other}()")),
+            other => self.not_yet(fx, e, ny!("CallOf", "name" => other.to_string())),
         }
     }
 
@@ -1906,7 +2157,7 @@ impl<'a> Gen<'a> {
     /// `[a, b, ...]`: a new list, its room made once.
     fn list_value(&mut self, fx: &mut Fx, e: &Expr, items: &[Expr], t: &Ty) -> Ex {
         let m = fx.module;
-        let Ty::List(x) = t else { return self.not_yet(fx, e, "a list literal of this type") };
+        let Ty::List(x) = t else { return self.not_yet(fx, e, ny!("ListLiteralType")) };
         if items.is_empty() {
             return Ok("((lumart_list)0)".into());
         }
@@ -1933,7 +2184,7 @@ impl<'a> Gen<'a> {
         let (k, v) = match t {
             Ty::Map(k, v) => ((**k).clone(), Some((**v).clone())),
             Ty::Set(k) => ((**k).clone(), None),
-            _ => return self.not_yet(fx, e, "braces of this type"),
+            _ => return self.not_yet(fx, e, ny!("BracesType")),
         };
         if entries.is_empty() {
             return Ok("((lumart_map)0)".into());
@@ -2004,8 +2255,8 @@ impl<'a> Gen<'a> {
                 Ok(r)
             }
             other => {
-                let what = format!("[ ] on {}", self.ty_text(other));
-                self.not_yet(fx, e, &what)
+                let what = ny!("IndexOn", "type" => self.ty_text(other));
+                self.not_yet(fx, e, what)
             }
         }
     }
@@ -2046,7 +2297,7 @@ impl<'a> Gen<'a> {
     /// A method of a list, map or set (language.md). The receiver is read first (its place, for one that writes
     /// it), then the arguments in order.
     fn container_method(&mut self, fx: &mut Fx, e: &Expr, base: &Expr, bt: &Ty, name: &str, args: &[ast::Arg], t: &Ty) -> Ex {
-        let writes = matches!((bt, name), (Ty::List(_), "push" | "pop" | "insert" | "remove" | "sort" | "sort_by") | (Ty::Map(..), "remove") | (Ty::Set(_), "add" | "remove"));
+        let writes = receiver_writes(bt, name);
         let ct = self.c_type(bt).ok_or_else(lost)?;
         let mark = fx.rechecks.len();
         let b = if writes {
@@ -2095,11 +2346,11 @@ impl<'a> Gen<'a> {
             n if n.starts_with("read_") && width(n).is_some() => vec![int.clone(), Ty::Bool],
             n if n.starts_with("write_") => match width(n) {
                 Some((_, vt)) => vec![int.clone(), vt, Ty::Bool],
-                None => return self.not_yet(fx, e, &format!("bytes.{name}()")),
+                None => return self.not_yet(fx, e, ny!("MethodOf", "type" => "bytes".to_string(), "name" => name.to_string())),
             },
-            _ => return self.not_yet(fx, e, &format!("bytes.{name}()")),
+            _ => return self.not_yet(fx, e, ny!("MethodOf", "type" => "bytes".to_string(), "name" => name.to_string())),
         };
-        let writes = name == "push" || name.starts_with("write_");
+        let writes = receiver_writes(&Ty::Bytes, name);
         let mark = fx.rechecks.len();
         let b = if writes {
             self.place(fx, base)?
@@ -2184,7 +2435,7 @@ impl<'a> Gen<'a> {
             // A closure: written in place by the method (no value made for it).
             (Ty::List(_), "map" | "filter" | "any" | "all" | "sum" | "sort_by") => Vec::new(),
             _ if args.is_empty() => Vec::new(),
-            _ => return self.not_yet(fx, e, &format!("{}.{name}()", self.ty_text(bt))),
+            _ => return self.not_yet(fx, e, ny!("MethodOf", "type" => self.ty_text(bt), "name" => name.to_string())),
         };
         for (arg, want) in args.iter().zip(wants.iter()) {
             let v = self.expr(fx, &arg.value)?;
@@ -2278,8 +2529,16 @@ impl<'a> Gen<'a> {
                     }
                     "map" | "filter" | "any" | "all" | "sum" | "sort_by" => {
                         let Some(arg) = args.first() else { return Err(lost()) };
-                        let ExprKind::Closure { params, body, .. } = &strip(&arg.value).kind else {
-                            return self.not_yet(fx, e, &format!("list.{name}() given a function value (a closure written in the call is compiled)"));
+                        // A closure written here runs in place; any other function value is worked out once and
+                        // called for each item.
+                        let how = match &strip(&arg.value).kind {
+                            ExprKind::Closure { params, body, .. } => Apply::Inline(params, body),
+                            _ => {
+                                let Ty::Fn(ps, r) = self.ty(m, &arg.value) else { return Err(lost()) };
+                                let v = self.expr(fx, &arg.value)?;
+                                let f = fx.temp("lumart_fn", &v);
+                                Apply::Value { f, ps, r: *r, src: expr_text(&arg.value), at: arg.value.at }
+                            }
                         };
                         let i = fx.fresh("uint64_t");
                         let item = Self::list_elem(&ec, &b, &i);
@@ -2293,7 +2552,7 @@ impl<'a> Gen<'a> {
                                 fx.fail_if(&format!("lumart_list_own(&{r}, {ud}, {n}, {file}, {line})"));
                                 fx.emit(format!("for ({i} = 0; {i} < {n}; {i}++) {{"));
                                 fx.depth += 1;
-                                let v = self.inline_closure(fx, params, body, &[(item, x.clone())], &u)?;
+                                let v = self.apply(fx, &how, &[(item, x.clone())], &u)?;
                                 fx.fail_if(&format!("lumart_list_push(&{r}, {ud}, &{v}, {file}, {line})"));
                                 fx.depth -= 1;
                                 fx.emit("}".into());
@@ -2304,7 +2563,7 @@ impl<'a> Gen<'a> {
                                 fx.emit(format!("lm_rel_lumart_list(&{r});"));
                                 fx.emit(format!("for ({i} = 0; {i} < {n}; {i}++) {{"));
                                 fx.depth += 1;
-                                let ok = self.inline_closure(fx, params, body, &[(item, x.clone())], &Ty::Bool)?;
+                                let ok = self.apply(fx, &how, &[(item, x.clone())], &Ty::Bool)?;
                                 fx.fail_if(&format!("{ok} && lumart_list_push(&{r}, {d}, lumart_list_at({b}, {i}), {file}, {line})"));
                                 fx.depth -= 1;
                                 fx.emit("}".into());
@@ -2317,7 +2576,7 @@ impl<'a> Gen<'a> {
                                 fx.emit(format!("{r} = {start};"));
                                 fx.emit(format!("for ({i} = 0; {i} < {n} && {go}; {i}++) {{"));
                                 fx.depth += 1;
-                                let ok = self.inline_closure(fx, params, body, &[(item, x.clone())], &Ty::Bool)?;
+                                let ok = self.apply(fx, &how, &[(item, x.clone())], &Ty::Bool)?;
                                 fx.emit(format!("{r} = {ok};"));
                                 fx.depth -= 1;
                                 fx.emit("}".into());
@@ -2329,7 +2588,7 @@ impl<'a> Gen<'a> {
                                 fx.emit(format!("{r} = 0;"));
                                 fx.emit(format!("for ({i} = 0; {i} < {n}; {i}++) {{"));
                                 fx.depth += 1;
-                                let v = self.inline_closure(fx, params, body, &[(item, x.clone())], t)?;
+                                let v = self.apply(fx, &how, &[(item, x.clone())], t)?;
                                 let acc = self.binary_values(fx, BinOp::Add, &r, t, &v, t, t, &expr_text(e), e.at)?;
                                 fx.set(&r, &acc, &nc);
                                 fx.depth -= 1;
@@ -2346,7 +2605,7 @@ impl<'a> Gen<'a> {
                                 fx.emit(format!("while (lumart_sorter_next(&{s}, {y_first})) {{"));
                                 fx.depth += 1;
                                 let (y, xv) = (format!("(*({ec}*){s}.y)"), format!("(*({ec}*){s}.x)"));
-                                let before = self.inline_closure(fx, params, body, &[(y, x.clone()), (xv, x.clone())], &Ty::Bool)?;
+                                let before = self.apply(fx, &how, &[(y, x.clone()), (xv, x.clone())], &Ty::Bool)?;
                                 fx.emit(format!("{y_first} = {before};"));
                                 fx.depth -= 1;
                                 fx.emit("}".into());
@@ -2358,7 +2617,7 @@ impl<'a> Gen<'a> {
                             }
                         }
                     }
-                    _ => self.not_yet(fx, e, &format!("list.{name}()")),
+                    _ => self.not_yet(fx, e, ny!("MethodOf", "type" => "list".to_string(), "name" => name.to_string())),
                 }
             }
             Ty::Map(k, v) | Ty::Set(k @ v) => {
@@ -2417,7 +2676,7 @@ impl<'a> Gen<'a> {
                         fx.emit("}".into());
                         Ok(r)
                     }
-                    _ => self.not_yet(fx, e, &format!("{}.{name}()", self.ty_text(bt))),
+                    _ => self.not_yet(fx, e, ny!("MethodOf", "type" => self.ty_text(bt), "name" => name.to_string())),
                 }
             }
             _ => Err(lost()),
@@ -2494,11 +2753,11 @@ impl<'a> Gen<'a> {
             return Ok(r);
         }
         if *t != Ty::Text {
-            let what = format!("a string as {}", self.ty_text(t));
-            return self.not_yet(fx, e, &what);
+            let what = ny!("StringAs", "type" => self.ty_text(t));
+            return self.not_yet(fx, e, what);
         }
         if lit.prefix != StrPrefix::None && lit.prefix != StrPrefix::Raw {
-            return self.not_yet(fx, e, "bytes as text");
+            return self.not_yet(fx, e, ny!("BytesAsText"));
         }
         if lit.parts.iter().all(|p| matches!(p, StrPart::Text(_))) {
             let mut bytes = Vec::new();
@@ -2528,7 +2787,7 @@ impl<'a> Gen<'a> {
         for part in &path.parts {
             match part {
                 StrPart::Text(raw) => key.extend(if path.prefix == StrPrefix::Raw { raw.as_bytes().to_vec() } else { unescape(raw) }),
-                _ => return self.not_yet(fx, e, "a text key made at run time"),
+                _ => return self.not_yet(fx, e, ny!("TextKeyRuntime")),
             }
         }
         let file = c_string(&fx.file);
@@ -2537,7 +2796,7 @@ impl<'a> Gen<'a> {
         let mut text = fx.fresh("lumart_text");
         fx.fail_if(&format!("lumart_text_message(&{text}, {k}, {}, {file}, {line})", key.len()));
         for a in args {
-            let Some(name) = &a.name else { return self.not_yet(fx, e, "a text argument without its placeholder's name") };
+            let Some(name) = &a.name else { return self.not_yet(fx, e, ny!("TextArgNoName")) };
             let (b, mark) = fx.scratch_builder();
             self.value_text_into(fx, &b, &a.value, false)?;
             fx.fail_if(&format!("lumart_sb_done(&{b}, {file}, {line})"));
@@ -2596,7 +2855,7 @@ impl<'a> Gen<'a> {
                         let name = c.name.name.clone();
                         format!("{}_n", self.item_c(*item, &name))
                     }
-                    _ => return self.not_yet(fx, e, "get() on a handle of this type"),
+                    _ => return self.not_yet(fx, e, ny!("GetOnHandle")),
                 };
                 let h = self.expr(fx, base)?;
                 let p = fx.temp("void*", &format!("lumart_ref_get({h}, {cls})"));
@@ -2631,7 +2890,7 @@ impl<'a> Gen<'a> {
             }
             Ty::Text => {
                 if !matches!(name, "len" | "starts_with" | "ends_with" | "find" | "slice" | "lower" | "upper" | "parse_int" | "parse_float" | "chars" | "split" | "bytes") {
-                    return self.not_yet(fx, e, &format!("text.{name}()"));
+                    return self.not_yet(fx, e, ny!("MethodOf", "type" => "text".to_string(), "name" => name.to_string()));
                 }
                 let s = self.expr(fx, base)?;
                 let s = fx.temp("lumart_text", &s);
@@ -2696,8 +2955,8 @@ impl<'a> Gen<'a> {
                 }
             }
             other => {
-                let what = format!("{}.{name}()", self.ty_text(other));
-                self.not_yet(fx, e, &what)
+                let what = ny!("MethodOf", "type" => self.ty_text(other), "name" => name.to_string());
+                self.not_yet(fx, e, what)
             }
         }
     }
@@ -2733,6 +2992,53 @@ impl<'a> Gen<'a> {
                 }
                 if all.is_empty() { "1".into() } else { format!("({})", all.join(" && ")) }
             }
+            // A struct or enum with values by its own function, made once (N-4050: written in place, a struct holding
+            // another twice wrote that one's comparison twice, 2 to the depth times).
+            Ty::Struct(_) | Ty::Enum(_) => {
+                let f = self.eq_fn(t)?;
+                format!("{f}(&{l}, &{r})")
+            }
+            _ => return None,
+        })
+    }
+
+    /// The C function comparing two values of struct or enum `t` (`uint8_t f(const T* a, const T* b)`), written into
+    /// lm.h once per type after the functions of the types it holds; None for a type the back end cannot compare.
+    fn eq_fn(&mut self, t: &Ty) -> Option<String> {
+        let key = format!("{t:?}");
+        if let Some(f) = self.eq_fns.get(&key) {
+            return f.clone();
+        }
+        let ct = self.c_type(t)?;
+        let name = format!("lm_eq_{}", self.eq_fns.len());
+        // Taken before the parts are written: a part reaching this type again (through a list) calls it.
+        self.eq_fns.insert(key.clone(), Some(name.clone()));
+        let head = format!("static uint8_t {name}(const {ct}* a, const {ct}* b)");
+        let proto = self.typedefs.len();
+        self.typedefs.push(format!("{head};"));
+        match self.eq_parts("(*a)", "(*b)", t) {
+            Some(x) => {
+                self.typedefs.push(format!("{head} {{\n    return (uint8_t)({x});\n}}"));
+                Some(name)
+            }
+            None => {
+                self.eq_fns.insert(key, None);
+                // A list's descriptor made while the parts were written may call it: a body is then given that no
+                // `==` reaches (the checker refuses `==` on the type and on what holds it); else the line goes.
+                let call = format!("{name}(");
+                if self.typedefs[proto + 1..].iter().any(|d| d.contains(&call)) {
+                    self.typedefs.push(format!("{head} {{\n    (void)a;\n    (void)b;\n    return 0;\n}}"));
+                } else {
+                    self.typedefs[proto].clear();
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether struct or enum places `l` and `r` are equal, part by part, as a C expression.
+    fn eq_parts(&mut self, l: &str, r: &str, t: &Ty) -> Option<String> {
+        Some(match t {
             Ty::Struct(item) => {
                 let item = *item;
                 let ItemKind::Struct(s) = &self.item(item).kind else { return None };
@@ -2769,9 +3075,9 @@ impl<'a> Gen<'a> {
 
     /// Writes a text value (a string literal with its interpolations) into builder `b`.
     pub(super) fn text_into(&mut self, fx: &mut Fx, b: &str, e: &Expr) -> Result<(), NotWritten> {
-        let ExprKind::Str(lit) = &e.kind else { return self.not_yet(fx, e, "a text that is no string literal") };
+        let ExprKind::Str(lit) = &e.kind else { return self.not_yet(fx, e, ny!("TextNotLiteral")) };
         if lit.prefix != StrPrefix::None && lit.prefix != StrPrefix::Raw {
-            return self.not_yet(fx, e, "bytes as text");
+            return self.not_yet(fx, e, ny!("BytesAsText"));
         }
         for part in &lit.parts {
             match part {
@@ -2823,14 +3129,14 @@ impl<'a> Gen<'a> {
             Ty::Bool => fx.emit(format!("lumart_sb_bool(&{b}, {v});")),
             Ty::Int(s) if signed(*s) => fx.emit(format!("lumart_sb_i64(&{b}, (int64_t){v});")),
             Ty::Int(_) => fx.emit(format!("lumart_sb_u64(&{b}, (uint64_t){v});")),
-            // As json a game enum is its value's name, the first declared; a value of no name its number.
+            // As json a game enum is its value's name, the first declared; a value of no name its number in quotes.
             Ty::Game(GameTy::Enum(en)) if json => {
                 let cases = self.game_enum_values(en);
                 self.named_value_text(fx, b, v, cases, true);
             }
             Ty::Game(GameTy::Enum(_)) => fx.emit(format!("lumart_sb_i64(&{b}, (int64_t){v});")),
             // A service's enum and `svc.Answer` by its case's name (`NotFound`), as json a string; a value of no
-            // case its number (a newer host's answer).
+            // case its number (a newer host's answer), as json in quotes.
             Ty::Service { service, name } if service == "svc" && name == "Answer" => {
                 let cases = self.game.services.answers.clone();
                 self.named_value_text(fx, b, v, cases, json);
@@ -2980,8 +3286,8 @@ impl<'a> Gen<'a> {
                 }
             }
             other => {
-                let what = format!("{} as text", self.ty_text(other));
-                return self.not_yet(fx, e, &what);
+                let what = ny!("AsText", "type" => self.ty_text(other));
+                return self.not_yet(fx, e, what);
             }
         }
         Ok(())
@@ -3002,7 +3308,13 @@ impl<'a> Gen<'a> {
             let shown = if json { format!("\"{name}\"") } else { name };
             let _ = write!(chain, "if ({tmp} == (int32_t){n}) lumart_sb_str(&{b}, {}); else ", c_string(&shown));
         }
-        fx.emit(format!("{chain}lumart_sb_i64(&{b}, (int64_t){tmp});"));
+        // A value with no name: its number; as json in quotes, so it is a string as every named value is and goes
+        // as an object key (M-130). json.decode reads it back.
+        if json {
+            fx.emit(format!("{chain}{{ lumart_sb_str(&{b}, \"\\\"\"); lumart_sb_i64(&{b}, (int64_t){tmp}); lumart_sb_str(&{b}, \"\\\"\"); }}"));
+        } else {
+            fx.emit(format!("{chain}lumart_sb_i64(&{b}, (int64_t){tmp});"));
+        }
     }
 
     pub(super) fn json_into(&mut self, fx: &mut Fx, b: &str, e: &Expr) -> Result<(), NotWritten> {
@@ -3086,6 +3398,17 @@ fn text_literal_arg(e: &Expr) -> bool {
 }
 
 /// A number literal's text without `_` and without a `f32`/`f64`/integer suffix: (digits, radix).
+/// Whether a builtin method of a list, map, set or bytes writes its receiver (it is given the receiver's place).
+fn receiver_writes(t: &Ty, name: &str) -> bool {
+    match t {
+        Ty::List(_) => matches!(name, "push" | "pop" | "insert" | "remove" | "sort" | "sort_by"),
+        Ty::Map(..) => name == "remove",
+        Ty::Set(_) => matches!(name, "add" | "remove"),
+        Ty::Bytes => name == "push" || name.starts_with("write_"),
+        _ => false,
+    }
+}
+
 pub(super) fn number_text(text: &str) -> (String, u32) {
     let t: String = text.chars().filter(|c| *c != '_').collect();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -3094,43 +3417,45 @@ pub(super) fn number_text(text: &str) -> (String, u32) {
     if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
         return (b.to_string(), 2);
     }
-    let t = t.trim_end_matches("f32").trim_end_matches("f64").to_string();
+    // A decimal number's suffix (G.1: any of the lexer's, `7u8` as `2.5f32`); `0x` and `0b` numbers take none.
+    let t = crate::lex::SUFFIXES.iter().find_map(|s| t.strip_suffix(s)).unwrap_or(&t).to_string();
     (t, 10)
 }
 
-pub(super) fn expr_name(e: &ExprKind) -> &'static str {
+pub(super) fn expr_name(e: &ExprKind) -> Ny {
     match e {
-        ExprKind::Number(_) => "a number",
-        ExprKind::Color(_) => "a colour literal",
-        ExprKind::Str(_) => "a string",
-        ExprKind::True | ExprKind::False => "a bool",
-        ExprKind::None => "none",
-        ExprKind::SelfValue => "self",
-        ExprKind::Result => "result",
-        ExprKind::Proceed => "proceed()",
-        ExprKind::Ref(_) => "ref(...)",
-        ExprKind::If { .. } => "if as a value",
-        ExprKind::Match { .. } => "match",
-        ExprKind::Closure { .. } => "a closure",
-        ExprKind::Paren(_) => "( )",
-        ExprKind::Tuple(_) => "a tuple",
-        ExprKind::List(_) => "a list",
-        ExprKind::Braces(_) => "a map or set",
-        ExprKind::Content { .. } => "a content name",
-        ExprKind::Game(_) => "a game name in backquotes",
-        ExprKind::Name { .. } => "a name",
-        ExprKind::StructLit { .. } => "a struct literal",
-        ExprKind::Call { .. } => "a call",
-        ExprKind::Index { .. } => "[ ]",
-        ExprKind::Member { optional: true, .. } => "?.",
-        ExprKind::Member { .. } => "a member",
-        ExprKind::Unwrap(_) => "!",
-        ExprKind::Neg(_) => "-",
-        ExprKind::Not(_) => "not",
-        ExprKind::Binary { .. } => "an operator",
-        ExprKind::Wait { .. } | ExprKind::WaitUntil(_) => "wait",
-        ExprKind::Start(_) => "start",
-        ExprKind::As { .. } => "as",
+        ExprKind::Number(_) => ny!("Number"),
+        ExprKind::Color(_) => ny!("ColorLiteral"),
+        ExprKind::Str(_) => ny!("String"),
+        ExprKind::True | ExprKind::False => ny!("BoolValue"),
+        ExprKind::None => ny!("None"),
+        ExprKind::SelfValue => ny!("Self"),
+        ExprKind::Result => ny!("Result"),
+        ExprKind::Proceed => ny!("Proceed"),
+        ExprKind::Ref(_) => ny!("RefCall"),
+        ExprKind::If { .. } => ny!("IfValue"),
+        ExprKind::Match { .. } => ny!("Match"),
+        ExprKind::Closure { .. } => ny!("Closure"),
+        ExprKind::Paren(_) => ny!("Parens"),
+        ExprKind::Tuple(_) => ny!("Tuple"),
+        ExprKind::List(_) => ny!("ListLiteral"),
+        ExprKind::Braces(_) => ny!("MapOrSet"),
+        ExprKind::Content { .. } => ny!("ContentName"),
+        ExprKind::Game(_) => ny!("GameNameQuoted"),
+        ExprKind::Name { .. } => ny!("Name"),
+        ExprKind::StructLit { .. } => ny!("StructLiteral"),
+        ExprKind::Call { .. } => ny!("Call"),
+        ExprKind::Index { .. } => ny!("Index"),
+        ExprKind::Member { optional: true, .. } => ny!("OptChain"),
+        ExprKind::Member { .. } => ny!("Member"),
+        ExprKind::Unwrap(_) => ny!("Bang"),
+        ExprKind::Neg(_) => ny!("Minus"),
+        ExprKind::Not(_) => ny!("Not"),
+        ExprKind::Optional(_) => ny!("Optional"),
+        ExprKind::Binary { .. } => ny!("Operator"),
+        ExprKind::Wait { .. } | ExprKind::WaitUntil(_) => ny!("Wait"),
+        ExprKind::Start(_) => ny!("Start"),
+        ExprKind::As { .. } => ny!("As"),
     }
 }
 
@@ -3181,6 +3506,7 @@ pub(super) fn expr_text(e: &Expr) -> String {
         ExprKind::False => "false".into(),
         ExprKind::None => "none".into(),
         ExprKind::Not(x) => format!("not {}", expr_text(x)),
+        ExprKind::Optional(x) => format!("optional {}", expr_text(x)),
         ExprKind::Result => "result".into(),
         ExprKind::SelfValue => "self".into(),
         ExprKind::As { value, .. } => format!("{} as ...", expr_text(value)),
@@ -3191,3 +3517,29 @@ pub(super) fn expr_text(e: &Expr) -> String {
     }
 }
 
+/// Each field's place by its name, the first of a name kept (as a scan from the start found it): a literal's or a
+/// call's fields named in constant time each (N-4035).
+pub(super) fn field_places(fields: &[ast::Field]) -> std::collections::HashMap<&str, usize> {
+    let mut places = std::collections::HashMap::new();
+    for (i, f) in fields.iter().enumerate() {
+        places.entry(f.name.name.as_str()).or_insert(i);
+    }
+    places
+}
+
+/// Each named parameter's place among `params`, the first of a name kept.
+pub(super) fn param_places<'p>(params: impl Iterator<Item = &'p ast::Param>) -> std::collections::HashMap<&'p str, usize> {
+    let mut places = std::collections::HashMap::new();
+    for (i, p) in params.enumerate() {
+        if let Some(n) = &p.name {
+            places.entry(n.name.as_str()).or_insert(i);
+        }
+    }
+    places
+}
+
+/// A function's name and parameters as a call reads them, with an empty body: a call is written from these, and a
+/// copy of the body made each call cost the callee's size (N-4035).
+fn signature_of(name: &ast::Ident, params: &[ast::Param], ret: Option<ast::Type>, body: &ast::Block) -> ast::FnDecl {
+    ast::FnDecl { name: name.clone(), params: params.to_vec(), ret, body: ast::Block { at: body.at, stmts: Vec::new(), end: body.end } }
+}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The checker's part (f): content literals against the mod's content (docs/modding/language/language.md, section 10) and `on option` against
 //! luma.json.
 
@@ -34,7 +36,7 @@ fn said_with(text: &str, names: Option<&ContentNames>) -> Said {
     assert!(diags.is_empty(), "does not parse: {diags:?}");
     let game = Game::new(HashMap::new(), None);
     let options = [OptionSpec { key: "port".into(), kind: OptionKind::Number { whole: true } }];
-    let facts = ModFacts { needs: &[], options: &options, c_headers: &[], game: &game, content: names };
+    let facts = ModFacts { needs: &[], options: &options, c_headers: &[], game: &game, content: names, permissions: None };
     let checked = check::check(&[Source { path: "main".into(), module }], &[], facts);
     checked
         .diags
@@ -43,6 +45,7 @@ fn said_with(text: &str, names: Option<&ContentNames>) -> Said {
             let args = d.args.iter().map(|(n, a)| (*n, match a {
                 Arg::Text(t) => t.clone(),
                 Arg::Phrase(p) => format!("P:{p}"),
+                Arg::Phrased(p, v) => format!("P:{p}{v:?}"),
             })).collect();
             (d.code, d.at.line, args)
         })

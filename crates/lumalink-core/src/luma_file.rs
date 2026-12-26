@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! `.luma` files (docs/modding/format/luma.md): written from a mod folder, listed and opened, every one checked by the
 //! game's own validator (`luma-validate`) before it is written and again as written.
 //!
@@ -86,7 +88,46 @@ pub struct WriteSummary {
 /// size changes while it is read is an error naming it.
 pub fn write(files: &[FolderFile], out: &Path) -> Result<WriteSummary> {
     let file = fs::File::create(out).with_context(|| say!("LumaLink.CannotWrite", path = out.display()))?;
-    let mut sink = Counting { inner: std::io::BufWriter::with_capacity(1 << 20, file), at: 0 };
+    let (summary, sink) = write_to(files, std::io::BufWriter::with_capacity(1 << 20, file))?;
+    sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    Ok(summary)
+}
+
+/// Whether `files`, packed, are byte for byte the `.luma` at `luma`. They are packed into a comparison with it as they
+/// go, never written, so the check needs no room beside the file and no memory of its size (N-4065).
+pub fn packs_to(files: &[FolderFile], luma: &Path) -> Result<bool> {
+    let file = fs::File::open(luma).with_context(|| say!("LumaLink.CannotRead", path = luma.display()))?;
+    let (_, mut same) = write_to(files, SameAs { theirs: std::io::BufReader::with_capacity(1 << 20, file), same: true, buf: Vec::new() })?;
+    Ok(same.same && same.theirs.read(&mut [0u8; 1])? == 0)
+}
+
+/// A sink that holds what is written to the bytes of a file, in order: `same` stays true while they match.
+struct SameAs<R: Read> {
+    theirs: R,
+    same: bool,
+    buf: Vec<u8>,
+}
+
+impl<R: Read> Write for SameAs<R> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.same {
+            self.buf.resize(buf.len(), 0);
+            match self.theirs.read_exact(&mut self.buf) {
+                Ok(()) => self.same = self.buf == buf,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => self.same = false,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes `files` as a `.luma` to `sink`, giving back what was made and the sink, flushed.
+fn write_to<W: Write>(files: &[FolderFile], sink: W) -> Result<(WriteSummary, W)> {
+    let mut sink = Counting { inner: sink, at: 0 };
     let mut written = Vec::with_capacity(files.len());
     let mut unpacked_total = 0u64;
     for f in files {
@@ -125,9 +166,7 @@ pub fn write(files: &[FolderFile], out: &Path) -> Result<WriteSummary> {
     let directory_size = sink.at - directory_at;
     end_records(&mut sink, written.len() as u64, directory_at, directory_size)?;
     sink.inner.flush()?;
-    let bytes = sink.at;
-    sink.inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(WriteSummary { files: written.len(), unpacked: unpacked_total, bytes })
+    Ok((WriteSummary { files: written.len(), unpacked: unpacked_total, bytes: sink.at }, sink.inner))
 }
 
 struct Counting<W: Write> {
@@ -362,7 +401,8 @@ fn unpack_checked(bytes: &mut dyn Bytes, entry: &Entry, path: &Path) -> Result<V
 
 /// Writes the entries of a `.luma` whose names are in `names` (all when empty) under `into`. The `.luma` must pass
 /// the validator's container rules (L100 to L107) first, so every name is one that is safe to write on every system;
-/// the caller runs the validator and passes its verdict.
+/// the caller runs the validator and passes its verdict. A name that would leave `into` (a parent step, a root, a
+/// drive, a backslash) is refused here as well, before anything is written.
 pub fn extract(path: &Path, names: &[String], into: &Path) -> Result<Vec<String>> {
     let mut bytes = FileBytes::open(path).with_context(|| say!("LumaLink.CannotRead", path = path.display()))?;
     let entries = lzip::read_directory(&mut bytes).map_err(|_| anyhow::anyhow!(say!("LumaLink.NotReadableLuma", path = path.display())))?;
@@ -375,6 +415,12 @@ pub fn extract(path: &Path, names: &[String], into: &Path) -> Result<Vec<String>
         }
     }
     for entry in entries.iter().filter(|e| e.kind == EntryKind::File) {
+        let name = entry.name.clone().unwrap_or_else(|| String::from_utf8_lossy(&entry.raw_name).into_owned());
+        if !stays_inside(&name) {
+            bail!(say!("LumaLink.EntryBroken", luma = path.display(), entry = name));
+        }
+    }
+    for entry in entries.iter().filter(|e| e.kind == EntryKind::File) {
         let Some(name) = entry.name.as_deref() else { continue };
         if !names.is_empty() && !names.iter().any(|w| under(name, w)) {
             continue;
@@ -384,18 +430,51 @@ pub fn extract(path: &Path, names: &[String], into: &Path) -> Result<Vec<String>
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| say!("LumaLink.CannotMake", path = parent.display()))?;
         }
-        if target.exists() {
-            bail!(say!("LumaLink.AlreadyThere", path = target.display()));
-        }
-        fs::write(&target, &data).with_context(|| say!("LumaLink.CannotWrite", path = target.display()))?;
+        // A new file or nothing: never over one, nor through a link left where the entry goes (N-4038).
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(say!("LumaLink.AlreadyThere", path = target.display())),
+            Err(e) => return Err(e).with_context(|| say!("LumaLink.CannotWrite", path = target.display())),
+        };
+        file.write_all(&data).with_context(|| say!("LumaLink.CannotWrite", path = target.display()))?;
         done.push(name.to_string());
     }
     Ok(done)
 }
 
+/// Whether an entry's name, written under a folder, stays in it: plain parts between `/`, none `.` or `..`, no root,
+/// drive or backslash.
+fn stays_inside(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['\\', ':'])
+        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// extract on its own, the validator not run: a name that would leave the folder is refused before anything is
+    /// written, and the good entries beside it are not written either (M13).
+    #[test]
+    fn extract_alone_writes_nothing_for_a_name_outside_the_folder() {
+        let dir = folder(&[("luma.json", b"{}"), ("a.txt", b"a")]);
+        let data = dir.path().join("a.txt");
+        let out = tempfile::tempdir().unwrap();
+        let into = out.path().join("one").join("two");
+        for (i, bad) in ["../escape.txt", "x/../../escape.txt", "./escape.txt", "x//escape.txt", "x\\..\\escape.txt", "C:escape.txt", "/escape.txt", "C:/escape.txt"].iter().enumerate() {
+            let luma = out.path().join(format!("{i}.luma"));
+            write(&[FolderFile { name: "luma.json".into(), path: dir.path().join("luma.json") }, FolderFile { name: (*bad).into(), path: data.clone() }], &luma).unwrap();
+            fs::create_dir_all(&into).unwrap();
+            assert!(extract(&luma, &[], &into).is_err(), "{bad}");
+            assert_eq!(fs::read_dir(&into).unwrap().count(), 0, "{bad}");
+        }
+        assert!(!out.path().join("one").join("escape.txt").exists() && !out.path().join("escape.txt").exists());
+        for good in ["a.txt", "layers/base/files/a b.txt", "x/.hidden", "x/a..b"] {
+            assert!(stays_inside(good), "{good}");
+        }
+    }
 
     fn folder(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -438,6 +517,23 @@ mod tests {
         assert_eq!(fs::read(into.join("layers/base/files/a.txt")).unwrap(), text.as_bytes());
         assert!(extract(&one, &["layers".to_string()], &into).is_err(), "never writes over a file");
         assert!(extract(&one, &["nothing".to_string()], &into).is_err());
+    }
+
+    /// N-4038: an entry is written as a new file, never through a link left where it goes (fails before: the link's
+    /// target outside the folder was written).
+    #[cfg(unix)]
+    #[test]
+    fn extract_never_writes_through_a_link() {
+        let dir = folder(&[("luma.json", b"{}"), ("layers/base/files/a.txt", b"mod")]);
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("m.luma");
+        write(&folder_files(dir.path()).unwrap(), &path).unwrap();
+        let into = out.path().join("open");
+        fs::create_dir_all(into.join("layers/base/files")).unwrap();
+        let outside = out.path().join("outside.txt");
+        std::os::unix::fs::symlink(&outside, into.join("layers/base/files/a.txt")).unwrap();
+        assert!(extract(&path, &["layers".to_string()], &into).is_err());
+        assert!(!outside.exists(), "nothing written through the link");
     }
 
     #[test]

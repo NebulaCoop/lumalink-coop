@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! What the compiler says (docs/modding/language/language.md, section 9.1): a code `S<number>`, the place, and parameters by name. The words are
 //! LumaLink's (`Script.S<code>` rows and `Script.Want.*` / `Script.Found.*` phrases, in the game's 14 languages); this
 //! crate holds no text of its own, as the validator holds none.
@@ -10,6 +12,8 @@ pub enum Arg {
     Text(String),
     /// A phrase id, itself a translated row.
     Phrase(&'static str),
+    /// A phrase id with values for its row's placeholders (a type, an operator: shown as they are).
+    Phrased(&'static str, Vec<(&'static str, String)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,7 +349,31 @@ pub mod code {
     /// docs/modding/language/objects.md: `as_class` sees a game object as a class of its own line: `{found}` is not
     /// of `{expected}`'s.
     pub const AS_CLASS: u16 = 153;
+    /// Part (g): `{found}` needs `{needs}` (luma_functions.json), which nothing proves here; `{how}` says what would.
+    pub const NEEDS_NOT_PROVED: u16 = 154;
+    /// Part (g): `can` takes one game function's name (`can(MR::isPlayerDead)`, a quoted row).
+    pub const CAN_WHAT: u16 = 155;
+    /// Part (g): `holds` takes the name of a set the game proves (`{sets}`), as `holds("player")`.
+    pub const HOLDS_WHAT: u16 = 156;
+    /// An optional service (`use optional svc.{found}`) called where no test showed it given: `if {alias} != none` or
+    /// `guard {alias} != none` first (M-119: S0067's `??` cannot give a service).
+    pub const OPTIONAL_SVC_UNTESTED: u16 = 157;
+    /// A `match` too large to check that its arms cover every value (the coverage's steps past MATCH_STEPS): `else`
+    /// covers what is left.
+    pub const MATCH_TOO_LARGE: u16 = 158;
+    /// A task's `var` parameter (`task f(var n: i32)`): the task runs on after the call, when the caller's place may be
+    /// gone, so nothing it writes could reach it; the task gives the value back as its result (11.1a).
+    pub const TASK_VAR_PARAM: u16 = 161;
+    /// `optional` before what is not a call of a game function (`optional MR::f(..)`, `optional obj.f(..)`): only a
+    /// game function's row can be missing from a game.
+    pub const OPTIONAL_NOT_GAME_CALL: u16 = 162;
+    /// M-123: the game reads `{field}` without testing it for none: a write takes a `{expected}`; clearing it on
+    /// purpose is an `extern c fn`'s.
+    pub const FIELD_TAKES_SOME: u16 = 163;
     /// The back end does not write `{what}` yet; the build stops here rather than guess.
+    /// `{call}` needs the permission `{permission}` and luma.json does not ask for it: `{when}` (a note; the game refuses
+    /// the call, outside Dev Mode when the function's comment says so).
+    pub const PERMISSION_NOT_ASKED: u16 = 164;
     pub const BACKEND_NOT_YET: u16 = 800;
 
     /// Every build-time code this crate gives, for the text table's check.
@@ -501,11 +529,20 @@ pub mod code {
         TABLE_PLACE,
         TABLE_INDEX,
         AS_CLASS,
+        NEEDS_NOT_PROVED,
+        CAN_WHAT,
+        HOLDS_WHAT,
+        OPTIONAL_SVC_UNTESTED,
+        MATCH_TOO_LARGE,
+        TASK_VAR_PARAM,
+        OPTIONAL_NOT_GAME_CALL,
+        FIELD_TAKES_SOME,
+        PERMISSION_NOT_ASKED,
         BACKEND_NOT_YET,
     ];
 
     /// The codes that are notes: the build goes on (docs/modding/language/language.md, section 9.1).
-    pub const NOTES: &[u16] = &[NOT_DESCRIBED, NAME_HIDES_GAME, PENDING_DROPPED];
+    pub const NOTES: &[u16] = &[NOT_DESCRIBED, NAME_HIDES_GAME, PENDING_DROPPED, PERMISSION_NOT_ASKED];
 }
 
 /// The values a code's message is given, by name: its row fills exactly these.
@@ -516,6 +553,7 @@ pub fn args_of(code: u16) -> &'static [&'static str] {
             &["found"]
         }
         code::TOO_DEEP => &["limit"],
+        code::PERMISSION_NOT_ASKED => &["call", "permission", "when"],
         code::NAME_TWICE => &["name", "line"],
         code::MODULE_CYCLE | code::VALUE_CYCLE => &["chain"],
         code::NOT_NEEDED => &["found", "need"],
@@ -585,10 +623,15 @@ pub fn args_of(code: u16) -> &'static [&'static str] {
         code::TABLE_PLACE => &["found", "why"],
         code::TABLE_INDEX => &["found", "count"],
         code::AS_CLASS => &["found", "expected"],
+        code::NEEDS_NOT_PROVED => &["found", "needs", "how"],
+        code::HOLDS_WHAT => &["sets"],
+        code::OPTIONAL_SVC_UNTESTED => &["found", "alias"],
         code::BASE_CALL => &["found", "name"],
         code::GO_UNKNOWN => &["found", "machine"],
         code::GO_NAME_MACHINE => &["what", "found", "machine"],
         code::STATE_PART_TWICE => &["found", "line"],
+        code::TASK_VAR_PARAM => &["found"],
+        code::FIELD_TAKES_SOME => &["field", "expected"],
         _ => &[],
     }
 }
@@ -647,6 +690,8 @@ pub const PHRASES: &[&str] = &[
     "Script.Why.SvcTake",
     "Script.Why.SvcForm",
     "Script.Why.SvcNative",
+    "Script.Why.PermissionOutsideDev",
+    "Script.Why.PermissionAlways",
     "Script.Why.MatrixRows",
     "Script.Why.ClassByValue",
     "Script.Why.OwnsMemory",
@@ -681,6 +726,10 @@ pub const PHRASES: &[&str] = &[
     "Script.Keep.State",
     "Script.Wait.Where",
     "Script.Wait.Inside",
+    // What would prove a call's needs (S0154).
+    "Script.Needs.Stage",
+    "Script.Needs.Player",
+    "Script.Needs.Can",
     // Why `result`, `proceed()` or `self` cannot be where they are (S0120, S0121, S0128).
     "Script.Result.Before",
     "Script.Result.NotHook",
@@ -700,6 +749,235 @@ pub const PHRASES: &[&str] = &[
     "Script.Table.Pointer",
     "Script.Table.BitField",
     "Script.Table.Type",
+];
+
+/// What S0800 names (`what`): each phrase row `LumaLink.Script.NotYet.<id>` the emitter gives (`ny!`), with the
+/// values it fills (a type, an operator, a name).
+pub const NOT_YET: &[(&str, &[&str])] = &[
+    ("Script.NotYet.AbsType", &[]),
+    ("Script.NotYet.ArrayElementType", &[]),
+    ("Script.NotYet.ArrayEnumStorage", &[]),
+    ("Script.NotYet.As", &[]),
+    ("Script.NotYet.AsText", &["type"]),
+    ("Script.NotYet.Assignment", &[]),
+    ("Script.NotYet.Bang", &[]),
+    ("Script.NotYet.BangOnType", &[]),
+    ("Script.NotYet.BaseOtherObject", &[]),
+    ("Script.NotYet.BaseOtherValue", &[]),
+    ("Script.NotYet.BinaryOn", &["op", "left", "right"]),
+    ("Script.NotYet.BitsEnumStorage", &[]),
+    ("Script.NotYet.BitsType", &[]),
+    ("Script.NotYet.BitsWide", &[]),
+    ("Script.NotYet.BoolValue", &[]),
+    ("Script.NotYet.BracesType", &[]),
+    ("Script.NotYet.Break", &[]),
+    ("Script.NotYet.BytesAsText", &[]),
+    ("Script.NotYet.CArg", &[]),
+    ("Script.NotYet.CCallNamed", &[]),
+    ("Script.NotYet.CParam", &["type"]),
+    ("Script.NotYet.CResult", &["type"]),
+    ("Script.NotYet.CStructField", &["type"]),
+    ("Script.NotYet.Call", &[]),
+    ("Script.NotYet.CallItem", &[]),
+    ("Script.NotYet.CallKind", &[]),
+    ("Script.NotYet.CallMissingArg", &[]),
+    ("Script.NotYet.CallModItem", &[]),
+    ("Script.NotYet.CallOf", &["name"]),
+    ("Script.NotYet.CallTask", &[]),
+    ("Script.NotYet.CallValue", &[]),
+    ("Script.NotYet.ClassFieldOutside", &[]),
+    ("Script.NotYet.ClassFieldPattern", &[]),
+    ("Script.NotYet.ClassFieldType", &[]),
+    ("Script.NotYet.ClassOwnFn", &[]),
+    ("Script.NotYet.Closure", &[]),
+    ("Script.NotYet.ClosureType", &[]),
+    ("Script.NotYet.ColorLiteral", &[]),
+    ("Script.NotYet.ComponentOf", &[]),
+    ("Script.NotYet.ContentName", &[]),
+    ("Script.NotYet.ContentRuntime", &[]),
+    ("Script.NotYet.Continue", &[]),
+    ("Script.NotYet.DecodeMapKeyed", &["type"]),
+    ("Script.NotYet.DecodeOf", &["type"]),
+    ("Script.NotYet.DecodeType", &[]),
+    ("Script.NotYet.Defer", &[]),
+    ("Script.NotYet.DotType", &[]),
+    ("Script.NotYet.DrawHere", &[]),
+    ("Script.NotYet.DrawNoHeader", &[]),
+    ("Script.NotYet.EnumHolding", &[]),
+    ("Script.NotYet.EqOn", &["type"]),
+    ("Script.NotYet.Expect", &[]),
+    ("Script.NotYet.ExpectOutsideTest", &[]),
+    ("Script.NotYet.ExportParam", &["type"]),
+    ("Script.NotYet.ExportVar", &[]),
+    ("Script.NotYet.Expression", &[]),
+    ("Script.NotYet.ExternVar", &[]),
+    ("Script.NotYet.Fail", &[]),
+    ("Script.NotYet.FieldNotInTypes", &[]),
+    ("Script.NotYet.FieldTypeUnread", &[]),
+    ("Script.NotYet.FnAsValue", &[]),
+    ("Script.NotYet.FnSignatureType", &[]),
+    ("Script.NotYet.For", &[]),
+    ("Script.NotYet.ForOver", &["type"]),
+    ("Script.NotYet.ForPattern", &[]),
+    ("Script.NotYet.GameArgPast", &[]),
+    ("Script.NotYet.GameArgType", &["type"]),
+    ("Script.NotYet.GameArrayWhole", &[]),
+    ("Script.NotYet.GameArrayWritten", &[]),
+    ("Script.NotYet.GameCallArgCount", &[]),
+    ("Script.NotYet.GameCallCountedList", &[]),
+    ("Script.NotYet.GameCallNoCross", &[]),
+    ("Script.NotYet.GameCallUnread", &[]),
+    ("Script.NotYet.GameConstType", &[]),
+    ("Script.NotYet.GameConstUnread", &[]),
+    ("Script.NotYet.GameEnumStorage", &[]),
+    ("Script.NotYet.GameNameQuoted", &[]),
+    ("Script.NotYet.GameObjectWritten", &[]),
+    ("Script.NotYet.GamePlace", &["type"]),
+    ("Script.NotYet.GamePlaceField", &[]),
+    ("Script.NotYet.GamePlaceWhole", &[]),
+    ("Script.NotYet.GameRecordArg", &[]),
+    ("Script.NotYet.GameResultType", &["type"]),
+    ("Script.NotYet.GameStructCopy", &[]),
+    ("Script.NotYet.GameStructCopyOpt", &[]),
+    ("Script.NotYet.GetOnHandle", &[]),
+    ("Script.NotYet.GlobalNotInTypes", &[]),
+    ("Script.NotYet.GlobalTypeUnread", &[]),
+    ("Script.NotYet.Go", &[]),
+    ("Script.NotYet.GoHere", &[]),
+    ("Script.NotYet.GoState", &[]),
+    ("Script.NotYet.Guard", &[]),
+    ("Script.NotYet.HookEveryOverride", &["on", "target"]),
+    ("Script.NotYet.HookNoCross", &[]),
+    ("Script.NotYet.HookParam", &["type"]),
+    ("Script.NotYet.HookReturning", &["type"]),
+    ("Script.NotYet.IfLetOn", &["type"]),
+    ("Script.NotYet.IfMatchGiving", &["type"]),
+    ("Script.NotYet.IfValue", &[]),
+    ("Script.NotYet.Index", &[]),
+    ("Script.NotYet.IndexGamePlace", &[]),
+    ("Script.NotYet.IndexOn", &["type"]),
+    ("Script.NotYet.IsStateHere", &[]),
+    ("Script.NotYet.IsStateOf", &[]),
+    ("Script.NotYet.JsonBytes", &[]),
+    ("Script.NotYet.JsonEnumKey", &[]),
+    ("Script.NotYet.JsonNumber", &[]),
+    ("Script.NotYet.JsonSet", &[]),
+    ("Script.NotYet.JsonValue", &[]),
+    ("Script.NotYet.LengthType", &[]),
+    ("Script.NotYet.LerpType", &[]),
+    ("Script.NotYet.LetOrVar", &[]),
+    ("Script.NotYet.ListLiteral", &[]),
+    ("Script.NotYet.ListLiteralType", &[]),
+    ("Script.NotYet.LiteralPattern", &["type"]),
+    ("Script.NotYet.LocalOfType", &["type"]),
+    ("Script.NotYet.Log", &[]),
+    ("Script.NotYet.LowBitsType", &[]),
+    ("Script.NotYet.MapOrSet", &[]),
+    ("Script.NotYet.Match", &[]),
+    ("Script.NotYet.MatchOn", &["type"]),
+    ("Script.NotYet.Member", &[]),
+    ("Script.NotYet.MemberPlaceKind", &[]),
+    ("Script.NotYet.MethodOf", &["type", "name"]),
+    ("Script.NotYet.Minus", &[]),
+    ("Script.NotYet.MinusOnType", &[]),
+    ("Script.NotYet.ModCallGiving", &["type"]),
+    ("Script.NotYet.ModCallParam", &["type"]),
+    ("Script.NotYet.ModCallVar", &[]),
+    ("Script.NotYet.ModDefaultNotLiteral", &[]),
+    ("Script.NotYet.ModStructFn", &[]),
+    ("Script.NotYet.ModulePattern", &[]),
+    ("Script.NotYet.ModuleValue", &["type"]),
+    ("Script.NotYet.Name", &[]),
+    ("Script.NotYet.NameAsValue", &[]),
+    ("Script.NotYet.None", &[]),
+    ("Script.NotYet.NoneType", &[]),
+    ("Script.NotYet.Not", &[]),
+    ("Script.NotYet.Number", &[]),
+    ("Script.NotYet.NumberType", &[]),
+    ("Script.NotYet.OnEvent", &["event"]),
+    ("Script.NotYet.Operator", &[]),
+    ("Script.NotYet.Optional", &[]),
+    ("Script.NotYet.OptChain", &[]),
+    ("Script.NotYet.OptOnCall", &[]),
+    ("Script.NotYet.OptOnType", &[]),
+    ("Script.NotYet.OptionHandlerNoHeader", &[]),
+    ("Script.NotYet.OptionNoHeader", &[]),
+    ("Script.NotYet.OptionOfType", &["type"]),
+    ("Script.NotYet.OverrideNoCross", &[]),
+    ("Script.NotYet.OverrideNonePtr", &[]),
+    ("Script.NotYet.OverrideParam", &["type"]),
+    ("Script.NotYet.OverrideReturning", &["type"]),
+    ("Script.NotYet.Parens", &[]),
+    ("Script.NotYet.PatternNoValue", &[]),
+    ("Script.NotYet.PlaceKind", &[]),
+    ("Script.NotYet.Proceed", &[]),
+    ("Script.NotYet.ProceedOutsideWrap", &[]),
+    ("Script.NotYet.RefCall", &[]),
+    ("Script.NotYet.RefOfValue", &[]),
+    ("Script.NotYet.RequestTakeSize", &[]),
+    ("Script.NotYet.Result", &[]),
+    ("Script.NotYet.ResultOfNone", &[]),
+    ("Script.NotYet.Return", &[]),
+    ("Script.NotYet.ReturnValueHere", &[]),
+    ("Script.NotYet.SameOf", &[]),
+    ("Script.NotYet.Self", &[]),
+    ("Script.NotYet.SelfAsPlace", &[]),
+    ("Script.NotYet.SelfFieldOutsideHook", &[]),
+    ("Script.NotYet.SelfHere", &[]),
+    ("Script.NotYet.SelfMemberOutsideHook", &[]),
+    ("Script.NotYet.ServiceNoVersion", &[]),
+    ("Script.NotYet.ServiceStructField", &[]),
+    ("Script.NotYet.ServiceStructFieldThis", &[]),
+    ("Script.NotYet.ServiceStructLiteral", &[]),
+    ("Script.NotYet.ServiceTakesBytes", &[]),
+    ("Script.NotYet.ServiceTakingGiving", &["type"]),
+    ("Script.NotYet.ServiceTwoOut", &[]),
+    ("Script.NotYet.ShorthandField", &[]),
+    ("Script.NotYet.Skip", &[]),
+    ("Script.NotYet.SkipNonePtr", &[]),
+    ("Script.NotYet.StageNameRuntime", &[]),
+    ("Script.NotYet.Start", &[]),
+    ("Script.NotYet.StartKind", &[]),
+    ("Script.NotYet.StartModTask", &[]),
+    ("Script.NotYet.StatesNoControl", &[]),
+    ("Script.NotYet.StepNoHeader", &[]),
+    ("Script.NotYet.Stop", &[]),
+    ("Script.NotYet.StreamNotWritten", &[]),
+    ("Script.NotYet.String", &[]),
+    ("Script.NotYet.StringAs", &["type"]),
+    ("Script.NotYet.StructFn", &[]),
+    ("Script.NotYet.StructFnNoValue", &[]),
+    ("Script.NotYet.StructHolding", &[]),
+    ("Script.NotYet.StructLiteral", &[]),
+    ("Script.NotYet.TaskGiving", &[]),
+    ("Script.NotYet.TaskParam", &[]),
+    ("Script.NotYet.TextArgNoName", &[]),
+    ("Script.NotYet.TextKeyRuntime", &[]),
+    ("Script.NotYet.TextNotLiteral", &[]),
+    ("Script.NotYet.TextStructPassed", &[]),
+    ("Script.NotYet.ThisCase", &[]),
+    ("Script.NotYet.ThisConstruct", &[]),
+    ("Script.NotYet.ThisConversion", &[]),
+    ("Script.NotYet.ThisLiteral", &[]),
+    ("Script.NotYet.ThisMember", &[]),
+    ("Script.NotYet.ThisMemberOpt", &[]),
+    ("Script.NotYet.ThisNumber", &[]),
+    ("Script.NotYet.ThisPattern", &[]),
+    ("Script.NotYet.ThisPlace", &[]),
+    ("Script.NotYet.ThisTuple", &[]),
+    ("Script.NotYet.Tuple", &[]),
+    ("Script.NotYet.TupleIndex", &[]),
+    ("Script.NotYet.TuplePattern", &[]),
+    ("Script.NotYet.ValueField", &[]),
+    ("Script.NotYet.ValueMissingField", &[]),
+    ("Script.NotYet.ValueOfType", &["type"]),
+    ("Script.NotYet.Wait", &[]),
+    ("Script.NotYet.WaitHere", &[]),
+    ("Script.NotYet.WaitPendingResult", &[]),
+    ("Script.NotYet.WaitPendingType", &[]),
+    ("Script.NotYet.WaitedRequest", &[]),
+    ("Script.NotYet.WhereGoes", &["from", "to"]),
+    ("Script.NotYet.While", &[]),
 ];
 
 /// Whether a code is a note, which the build goes past.

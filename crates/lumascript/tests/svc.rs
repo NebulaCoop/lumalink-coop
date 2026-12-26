@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Service headers in the registry's one form read into LumaScript faces (docs/modding/language/language.md). The headers in
 //! tests/data/svc are copied from the SDK as they are (luma_services.h, luma_time.h,
 //! luma_system.h, luma_mods.h, luma_content.h, luma_content_fx.h).
+
+mod common;
 
 use lumascript::svc::{case_name, Face, Gives, Header, ParamWhy, SParam, STy, Services, Shape, Unfit, CT};
 
@@ -373,7 +377,7 @@ fn enum_values_fold_and_sections_carry_statuses() {
 /// are 32 faces with no error: a header the reader refuses takes its services away from every script.
 #[test]
 fn every_sdk_header_reads() {
-    let Some(sdk) = std::env::var_os("LUMA_SDK") else {
+    let Some(sdk) = common::sdk() else {
         eprintln!("the SDK's headers are not read: LUMA_SDK is not set");
         return;
     };
@@ -417,9 +421,20 @@ fn every_sdk_header_reads() {
         assert!(matches!(&assets.function("cook").unwrap().shape, Shape::Callable { gives: Gives::Request { kind, .. }, .. } if kind == "cooked"), "{:?}", assets.function("cook").unwrap().shape);
     }
     assert!(errors.is_empty(), "{}", errors.iter().map(|e| e.0.clone()).collect::<Vec<_>>().join("\n"));
-    // 33 with player (luma_player.h, svc.player 1.0).
-    assert_eq!(s.faces.len(), 33, "{:?}", s.faces.keys().collect::<Vec<_>>());
-    assert!(s.faces.contains_key("player"), "{:?}", s.faces.keys().collect::<Vec<_>>());
+    // 36 with player (luma_player.h), events (luma_events.h), inspect (luma_inspect.h) and game (luma_game.h).
+    assert_eq!(s.faces.len(), 36, "{:?}", s.faces.keys().collect::<Vec<_>>());
+    assert!(["player", "events", "inspect"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
+    // Each table grows only at its end, and each member names the minor that added it (`1.<minor>.`, none for 1.0):
+    // a mod is imported at the minor of the newest function it calls (M-116), never above the header's own.
+    for (name, face) in &s.faces {
+        let minor: u32 = face.version.split_once('.').map_or(0, |(_, m)| m.parse().unwrap());
+        let mut last = 0;
+        for f in &face.functions {
+            assert!(f.since >= last, "{name}.{}: {} after a function of {}", f.name, f.since, last);
+            assert!(f.since <= minor, "{name}.{}: added in {} past the header's minor {minor}", f.name, f.since);
+            last = f.since;
+        }
+    }
 }
 
 /// A `#define`'s block comment may go on over lines (luma_assets.h's event kind); its value is still the number, and

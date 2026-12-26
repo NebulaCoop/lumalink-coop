@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! LumaLink Setup: installs LumaLink for the signed-in user, updates it, repairs it and removes it (install.rs), the
 //! same way on Windows, Linux and macOS.
 //!
@@ -250,7 +252,15 @@ fn install(args: &Args) -> ExitCode {
 
 fn uninstall(args: &Args) -> ExitCode {
     let found = install::installed();
-    // On Windows, from the install's folder: a copy in the temporary folder does it, which can remove this one.
+    // On Windows, from the install's folder: a copy in the temporary folder does it, which can remove this one. This
+    // one ends before the copy starts its work, so what a silent run would refuse is said, and ends with 1, here.
+    #[cfg(windows)]
+    if let (Some(found), true, false) = (&found, args.silent, args.copy) {
+        if let Err(why) = install::removable(found) {
+            attach_console();
+            return finished(Err(why));
+        }
+    }
     #[cfg(windows)]
     if let (Some(found), false) = (&found, args.copy) {
         let me = std::env::current_exe().unwrap_or_default();
@@ -283,7 +293,7 @@ fn uninstall(args: &Args) -> ExitCode {
     }
     let mut app = App::new(Choices::last());
     app.page = match found {
-        Some(found) => Page::ConfirmRemove(found),
+        Some(found) => Page::ConfirmRemove(found, AskedFrom::Uninstall),
         None => Page::Failed { why: say!("LumaLink.Setup.NotInstalled"), retry: Retry::None },
     };
     window(app)
@@ -330,10 +340,19 @@ enum Retry {
     Remove(Found),
 }
 
+/// Where the uninstall question was asked from: Cancel goes back there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AskedFrom {
+    /// The choices' Uninstall: Cancel shows the choices again.
+    Choose,
+    /// `--uninstall` (the system's list of programs): Cancel ends the Setup.
+    Uninstall,
+}
+
 enum Page {
     /// The choices and Install (Update, Repair, Replace), Uninstall, Cancel.
     Choose,
-    ConfirmRemove(Found),
+    ConfirmRemove(Found, AskedFrom),
     Working { title: String, meter: Arc<Meter>, done: Receiver<Result<(), String>>, removing: bool },
     Installed,
     Removed,
@@ -465,25 +484,32 @@ impl App {
         let y = m.bar_middle() - m.button / 2.0;
         let mut x = m.full.right() - m.margin;
         let mut pressed = None;
+        // Placed from the right; made from the left, so that Tab reaches them in reading order (Cancel before
+        // Uninstall, MODQA-065).
+        let mut placed = Vec::with_capacity(buttons.len());
         for (i, b) in buttons.iter().enumerate().rev() {
             let width = chrome::big_button_width(ui.painter(), &b.label, m.button, 120.0);
             x -= width;
-            let rect = Rect::from_min_size(pos2(x, y), vec2(width, m.button));
-            let id = Id::new(("bar", i, &b.label));
-            let response = if b.primary { chrome::primary_button(ui, rect, id, &b.label, b.enabled, b.danger) } else { chrome::big_button(ui, rect, id, &b.label, b.enabled) };
-            if response.clicked() {
-                pressed = Some(i);
-            }
+            placed.push((i, Rect::from_min_size(pos2(x, y), vec2(width, m.button))));
             x -= 12.0;
         }
         let left_edge = m.full.left() + m.margin;
-        if let Some(b) = left {
+        if let Some(b) = &left {
             let width = chrome::big_button_width(ui.painter(), &b.label, m.button, 120.0);
             let rect = Rect::from_min_size(pos2(left_edge, y), vec2(width, m.button));
             if chrome::big_button(ui, rect, Id::new(("bar-left", &b.label)), &b.label, b.enabled).clicked() {
                 pressed = Some(buttons.len());
             }
-        } else if let Some(notice) = notice {
+        }
+        for (i, rect) in placed.into_iter().rev() {
+            let b = &buttons[i];
+            let id = Id::new(("bar", i, &b.label));
+            let response = if b.primary { chrome::primary_button(ui, rect, id, &b.label, b.enabled, b.danger) } else { chrome::big_button(ui, rect, id, &b.label, b.enabled) };
+            if response.clicked() {
+                pressed = Some(i);
+            }
+        }
+        if let (None, Some(notice)) = (&left, notice) {
             // A notice in the space the buttons leave, in the middle of the bar's height.
             let width = (x - 12.0 - left_edge).max(80.0);
             let galley = chrome::fitted(ui.painter(), notice, chrome::body(13.0), RED, width, 3, Align::Min);
@@ -580,7 +606,7 @@ impl App {
             Some(1) => self.start_install(),
             Some(_) => {
                 if let Some(found) = self.existing.clone() {
-                    self.page = Page::ConfirmRemove(found);
+                    self.page = Page::ConfirmRemove(found, AskedFrom::Choose);
                 }
             }
             None if enter => self.start_install(),
@@ -654,7 +680,7 @@ impl App {
             let rect = Rect::from_min_size(pos2(m.content.left(), y), pill);
             let shape = chrome::rounded(rect, 10.0);
             chrome::fill(ui.painter(), &shape, chrome::SLOT, chrome::SLOT);
-            chrome::outline(ui.painter(), &shape, egui::Stroke::new(1.0, chrome::SLOT_EDGE));
+            chrome::outline(ui.painter(), &shape, egui::Stroke::new(1.0_f32, chrome::SLOT_EDGE));
             ui.painter().galley(rect.center() - code_galley.size() / 2.0, code_galley, BLUE_INK);
             y = rect.bottom();
         }
@@ -707,14 +733,28 @@ fn folder_for(picked: &Path) -> PathBuf {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Cancel, Esc: the uninstall question asked from the choices goes back to them; anything else ends the Setup.
+    fn cancel(&mut self, ctx: &egui::Context) {
+        if matches!(self.page, Page::ConfirmRemove(_, AskedFrom::Choose)) {
+            self.page = Page::Choose;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ctx: &egui::Context) {
         let full = ctx.screen_rect();
         sky::backdrop(&ctx.layer_painter(egui::LayerId::background()), full);
         let m = Measure::of(full);
         let working = matches!(self.page, Page::Working { .. });
+        // An install or uninstall half done would leave LumaLink half written: the window stays open until it ends
+        // (it closes itself after an update).
+        if working && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if !working && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.cancel(ctx);
         }
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
             self.header(ui, &m);
@@ -722,13 +762,13 @@ impl eframe::App for App {
                 Page::Choose => self.choose(ui, &m),
                 Page::Working { .. } => self.working(ui, &m),
                 Page::Installed => self.installed(ui, &m),
-                Page::ConfirmRemove(found) => {
+                Page::ConfirmRemove(found, _) => {
                     let found = found.clone();
                     let title = say!("LumaLink.Setup.RemoveTitle", version = found.version);
                     let what = say!("LumaLink.Setup.RemoveWhat", folder = found.folder.display());
                     let buttons = [Button::plain(say!("LumaLink.Setup.Cancel")), Button { danger: true, ..Button::main(say!("LumaLink.Setup.Uninstall")) }];
                     match self.message(ui, &m, &title, Mark::Warn, &what, &buttons) {
-                        Some(0) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Some(0) => self.cancel(ctx),
                         Some(_) => self.start_remove(found),
                         None => {}
                     }
@@ -768,6 +808,12 @@ impl eframe::App for App {
             self.shot = Some(shot);
         }
     }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.95, 0.96, 0.97, 1.0]
@@ -802,7 +848,7 @@ mod shot {
                 let meter = Arc::new(Meter::default());
                 meter.step(62, 100);
                 app.page = match std::env::var("LUMALINK_SHOT_PAGE").as_deref() {
-                    Ok("confirm") => Page::ConfirmRemove(found),
+                    Ok("confirm") => Page::ConfirmRemove(found, AskedFrom::Uninstall),
                     Ok("working") => Page::Working { title: say!("LumaLink.Setup.Installing", version = VERSION), meter, done, removing: false },
                     Ok("removing") => Page::Working { title: say!("LumaLink.Setup.Removing"), meter, done, removing: true },
                     Ok("installed") => Page::Installed,
@@ -855,6 +901,90 @@ mod tests {
         assert!(read(&["--wait"]).is_err());
         let wrong = read(&["--frobnicate"]).err().unwrap();
         assert!(wrong.contains("--frobnicate") && wrong.contains("--silent"), "{wrong}");
+    }
+
+    /// One frame of the Setup window, with Esc pressed or the system's close asked: the commands it gave.
+    fn frame(app: &mut App, ctx: &egui::Context, esc: bool, close: bool) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(SIZE[0], SIZE[1]))), ..Default::default() };
+        if esc {
+            input.events.push(egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        }
+        if close {
+            input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+        }
+        let out = ctx.run(input, |ctx| app.ui(ctx));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+    }
+
+    fn found() -> Found {
+        Found { folder: PathBuf::from("LumaLink"), version: "1.0.0".into() }
+    }
+
+    /// One frame with Tab pressed or not: the number of shapes it painted.
+    fn frame_tab(app: &mut App, ctx: &egui::Context, tab: bool) -> usize {
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(SIZE[0], SIZE[1]))), ..Default::default() };
+        if tab {
+            input.events.push(egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        }
+        ctx.run(input, |ctx| app.ui(ctx)).shapes.len()
+    }
+
+    /// The uninstall question by keyboard (MODQA-065): Tab reaches Cancel first, then the red Uninstall, and focus on
+    /// Uninstall is drawn (a ring around it), not only a slightly lighter face.
+    #[test]
+    fn the_keyboard_reaches_cancel_first_and_sees_focus_on_uninstall() {
+        let ctx = egui::Context::default();
+        look::setup(&ctx);
+        let mut app = App::new(Choices::last());
+        app.page = Page::ConfirmRemove(found(), AskedFrom::Choose);
+        let (cancel, uninstall) = (say!("LumaLink.Setup.Cancel"), say!("LumaLink.Setup.Uninstall"));
+        let (cancel_id, uninstall_id) = (Id::new(("bar", 0usize, &cancel)), Id::new(("bar", 1usize, &uninstall)));
+        let unfocused = frame_tab(&mut app, &ctx, false);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        frame_tab(&mut app, &ctx, true);
+        frame_tab(&mut app, &ctx, false);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(cancel_id), "the first Tab");
+        frame_tab(&mut app, &ctx, true);
+        let focused = frame_tab(&mut app, &ctx, false);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_id), "the second Tab");
+        assert!(focused >= unfocused + 4, "no ring around the focused Uninstall: {focused} shapes, {unfocused} with nothing focused");
+        assert!(matches!(app.page, Page::ConfirmRemove(..)), "Tab chooses nothing");
+    }
+
+    /// Closing the window while it installs or removes would leave LumaLink half written: the close is refused until
+    /// the job ends. On any other page it closes.
+    #[test]
+    fn the_window_stays_open_while_it_installs_or_removes() {
+        let ctx = egui::Context::default();
+        look::setup(&ctx);
+        let mut app = App::new(Choices::last());
+        let (_sender, done) = channel();
+        app.page = Page::Working { title: String::new(), meter: Arc::new(Meter::default()), done, removing: false };
+        let said = frame(&mut app, &ctx, true, true);
+        assert!(said.contains(&egui::ViewportCommand::CancelClose), "{said:?}");
+        assert!(!said.contains(&egui::ViewportCommand::Close), "Esc does nothing while it works: {said:?}");
+        app.page = Page::Installed;
+        assert!(!frame(&mut app, &ctx, false, true).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    /// The uninstall question asked from the choices goes back to them on Cancel or Esc; asked by `--uninstall` (the
+    /// system's list of programs), Cancel and Esc end the Setup. Before, both ended it.
+    #[test]
+    fn cancel_goes_back_to_where_the_uninstall_was_asked() {
+        let ctx = egui::Context::default();
+        look::setup(&ctx);
+        let mut app = App::new(Choices::last());
+        app.page = Page::ConfirmRemove(found(), AskedFrom::Choose);
+        let said = frame(&mut app, &ctx, true, false);
+        assert!(matches!(app.page, Page::Choose) && !said.contains(&egui::ViewportCommand::Close), "{said:?}");
+        app.page = Page::ConfirmRemove(found(), AskedFrom::Choose);
+        app.cancel(&ctx);
+        assert!(matches!(app.page, Page::Choose));
+        app.page = Page::ConfirmRemove(found(), AskedFrom::Uninstall);
+        let said = frame(&mut app, &ctx, true, false);
+        assert!(said.contains(&egui::ViewportCommand::Close) && matches!(app.page, Page::ConfirmRemove(_, AskedFrom::Uninstall)), "{said:?}");
+        app.page = Page::Choose;
+        assert!(frame(&mut app, &ctx, true, false).contains(&egui::ViewportCommand::Close), "Esc on the choices ends the Setup");
     }
 
     #[test]

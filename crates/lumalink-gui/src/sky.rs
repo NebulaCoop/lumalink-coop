@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The window's colours and its pale backdrop with fine ruled lines, drawn by hand: no pictures anywhere.
 
 use eframe::egui::epaint::Mesh;
@@ -38,7 +40,7 @@ pub fn backdrop(painter: &Painter, area: Rect) {
     vertical_gradient(painter, area, BACKDROP_TOP, BACKDROP_BOTTOM);
     let mut y = area.top() + 3.0;
     while y < area.bottom() {
-        painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, Color32::from_black_alpha(5)));
+        painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0_f32, Color32::from_black_alpha(5)));
         y += 4.0;
     }
 }

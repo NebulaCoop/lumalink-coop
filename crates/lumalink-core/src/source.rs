@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A mod as published: a folder, or a `.zip`, `.7z` or `.rar` archive.
 
 use crate::say;
@@ -276,9 +278,44 @@ pub fn base_from_store(store: &Path) {
     }
 }
 
+/// The imported game (`store`) and the disc named (`base`) forgotten after a conversion that set them.
+pub fn clear_base(store: bool, base: bool) {
+    if base || store {
+        *BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if store {
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Whether `--base` named a game for this conversion.
+pub fn base_game_given() -> bool {
+    BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// The disc or extracted game `--base` names, opened once before anything is converted: a path that isn't there or
+/// isn't the game stops the conversion (MODQA-019), as any other input the person named does.
+pub fn check_base_game(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        let data = if path.join("DATA").join("files").is_dir() { path.join("DATA") } else { path.to_path_buf() };
+        if data.join("files").is_dir() {
+            return Ok(());
+        }
+        bail!(say!("LumaLink.Source.NotThisGame", path = path.display()));
+    }
+    nebula_import::ChangedGame::open(path).with_context(|| say!("LumaLink.Source.NotThisGame", path = path.display()))?;
+    Ok(())
+}
+
 /// What `--base` names, when it's a whole game.
 pub fn set_base_game(path: Option<PathBuf>) {
     *BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// The id and program (main.dol) of the disc `--base` names, when it opens as the game.
+pub fn base_program() -> Option<(String, Vec<u8>)> {
+    let base = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    nebula_import::ChangedGame::open(&base).ok().map(|game| (game.game_id, game.dol))
 }
 
 /// The player's game, file by file (lower-case path: size, XXH64): the record the import kept, or, for a game imported
@@ -301,6 +338,61 @@ pub(crate) fn original_files() -> Result<std::collections::HashMap<String, (u64,
     })?;
     files.insert("sys/main.dol".to_string(), (game.dol.len() as u64, cook::texture::xxh64(&game.dol)));
     Ok(files)
+}
+
+/// A file of a folder found by its path in any case (an extracted disc keeps the disc's case, a patch may not).
+fn find_any_case(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut at = root.to_path_buf();
+    for part in relative.split('/').filter(|p| !p.is_empty()) {
+        let exact = at.join(part);
+        at = if exact.exists() {
+            exact
+        } else {
+            fs::read_dir(&at).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(part)))?
+        };
+    }
+    at.is_file().then_some(at)
+}
+
+/// One file of the player's own game as the disc has it (a disc path, any case, with or without its leading '/'):
+/// from the disc or folder named with `--base`, else from the imported game when the file it stores is the disc's own
+/// bytes (the import's record of the disc gives the same size and XXH64; a file the import cooked is not). None when
+/// neither has it as the disc does. A patch that writes part of a file is applied to these bytes.
+pub fn original_file(path: &str) -> Result<Option<Vec<u8>>> {
+    use nebula_import::cook;
+    let wanted = path.trim_start_matches('/').to_string();
+    if let Some(base) = BASE_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if base.is_dir() {
+            let data = if base.join("DATA").join("files").is_dir() { base.join("DATA") } else { base.clone() };
+            return Ok(find_any_case(&data.join("files"), &wanted).map(fs::read).transpose()?);
+        }
+        // A disc image: its files in disc order, read until this one.
+        let mut game = nebula_import::ChangedGame::open(&base).with_context(|| say!("LumaLink.Source.NotThisGame", path = base.display()))?;
+        let mut found = None;
+        let stop = "found";
+        let read = game.visit_files(&mut |p, bytes| {
+            if p.trim_start_matches('/').eq_ignore_ascii_case(&wanted) {
+                found = Some(bytes);
+                bail!(stop);
+            }
+            Ok(())
+        });
+        match read {
+            Err(e) if found.is_none() || e.to_string() != stop => return Err(e),
+            _ => return Ok(found),
+        }
+    }
+    let Some(store) = STORE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return Ok(None);
+    };
+    let Ok(record) = original_files() else {
+        return Ok(None);
+    };
+    let Some((size, hash)) = record.get(&wanted.to_ascii_lowercase()).copied() else {
+        return Ok(None);
+    };
+    let pak = nebula_import::store_view::PakStore::open(&store).with_context(|| say!("LumaLink.CannotRead", path = store.display()))?;
+    Ok(pak.file(&wanted)?.filter(|b| b.len() as u64 == size && cook::texture::xxh64(b) == hash))
 }
 
 /// A mod that's a whole changed game: only the files that differ from the player's, in the folders of the disc, with its
@@ -364,6 +456,15 @@ pub fn open(input: &Path, work: &Path) -> Result<PathBuf> {
     }
     if matches!(input.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("xdelta" | "vcdiff" | "bps" | "ips" | "ppf")) {
         bail!(say!("LumaLink.Source.DiscPatch", path = input.display()));
+    }
+    // A code list on its own (a .gct, or Dolphin's game settings file): read as a folder that holds only it.
+    let name = input.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if name.ends_with(".gct") || (name.starts_with("rmg") && name.ends_with(".ini")) {
+        let into = work.join("code-list");
+        fs::create_dir_all(&into).with_context(|| say!("LumaLink.CannotMake", path = into.display()))?;
+        let file = into.join(input.file_name().unwrap_or_default());
+        fs::copy(input, &file).with_context(|| say!("LumaLink.CannotMake", path = file.display()))?;
+        return Ok(into);
     }
     if !is_archive(input) {
         bail!(say!("LumaLink.Source.NotAMod", path = input.display()));
@@ -543,6 +644,20 @@ mod tests {
     }
 
     /// An extracted game folder: boot header with `id`, a program, and a file table of `files` (each in its folder).
+    #[test]
+    fn a_code_list_on_its_own_is_a_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gct, ini, other) = (dir.path().join("RMGE01.gct"), dir.path().join("RMGE01.ini"), dir.path().join("notes.txt"));
+        for f in [&gct, &ini, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let opened = super::open(&gct, &dir.path().join("w1")).unwrap();
+        assert!(opened.join("RMGE01.gct").is_file());
+        assert!(super::open(&ini, &dir.path().join("w2")).unwrap().join("RMGE01.ini").is_file());
+        // Any other single file is still not a mod.
+        assert!(super::open(&other, &dir.path().join("w3")).is_err());
+    }
+
     fn game_folder(root: &std::path::Path, id: &str, dol: &[u8], files: &[(&str, &str, &[u8])]) {
         use std::fs;
         let sys = root.join("sys");

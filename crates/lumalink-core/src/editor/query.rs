@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The editor's questions about a mod already read ([`Analysis`]): what a name is (hover), where it is made (go to
 //! definition), where it is used (references, rename), the call being written (signature help), a module's outline and
 //! the names a search finds (workspace symbols). Every answer comes from the checker's reading, the scopes it made, the
@@ -233,9 +235,12 @@ impl Analysis {
                 out.push(def);
             }
         }
+        // The occurrences are one at each place (Analysis::new), so only the definition can be found twice: each place
+        // is held to it alone, not to every place before it (N-4063: 20,000 uses of a name made 200 million compares).
+        let def = out.first().cloned();
         for o in self.occurrences.iter().filter(|o| &o.target == target) {
             let place = Place { file: self.modules[o.module].file.clone(), at: o.at, end: Pos { line: o.at.line, col: o.at.col + o.len } };
-            if !out.contains(&place) {
+            if def.as_ref() != Some(&place) {
                 out.push(place);
             }
         }
@@ -267,12 +272,12 @@ impl Analysis {
     /// What an editor shows over the name at `at` in module `m`.
     pub fn hover(&self, m: usize, at: Pos, game: &GameView) -> Option<Hover> {
         let target = self.at(m, at)?;
-        let ty = self.occurrence(m, at).and_then(|o| o.expr).and_then(|id| self.checked.exprs.get(&(m, id))).map(|t| self.ty_text(t, game)).filter(|t| !t.is_empty());
+        let ty = self.occurrence(m, at).and_then(|o| o.expr).and_then(|id| self.checked.exprs.get(&(m, id))).map(|t| self.ty_text(t)).filter(|t| !t.is_empty());
         let mut h = Hover::default();
         match &target {
             Target::R(Resolved::Local(id)) => {
                 let l = self.checked.locals.get(*id as usize)?;
-                h.code = format!("{} {}: {}", if l.var { "var" } else { "let" }, l.name, self.ty_text(&l.ty, game));
+                h.code = format!("{} {}: {}", if l.var { "var" } else { "let" }, l.name, self.ty_text(&l.ty));
                 return Some(h);
             }
             Target::R(Resolved::Item(item)) => {
@@ -377,6 +382,11 @@ impl Analysis {
             Target::R(Resolved::ServiceField { service, record, field }) => h.code = format!("svc.{service}.{record}.{field}"),
             Target::R(Resolved::StreamCase { service, kind, number }) => h.code = format!("svc.{service}.Event.{kind} = {number}"),
             Target::R(Resolved::ServiceGiven(s)) => h.code = format!("use optional svc.{s}"),
+            Target::R(Resolved::Holds { set }) => h.code = format!("holds(\"{set}\")"),
+            Target::R(Resolved::Can { name, signatures }) => {
+                h.code = signatures.iter().map(|s| format!("can({name}{})", s.find('(').map_or("", |k| &s[k..]))).collect::<Vec<_>>().join("
+");
+            }
         }
         if let Some(ty) = ty {
             h.code.push_str(&format!("\n: {ty}"));
@@ -430,7 +440,7 @@ impl Analysis {
                 let name = item_name(it).map(|n| n.name.clone()).unwrap_or_default();
                 let ty = match &b.ty {
                     Some(t) => format!(": {}", check::type_text(t)),
-                    None => self.checked.types.get(&(item, String::new())).map(|t| format!(": {}", self.ty_text(t, &GameView::default()))).unwrap_or_default(),
+                    None => self.checked.types.get(&(item, String::new())).map(|t| format!(": {}", self.ty_text(t))).unwrap_or_default(),
                 };
                 format!("{public}{} {name}{ty}  // {module}", if b.var { "var" } else { "let" })
             }
@@ -466,8 +476,8 @@ impl Analysis {
     }
 
     /// A checker type as a script writes it.
-    pub fn ty_text(&self, t: &Ty, game: &GameView) -> String {
-        let inner = |t: &Ty| self.ty_text(t, game);
+    pub fn ty_text(&self, t: &Ty) -> String {
+        let inner = |t: &Ty| self.ty_text(t);
         match t {
             Ty::Bool => "bool".into(),
             Ty::Int(s) | Ty::Float(s) => format!("{s:?}").to_lowercase(),
@@ -504,6 +514,7 @@ impl Analysis {
         let Some(parsed) = self.parsed.get(m) else { return Vec::new() };
         let text = &self.modules[m].text;
         let lines: Vec<&str> = text.split('\n').collect();
+        let index = Lines::new(text);
         let last = Pos { line: lines.len() as u32, col: lines.last().map_or(1, |l| l.chars().count() as u32 + 1) };
         // An item reaches to the last line before the next item that is not blank or a comment above it.
         let ends: Vec<Pos> = (0..parsed.items.len())
@@ -555,7 +566,7 @@ impl Analysis {
                                 start: h.at,
                                 end: h.body.end,
                                 name_at: h.target.at,
-                                name_len: name_len(text, h.target.at),
+                                name_len: index.name_len(h.target.at),
                                 children: Vec::new(),
                             }),
                         })
@@ -578,7 +589,7 @@ impl Analysis {
                     None => continue,
                 },
             };
-            let len = name_len(text, name_at);
+            let len = index.name_len(name_at);
             let mut end = ends[i];
             // A child that reaches past the computed end (a function's body) widens it.
             for c in &children {
@@ -641,7 +652,8 @@ impl Analysis {
     pub(super) fn named_places(module: &ast::Module, m: usize, text: &str, checked: &Checked, game: &Game) -> Vec<Occurrence> {
         let mut out = Vec::new();
         let scope = checked.scopes.get(m);
-        let mut push = |at: Pos, target: Target| out.push(Occurrence { module: m, at, len: name_len(text, at), target, expr: None });
+        let lines = Lines::new(text);
+        let mut push = |at: Pos, target: Target| out.push(Occurrence { module: m, at, len: lines.name_len(at), target, expr: None });
         let mut types: Vec<&ast::Type> = Vec::new();
         collect_types_module(module, &mut types);
         for t in types {
@@ -706,7 +718,7 @@ fn type_places(t: &ast::Type, m: usize, scope: Option<&check::Scope>, checked: &
             args.iter().for_each(|x| type_places(x, m, scope, checked, game, push));
             let is_game = |name: &str| game.types.as_ref().is_some_and(|t| t.records.contains_key(name) || t.enums.contains_key(name) || t.aliases.contains_key(name));
             let joined = parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join("::");
-            if *quoted || seps.iter().any(|s| *s == ast::Sep::Colons) {
+            if *quoted || seps.contains(&ast::Sep::Colons) {
                 if let Some(first) = parts.first() {
                     if is_game(&joined) {
                         push(first.at, Target::GameType(joined));
@@ -835,11 +847,15 @@ fn inner_at(item: &Item, inner: Inner) -> Option<Pos> {
 /// The comment lines right above line `line` (from 1) of `text`, without their `//`; else the comment that ends that
 /// line.
 pub fn doc_at(text: &str, line: u32) -> String {
-    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    doc_in(&Lines::new(text), line)
+}
+
+/// [`doc_at`] from a text's lines found once: in step with the comment, not the text (N-4067).
+pub fn doc_in(lines: &Lines, line: u32) -> String {
     let mut above = Vec::new();
-    let mut i = line as usize;
+    let mut i = line;
     while i >= 2 {
-        let l = lines.get(i - 2).map(|l| l.trim_start()).unwrap_or("");
+        let l = lines.line(i - 1).trim_start();
         let Some(rest) = l.strip_prefix("//") else { break };
         above.push(rest.trim_start_matches('/').strip_prefix(' ').unwrap_or(rest.trim_start_matches('/')).to_string());
         i -= 1;
@@ -848,7 +864,10 @@ pub fn doc_at(text: &str, line: u32) -> String {
         above.reverse();
         return above.join("\n");
     }
-    lines.get(line as usize - 1).and_then(|l| trailing_comment(l)).unwrap_or_default()
+    if line == 0 {
+        return String::new();
+    }
+    trailing_comment(lines.line(line)).unwrap_or_default()
 }
 
 /// The `//` comment that ends a line of code, outside strings and backquotes.
@@ -908,7 +927,7 @@ pub(super) fn game_ty_text(g: &GameTy) -> String {
         GameTy::Scalar(s) => format!("{s:?}").to_lowercase(),
         GameTy::Value(v) => format!("{v:?}").to_lowercase(),
         GameTy::Enum(e) => e.clone(),
-        GameTy::Text => "text".into(),
+        GameTy::Text | GameTy::Runs => "text".into(),
         GameTy::Struct(r) => r.clone(),
         GameTy::View { record, konst } => format!("{}{record}", if *konst { "const " } else { "" }),
         GameTy::Place { of, konst } => format!("{}place<{}>", if *konst { "const " } else { "" }, game_ty_text(of)),
@@ -921,6 +940,12 @@ pub(super) fn game_ty_text(g: &GameTy) -> String {
 }
 
 fn on_text(e: &ast::OnEvent) -> String {
+    match e {
+        ast::OnEvent::StageReady => return "stage ready".into(),
+        ast::OnEvent::StageEnded => return "stage ended".into(),
+        ast::OnEvent::PlayerReady => return "player ready".into(),
+        _ => {}
+    }
     let full = format!("{e:?}");
     let word: String = full.chars().take_while(|c| c.is_alphanumeric()).collect();
     word.to_lowercase()

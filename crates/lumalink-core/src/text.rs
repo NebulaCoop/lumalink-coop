@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! LumaLink's own lines in the game's 14 languages, compiled from `text/LumaLinkText.tsv` by build.rs. The language
 //! is chosen once, before any work ([`set_language`]); every line LumaLink says and every refusal it gives is made in
 //! it with [`say!`](crate::say). The validator's findings come in the same 14 from its own table.
@@ -129,9 +131,15 @@ mod tests {
     fn every_id_has_a_row_and_every_row_is_said() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut said = BTreeSet::new();
-        for dir in [root.join("lumalink-core/src"), root.join("lumalink/src"), root.join("lumalink-gui/src"), root.join("lumalink-setup/src")] {
+        // Every source file, in the crates' folders and the folders under them.
+        let mut dirs = vec![root.join("lumalink-core/src"), root.join("lumalink/src"), root.join("lumalink-gui/src"), root.join("lumalink-setup/src")];
+        while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
                 let code = path.extension().is_some_and(|e| e == "rs");
                 if !code || path.ends_with("text.rs") {
                     continue;
@@ -187,6 +195,16 @@ mod tests {
             ("KrKorean", "KrKorean"),
         ] {
             assert_eq!(language_for(code), language, "{code}");
+        }
+    }
+
+    #[test]
+    fn help_lines_have_no_braces() {
+        // A help line is said with no values, and a '{' starts a value's name: the line would show as its row id.
+        for (id, texts) in TEXT.iter().filter(|(id, _)| id.starts_with("LumaLink.Help.")) {
+            for (i, text) in texts.iter().enumerate() {
+                assert!(!text.contains('{'), "{id} ({}): {text}", luma_validate::LANGUAGES[i]);
+            }
         }
     }
 

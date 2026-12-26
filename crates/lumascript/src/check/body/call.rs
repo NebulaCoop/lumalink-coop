@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Calls: the mod's functions and its structs' and classes' (5.1, 5.2), enum cases, values of function
 //! type (5.4), the standard names (16a), the builtin methods (language.md 6.2, 11.1), the game's
 //! functions with their overloads (7.2, revision 3) and `start` (11.1).
@@ -9,13 +11,14 @@ use crate::check::{ItemRef, ModRef, ModTarget, Name, Ty};
 use crate::diag::{code, Arg, Diagnostic};
 use crate::game::{FnTy, GameTy, NotCrossing, Scalar, SigNotCrossing, TableLeaf, TablePart, Value};
 use luma_validate::names::FunctionKind as FnKind;
+use std::collections::HashMap;
 
 /// The names every module has without `use` (16a), besides the type names.
 pub(crate) const STD_NAMES: &[&str] = &[
     "min", "max", "abs", "clamp", "lerp", "sqrt", "sin", "cos", "atan2", "dot", "cross", "length", "normal", "hash32", "same", "low_bits", "vec2", "vec3", "vec4",
     "quat", "color", "json", "is_state", "keep", "kept", "caller", "model_named", "effect_named", "sound_named", "layout_named", "font_named",
     "movie_named", "make", "mat34", "alias_class", "placement_of", "placed_at", "make_gravity", "set_number", "set_table", "table",
-    "as_class",
+    "as_class", "can", "holds",
 ];
 
 const INT: Ty = Ty::Int(Scalar::I32);
@@ -68,7 +71,6 @@ fn list(t: Ty) -> Ty {
     Ty::List(Box::new(t))
 }
 
-/// The builtin method `name` of a value of type `t` (language.md 6.2, 11.1).
 /// Every name [`builtin`] knows, of any type (a test reads `builtin`'s arms against it).
 const METHOD_NAMES: &[&str] = &[
     "len", "push", "pop", "insert", "remove", "get", "contains", "indexed", "first", "last", "sort", "map", "filter", "any", "all", "sum",
@@ -87,6 +89,7 @@ pub(crate) fn builtins_of(t: &Ty) -> Vec<(&'static str, Vec<(String, Ty)>, Ty, b
         .collect()
 }
 
+/// The builtin method `name` of a value of type `t` (language.md 6.2, 11.1).
 fn builtin(t: &Ty, name: &str) -> Option<Builtin> {
     let b = |name: &'static str, params: Vec<P>, ret: Ty| Builtin { name, params, ret, mutates: false, closure: None, needs: None };
     let m = |name: &'static str, params: Vec<P>, ret: Ty| Builtin { name, params, ret, mutates: true, closure: None, needs: None };
@@ -223,8 +226,6 @@ pub(super) fn method_known(t: &Ty, name: &str) -> bool {
     builtin(t, name).is_some()
 }
 
-/// A game parameter as a script passes it: the type an argument has, whether it is a `var` argument
-/// (a pointer or reference to a number, vector or enum the game writes), whether `none` may be passed.
 /// A game type without its `?`.
 fn unopt(g: &GameTy) -> &GameTy {
     match g {
@@ -242,7 +243,7 @@ fn strip_parens(e: &Expr) -> &Expr {
 }
 
 /// A text literal with nothing interpolated: its text.
-fn literal_text(e: &Expr) -> Option<String> {
+pub(super) fn literal_text(e: &Expr) -> Option<String> {
     match &strip_parens(e).kind {
         ExprKind::Str(l) if !l.interpolates() => Some(l.parts.iter().map(|p| if let ast::StrPart::Text(t) = p { t.as_str() } else { "" }).collect()),
         _ => None,
@@ -258,6 +259,21 @@ pub(crate) fn const_ref_param(row: &str, ci: usize) -> bool {
     )
 }
 
+/// Whether a parameter marked nullable takes a script `T?` as it is (none as null): a text, or a place the game reads
+/// (`T *` marked in). A place the game writes is a `var` argument; a `kept` or `void *` one takes `none` only.
+pub(super) fn none_crosses(g: &GameTy) -> bool {
+    match g {
+        GameTy::Opt(inner) => match &**inner {
+            GameTy::Text => true,
+            GameTy::Place { of, konst: true } => matches!(&**of, GameTy::Scalar(_) | GameTy::Value(_) | GameTy::Enum(_)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A game parameter as a script passes it: the type an argument has, whether it is a `var` argument
+/// (a pointer or reference to a number, vector or enum the game writes), whether `none` may be passed.
 pub(super) fn game_param(g: &GameTy) -> (Ty, bool, bool) {
     match g {
         GameTy::Opt(inner) => {
@@ -406,6 +422,7 @@ impl<'w, 'a> Walk<'w, 'a> {
             self.say(d);
         }
         let mut k = 0;
+        let mut by_name: Option<HashMap<&str, usize>> = None;
         for a in args {
             match &a.name {
                 None => {
@@ -416,7 +433,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                     }
                     k += 1;
                 }
-                Some(n) => match ps.iter().position(|p| p.name.as_deref() == Some(n.name.as_str())) {
+                Some(n) => match by_name.get_or_insert_with(|| param_places(ps)).get(n.name.as_str()).copied() {
                     Some(i) if slots[i].is_some() => {
                         self.say(Diagnostic::new(code::ARG_TWICE, n.at).with("name", Arg::Text(n.name.clone())));
                         self.expr(&a.value, Want::Ty(&Ty::Error));
@@ -503,8 +520,37 @@ impl<'w, 'a> Walk<'w, 'a> {
         };
         self.res.insert(e.id, Resolved::Item(item));
         self.res.insert(callee.id, Resolved::Item(item));
+        if let ast::ItemKind::Fn(f) = &self.item_of(item).kind {
+            self.mod_needs(e.at, (item, String::new()), f.name.name.clone());
+        }
+        self.library_permission(callee, item, &name);
         self.args_against(&name, &ps, args, e.at);
         r
+    }
+
+    /// A library's function that needs a permission the mod does not ask for: noted as a call to the service that
+    /// needs it would be (S0164, MODQA-047), when the game's services define that permission.
+    fn library_permission(&mut self, callee: &'a Expr, item: ItemRef, name: &str) {
+        let (crate::check::Owner::Library(l), Some(asked)) = (item.owner, self.c.facts.permissions) else {
+            return;
+        };
+        let library = &self.c.libraries[l];
+        let module = &library.modules[item.module].path;
+        let Some(p) = library.permissions.iter().find(|p| p.module == *module && p.name == name) else {
+            return;
+        };
+        if asked.contains(&p.permission) {
+            return;
+        }
+        let services = &self.game().services.faces;
+        let defined = services.values().any(|f| f.permission.as_ref() == Some(&p.permission) || f.functions.iter().any(|g| g.permission.as_ref().is_some_and(|(q, _)| *q == p.permission)));
+        if !defined {
+            return;
+        }
+        let when = if p.outside_dev { "Script.Why.PermissionOutsideDev" } else { "Script.Why.PermissionAlways" };
+        let call = format!("{}.{}.{name}", library.id, module.replace('/', "."));
+        let d = Diagnostic::new(code::PERMISSION_NOT_ASKED, callee.at).with("call", Arg::Text(call)).with("permission", Arg::Text(p.permission.clone())).with("when", Arg::Phrase(when));
+        self.say(d);
     }
 
     /// A function of the class or game record the body is in, called without `self.` (its `self` is this body's).
@@ -535,14 +581,7 @@ impl<'w, 'a> Walk<'w, 'a> {
 
     fn has_own_field_named(&self, class: ItemRef, name: &str) -> bool {
         let ast::ItemKind::Class(cd) = &self.item_of(class).kind else { return false };
-        cd.members.iter().any(|m| match m {
-            ast::ClassMember::Binding(b) => {
-                let mut idents = Vec::new();
-                crate::check::pattern_names(&b.pattern, &mut idents);
-                idents.iter().any(|i| i.name == name)
-            }
-            _ => false,
-        })
+        self.members_of(class).members.of(name).iter().any(|&i| matches!(cd.members[i], ast::ClassMember::Binding(_)))
     }
 
     /// A function of the mod's class `class` by name, called on `base` (None: this body's `self`); None when the
@@ -551,8 +590,8 @@ impl<'w, 'a> Walk<'w, 'a> {
     /// override included (docs/modding/language/objects.md).
     fn class_method(&mut self, e: &'a Expr, class: ItemRef, name: &'a ast::Ident, args: &'a [ast::Arg], base: Option<&'a Expr>) -> Option<Ty> {
         let ast::ItemKind::Class(cd) = &self.item_of(class).kind else { return None };
-        let f = cd.members.iter().find_map(|m| match m {
-            ast::ClassMember::Fn(f) if f.name.name == name.name => Some(f),
+        let f = self.members_of(class).members.of(&name.name).iter().find_map(|&i| match &cd.members[i] {
+            ast::ClassMember::Fn(f) => Some(f),
             _ => None,
         })?;
         Some(self.member_fn(e, class, f, name, args, base))
@@ -569,13 +608,15 @@ impl<'w, 'a> Walk<'w, 'a> {
         };
         if self_param.var {
             if let Some(b) = base {
-                if let Err(why) = self.place(b) {
+                // `self` of a `var self` function is a place too: its own `var self` functions may be called on it.
+                if let Err(why) = self.value_place(b) {
                     self.say(Diagnostic::new(code::NOT_A_PLACE, b.at).with("why", Arg::Phrase(why)));
                 }
             }
         }
         let (ps, r) = self.fn_params(owner, &key, &f.params, f.ret.is_some());
         self.res.insert(e.id, Resolved::Member { owner, name: f.name.name.clone() });
+        self.mod_needs(e.at, (owner, key), shown.clone());
         self.args_against(&shown, &ps, args, e.at);
         r
     }
@@ -597,8 +638,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 NameKind::Module(ModTarget::Service(service)) => {
                     // An optional service may not be given: a call needs a test before it (`if x != none`, `guard`).
                     if self.optional_service(&b.name).is_some() && !self.is_given(&b.name) {
-                        let found = format!("optional svc.{service}");
-                        self.say(Diagnostic::new(code::MAY_BE_NONE, base.at).with("found", Arg::Text(found)));
+                        self.say(Diagnostic::new(code::OPTIONAL_SVC_UNTESTED, base.at).with("found", Arg::Text(service.to_string())).with("alias", Arg::Text(b.name.clone())));
                         // Said once: the calls after it in this scope are not said again.
                         self.given.push(b.name.clone());
                     }
@@ -695,7 +735,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         let type_name = self.c.item_name(item);
         match &self.item_of(item).kind {
             ast::ItemKind::Enum(decl) => {
-                let Some(case) = decl.cases.iter().find(|c| c.name.name == name.name) else {
+                let Some(case) = self.members_of(item).cases.first(&name.name).map(|k| &decl.cases[k]) else {
                     self.say(Diagnostic::new(code::NO_MEMBER, name.at).with("name", Arg::Text(name.name.clone())).with("found", Arg::Text(type_name)));
                     self.args_any(args);
                     return Ty::Error;
@@ -713,15 +753,37 @@ impl<'w, 'a> Walk<'w, 'a> {
                 self.args_against(&shown, &ps, args, e.at);
                 Ty::Enum(item)
             }
-            ast::ItemKind::Struct(s) => match s.fns.iter().find(|f| f.name.name == name.name) {
+            ast::ItemKind::Struct(s) => match self.members_of(item).fns.first(&name.name).map(|i| &s.fns[i]) {
                 Some(f) if !f.params.iter().any(|p| p.is_self) => {
                     let key = format!(".{}", f.name.name);
                     let (ps, r) = self.fn_params(item, &key, &f.params, f.ret.is_some());
                     self.res.insert(e.id, Resolved::Member { owner: item, name: f.name.name.clone() });
-                    self.args_against(&format!("{type_name}.{}", f.name.name), &ps, args, e.at);
+                    let shown = format!("{type_name}.{}", f.name.name);
+                    self.mod_needs(e.at, (item, key), shown.clone());
+                    self.args_against(&shown, &ps, args, e.at);
                     r
                 }
                 _ => {
+                    self.say(Diagnostic::new(code::NO_MEMBER, name.at).with("name", Arg::Text(name.name.clone())).with("found", Arg::Text(type_name)));
+                    self.args_any(args);
+                    Ty::Error
+                }
+            },
+            // A class's own function with no `self`: `W.f(...)`.
+            ast::ItemKind::Class(cd) => match cd.members.iter().find_map(|m| match m {
+                ast::ClassMember::Fn(f) if f.name.name == name.name && !f.params.iter().any(|p| p.is_self) => Some(f),
+                _ => None,
+            }) {
+                Some(f) => {
+                    let key = format!(".{}", f.name.name);
+                    let (ps, r) = self.fn_params(item, &key, &f.params, f.ret.is_some());
+                    self.res.insert(e.id, Resolved::Member { owner: item, name: f.name.name.clone() });
+                    let shown = format!("{type_name}.{}", f.name.name);
+                    self.mod_needs(e.at, (item, key), shown.clone());
+                    self.args_against(&shown, &ps, args, e.at);
+                    r
+                }
+                None => {
                     self.say(Diagnostic::new(code::NO_MEMBER, name.at).with("name", Arg::Text(name.name.clone())).with("found", Arg::Text(type_name)));
                     self.args_any(args);
                     Ty::Error
@@ -742,7 +804,7 @@ impl<'w, 'a> Walk<'w, 'a> {
             Ty::Struct(item) => {
                 let item = *item;
                 if let ast::ItemKind::Struct(s) = &self.item_of(item).kind {
-                    if let Some(f) = s.fns.iter().find(|f| f.name.name == name.name) {
+                    if let Some(f) = self.members_of(item).fns.first(&name.name).map(|i| &s.fns[i]) {
                         return self.member_fn(e, item, f, name, args, Some(base));
                     }
                 }
@@ -796,7 +858,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         self.res.insert(e.id, Resolved::Method(b.name));
         let shown = format!("{}.{}", self.ty_text(t), b.name);
         if b.mutates {
-            if let Err(why) = self.place(base) {
+            if let Err(why) = self.value_place(base) {
                 self.say(Diagnostic::new(code::NOT_A_PLACE, base.at).with("why", Arg::Phrase(why)));
             }
         }
@@ -912,6 +974,10 @@ impl<'w, 'a> Walk<'w, 'a> {
             // Its table and field names are read at build time to lay the bytes out.
             "set_table" | "table" => return self.table_call(e, s, args),
             "as_class" => return self.as_class_call(e, targs, args),
+            // Its argument is a game function's name, not a value (part g).
+            "can" => return self.can_call(e, args),
+            // Its argument is a set's name, a plain string (part g).
+            "holds" => return self.holds_call(e, args),
             _ => {}
         }
         let counts: &[usize] = match s {
@@ -922,10 +988,14 @@ impl<'w, 'a> Walk<'w, 'a> {
             "placement_of" | "placed_at" | "make_gravity" => &[1],
             "model_named" | "effect_named" | "sound_named" | "layout_named" | "font_named" | "movie_named" => &[1],
             "abs" | "sqrt" | "sin" | "cos" | "length" | "normal" | "hash32" | "low_bits" => &[1],
-            "min" | "max" | "atan2" | "dot" | "cross" | "same" | "vec2" => &[2],
-            "clamp" | "lerp" | "vec3" | "mat34" => &[3],
-            "vec4" | "quat" => &[4],
-            "color" => &[3, 4],
+            "min" | "max" | "atan2" | "dot" | "cross" | "same" => &[2],
+            "clamp" | "lerp" => &[3],
+            // A value type with no arguments is its default (M-122): every component 0, but a quaternion's w and a
+            // colour's alpha 1 and a matrix's diagonal 1 (no turn, opaque black, the identity).
+            "vec2" => &[0, 2],
+            "vec3" | "mat34" => &[0, 3],
+            "vec4" | "quat" => &[0, 4],
+            "color" => &[0, 3, 4],
             _ => {
                 // `json` itself.
                 return self.not_callable(at, s, args);
@@ -1346,8 +1416,17 @@ impl<'w, 'a> Walk<'w, 'a> {
     /// Whether a class of the mod or of a library it uses is named `name` (the factory makes it by that name once
     /// defined; case is ignored, as the factory ignores it).
     fn class_named(&self, name: &str) -> bool {
-        let named = |m: &crate::check::Source| m.module.items.iter().any(|i| matches!(&i.kind, ast::ItemKind::Class(c) if c.name.name.eq_ignore_ascii_case(name)));
-        self.c.modules.iter().any(named) || self.c.libraries.iter().any(|l| l.modules.iter().any(named))
+        // Found once a check: a look through every item for each `make` made each cost the mod's size (N-4046).
+        let c: &crate::check::Checker<'a> = self.c;
+        let names = c.class_names.get_or_init(|| {
+            let modules = c.modules.iter().chain(c.libraries.iter().flat_map(|l| l.modules.iter()));
+            let classes = modules.flat_map(|m| m.module.items.iter()).filter_map(|i| match &i.kind {
+                ast::ItemKind::Class(cd) => Some(cd.name.name.to_ascii_lowercase()),
+                _ => None,
+            });
+            classes.collect()
+        });
+        names.contains(&name.to_ascii_lowercase())
     }
 
     /// Whether `same(a, b)` compares these: views of related records, the mod's object and its base's view,
@@ -1505,7 +1584,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         // value: a member), and said once per name.
         if let (Some((qualifier, _)), None) = (name.rsplit_once("::"), &self.game().facts) {
             let is_record = self.game().types.as_ref().is_some_and(|t| t.record(qualifier).is_some());
-            if is_record && self.c.noted.insert(name.to_string()) {
+            if is_record && self.c.quiet == 0 && self.c.noted.insert(name.to_string()) {
                 self.say(Diagnostic::new(code::NOT_DESCRIBED, at).with("found", Arg::Text(name.to_string())).with("what", Arg::Phrase("Script.What.FunctionKinds")));
             }
         }
@@ -1602,7 +1681,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 FnKind::Free | FnKind::Static => receiver = None,
                 _ => {}
             }
-        } else if self.game().facts.is_some() && self.c.noted.insert(format!("{name}{row}")) {
+        } else if self.game().facts.is_some() && self.c.quiet == 0 && self.c.noted.insert(format!("{name}{row}")) {
             // A row the facts file lacks (gen_types.py stops on one: a file from another build).
             self.say(Diagnostic::new(code::NOT_DESCRIBED, at).with("found", Arg::Text(format!("{name}{row}"))).with("what", Arg::Phrase("Script.What.FunctionKinds")));
         }
@@ -1628,6 +1707,12 @@ impl<'w, 'a> Walk<'w, 'a> {
                 Ty::IntLit | Ty::FloatLit | Ty::Open => {
                     self.expr(&a.value, Want::Ty(&want));
                 }
+                // A `T?` where the function facts mark the parameter nullable (a text or a marked place): none goes
+                // as null, a value as itself (M-118). A `var` argument is the game's place to write.
+                Ty::Opt(inner) if f.nulls.contains(&f.c_index(i)) && none_crosses(p) && !a.var => {
+                    let inner = (**inner).clone();
+                    self.check_fit(a.value.at, inner, &want);
+                }
                 // the script's copy of a record may go to a `const T &` of the same record
                 // (C++ binds it for the call; through const the game cannot change the script's value). A `T &`, a
                 // pointer, or a base class of the copy still takes the game's object only (COPY_NOT_VIEW).
@@ -1649,6 +1734,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 }
             }
         }
+        self.game_needs(at, name, row);
         self.res.insert(e.id, Resolved::GameFn { name: name.to_string(), signature: row.to_string() });
         self.game_result(e, &f.result)
     }
@@ -1767,6 +1853,17 @@ impl<'w, 'a> Walk<'w, 'a> {
         };
         matches!(self.item_of(item).kind, ast::ItemKind::Task { .. }).then_some(item)
     }
+}
+
+/// Each named parameter's place, the first of a name kept (as a scan from the start found it).
+fn param_places(ps: &[P]) -> HashMap<&str, usize> {
+    let mut places = HashMap::new();
+    for (i, p) in ps.iter().enumerate() {
+        if let Some(n) = p.name.as_deref() {
+            places.entry(n).or_insert(i);
+        }
+    }
+    places
 }
 
 #[cfg(test)]
