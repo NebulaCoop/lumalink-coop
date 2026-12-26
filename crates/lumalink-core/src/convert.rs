@@ -634,6 +634,11 @@ fn manifest_text(fields: &[(&str, Value)]) -> String {
 
 /// Writes the mod at `input` as a new mod folder `folder` in the one form.
 pub fn convert(input: &Path, folder: &Path, store: Option<&GameStore>, given: &Given) -> Result<Converted> {
+    // The work folder for partial patches and the player's own game are set for the whole process (plan::set_work,
+    // source::set_base_game), so two conversions at once, such as tests run side by side, would take each other's: one
+    // at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if folder.exists() {
         bail!(say!("LumaLink.AlreadyThere", path = folder.display()));
     }
