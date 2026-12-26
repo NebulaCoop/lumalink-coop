@@ -1,11 +1,15 @@
-//! One mod built by `lumalink build` for all nine platforms of luma-format 6, packed, and each library in
-//! the .luma read as its platform's loader will read it (check_luma_platforms.py: form,
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
+//! One mod built by `lumalink build` for the seven platforms the game runs on, then all nine of luma-format 6,
+//! packed, and each library in the .luma read as its platform's loader will read it (check_luma_platforms.py: form,
 //! luma_mod exported, no import from the system, no executable stack, constructors out of .init_array, 16 KiB pages on
 //! Android, the Mach-O platform and its signature). Built twice: the same bytes.
 //!
-//! Needs LLVM 22.1.6 (LUMA_CLANG, else `build::default_clang`), the SDK (LUMA_SDK: luma.h and luma_ctors.ld) and
-//! Python; the checker is LUMA_PLATFORM_CHECK (the path of check_luma_platforms.py). Without LUMA_SDK or
-//! LUMA_PLATFORM_CHECK the test says which is missing and checks nothing.
+//! Needs LLVM 22.1.6 (LUMA_CLANG, else `build::default_clang`), the SDK (LUMA_SDK: luma.h and luma_ctors.ld, else
+//! `nebula/native/include` beside this workspace), Python, and the checker (LUMA_PLATFORM_CHECK, else
+//! `nebula/tools/lumacore/check_luma_platforms.py` beside this workspace). It runs in every `cargo test`: with all of
+//! them found it builds; without, it says which is missing and checks nothing; with LUMA_SDK given (the gate gives it)
+//! anything missing fails it, so a run asked to build never passes by building nothing (N-2004, N-4062).
 
 use lumalink_core::{build, luma_file};
 use lumascript::game::Game;
@@ -30,18 +34,44 @@ fn libraries(folder: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-#[test]
-#[ignore = "needs LLVM 22.1.6, the SDK (LUMA_SDK) and Python"]
-fn one_mod_builds_for_all_nine_and_each_library_reads_as_its_loader_will() {
-    let Some(sdk) = std::env::var_os("LUMA_SDK").map(PathBuf::from) else {
-        eprintln!("skipped: LUMA_SDK is not set (the folder with luma.h and luma_ctors.ld)");
-        return;
-    };
-    let Some(check) = std::env::var_os("LUMA_PLATFORM_CHECK").map(PathBuf::from) else {
-        eprintln!("skipped: LUMA_PLATFORM_CHECK is not set (the path of check_luma_platforms.py)");
-        return;
-    };
+/// The Nebula tree beside this workspace (Cargo.toml's `nebula/`).
+fn beside(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../nebula").join(rel)
+}
+
+/// What the test builds with: (SDK, checker, clang), or why it cannot. The reason is a failure when LUMA_SDK is given
+/// (the run asked to build), and said and skipped when not.
+fn tools() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let sdk = std::env::var_os("LUMA_SDK").map(PathBuf::from).unwrap_or_else(|| beside("native/include"));
+    if !sdk.join("luma.h").is_file() || !sdk.join("luma_ctors.ld").is_file() {
+        return Err(format!("no SDK at {} (luma.h and luma_ctors.ld; LUMA_SDK)", sdk.display()));
+    }
+    let check = std::env::var_os("LUMA_PLATFORM_CHECK").map(PathBuf::from).unwrap_or_else(|| beside("tools/lumacore/check_luma_platforms.py"));
+    if !check.is_file() {
+        return Err(format!("no checker at {} (LUMA_PLATFORM_CHECK)", check.display()));
+    }
     let clang = std::env::var_os("LUMA_CLANG").map(PathBuf::from).unwrap_or_else(build::default_clang);
+    let found = build::clang_version(&clang).ok();
+    if found.as_deref() != Some(build::LLVM) {
+        return Err(format!("no LLVM {} at {} (found {:?}; LUMA_CLANG)", build::LLVM, clang.display(), found));
+    }
+    match std::process::Command::new("python").arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        _ => return Err("no Python on the PATH".into()),
+    }
+    Ok((sdk, check, clang))
+}
+
+#[test]
+fn one_mod_builds_for_all_nine_and_each_library_reads_as_its_loader_will() {
+    let (sdk, check, clang) = match tools() {
+        Ok(t) => t,
+        Err(why) => {
+            assert!(std::env::var_os("LUMA_SDK").is_none(), "LUMA_SDK is given, so this test must build: {why}");
+            eprintln!("skipped: {why}");
+            return;
+        }
+    };
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("nine");
     std::fs::create_dir_all(folder.join("source")).unwrap();
@@ -49,13 +79,21 @@ fn one_mod_builds_for_all_nine_and_each_library_reads_as_its_loader_will() {
     std::fs::write(folder.join("source/main.lum"), SCRIPT).unwrap();
     let game = Game::default();
 
+    // None named: the seven the game runs on (M-006).
     let built = build::build(&folder, &game, &sdk, &clang, &dir.path().join("work1"), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     let platforms: Vec<&str> = built.libraries.iter().map(|(p, _, _)| *p).collect();
-    assert_eq!(platforms, luma_validate::PLATFORMS);
-    assert_eq!(built.recorded, luma_validate::PLATFORMS, "each platform recorded in luma.json once");
+    let seven: Vec<&str> = luma_validate::PLATFORMS.iter().copied().filter(|p| *p != "windows-arm64" && *p != "ios-arm64").collect();
+    assert_eq!(platforms, seven);
+    assert_eq!(built.recorded, seven, "each platform recorded in luma.json once");
+    // Windows on ARM and iOS named: built and recorded, and from then on built with the rest.
+    let named = ["windows-arm64".to_string(), "ios-arm64".to_string()];
+    let two = build::build(&folder, &game, &sdk, &clang, &dir.path().join("work5"), &named).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(two.recorded, ["windows-arm64", "ios-arm64"]);
     let first = libraries(&folder);
-    // The same sources, another work folder: the same bytes (docs/modding/language/compiled-form.md, section 1.2), and nothing more to record.
+    // The same sources, another work folder: all nine the mod lists, the same bytes (docs/modding/language/compiled-form.md,
+    // section 1.2), and nothing more to record.
     let again = build::build(&folder, &game, &sdk, &clang, &dir.path().join("work2"), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(again.libraries.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), luma_validate::PLATFORMS);
     assert!(again.recorded.is_empty());
     for ((platform, a), (_, b)) in first.iter().zip(libraries(&folder)) {
         assert!(*a == b, "{platform}: a second build gives other bytes");

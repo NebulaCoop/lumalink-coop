@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The checker's part (f): services in a body (docs/modding/language/language.md), against faces read from the SDK headers copied in
 //! tests/data/svc.
 
@@ -51,6 +53,7 @@ fn said_with(text: &str, described: bool) -> Said {
             let args = d.args.iter().map(|(n, a)| (*n, match a {
                 Arg::Text(t) => t.clone(),
                 Arg::Phrase(p) => format!("P:{p}"),
+                Arg::Phrased(p, v) => format!("P:{p}{v:?}"),
             })).collect();
             (d.code, d.at.line, args)
         })

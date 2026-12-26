@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The window's update banner. An installed LumaLink looks for a newer release when the window opens (at most once an
 //! hour, on a thread of its own; `lumalink_core::update`), and the settings menu checks when asked. A newer release
 //! shows a banner along the top: Update (the signed Setup is downloaded and checked, and installs once the window
@@ -90,7 +92,8 @@ impl Update {
                 Ok(Ok(None)) => Some(if *asked { Update::UpToDate } else { Update::Quiet }),
                 Ok(Err(why)) => Some(if *asked { Update::Failed { release: None, why } } else { Update::Quiet }),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Update::Quiet),
+                // The check's thread ended with no answer (a LumaLink fault): said when asked for, as an answer is.
+                Err(TryRecvError::Disconnected) => Some(if *asked { Update::Failed { release: None, why: say!("LumaLink.Window.Crashed") } } else { Update::Quiet }),
             },
             Update::Downloading { release, done, cancel, .. } => match done.try_recv() {
                 Ok(Ok(setup)) => Some(Update::Ready { release: release.clone(), setup }),
@@ -98,7 +101,7 @@ impl Update {
                 Ok(Err(_)) if cancel.load(Ordering::Relaxed) => Some(Update::Offer(release.clone())),
                 Ok(Err(why)) => Some(Update::Failed { release: Some(release.clone()), why }),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Update::Quiet),
+                Err(TryRecvError::Disconnected) => Some(Update::Failed { release: Some(release.clone()), why: say!("LumaLink.Window.Crashed") }),
             },
             _ => None,
         };
@@ -135,7 +138,9 @@ impl Update {
                         next = Some(Update::download(release.clone()));
                     }
                 } else if ui.button(say!("LumaLink.Window.Update.Download")).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&release.page));
+                    // Its page, or with none (N-4066) its signed Setup itself.
+                    let to = if release.page.is_empty() { &release.package_url } else { &release.page };
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(to));
                 }
                 if !release.page.is_empty() && ui.button(say!("LumaLink.Window.Update.WhatsNew")).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(&release.page));

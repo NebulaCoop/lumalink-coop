@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! What an editor asks of a mod's LumaScript, answered from the compiler's own reading and the game's
 //! self-description: each module's diagnostics, what a name stands for (hover), where it is made (go to definition),
 //! every place it is used (references, rename), what may be written at a place (completion), the call being written
@@ -12,7 +14,7 @@ use lumascript::game::{Game, GameTy};
 use lumascript::Diagnostic;
 use std::collections::{BTreeMap, HashMap};
 
-mod complete;
+pub(crate) mod complete;
 mod query;
 
 pub use complete::{Completion, Completions, Signature, Signatures, MOST_GAME_NAMES};
@@ -162,9 +164,10 @@ pub fn modules(root: &Path, open: &HashMap<PathBuf, String>) -> Vec<Module> {
         }
         let rel = file.strip_prefix(&source).unwrap_or(file).with_extension("");
         let path = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+        // As the compiler reads it, so the places it gives are places in this text (N-4064).
         let text = match open.get(file) {
-            Some(text) => text.clone(),
-            None => std::fs::read_to_string(file).unwrap_or_default(),
+            Some(text) => as_lexed(text),
+            None => as_lexed(&std::fs::read_to_string(file).unwrap_or_default()),
         };
         out.push(Module { path, file: file.to_path_buf(), text });
     }
@@ -173,7 +176,7 @@ pub fn modules(root: &Path, open: &HashMap<PathBuf, String>) -> Vec<Module> {
         if file.starts_with(&source) && file.extension().is_some_and(|e| e == "lum") && !out.iter().any(|m| &m.file == file) {
             let rel = file.strip_prefix(&source).unwrap_or(file).with_extension("");
             let path = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-            out.push(Module { path, file: file.clone(), text: text.clone() });
+            out.push(Module { path, file: file.clone(), text: as_lexed(text) });
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -182,14 +185,15 @@ pub fn modules(root: &Path, open: &HashMap<PathBuf, String>) -> Vec<Module> {
 
 /// The check inputs of the mod at `root` ([`crate::build::CheckInputs`]); when its luma.json does not read or has no
 /// id, the inputs that do not need it (the C headers, the mod's own content), so its modules are still read.
-fn inputs(root: &Path, shipped: Option<&Path>) -> crate::build::CheckInputs {
-    crate::build::CheckInputs::read(root, shipped).unwrap_or_else(|_| crate::build::CheckInputs {
+fn inputs(root: &Path, places: crate::build::Places<'_>) -> crate::build::CheckInputs {
+    crate::build::CheckInputs::read(root, places).unwrap_or_else(|_| crate::build::CheckInputs {
         id: String::new(),
         version: String::new(),
         needs: Vec::new(),
         options: Vec::new(),
+        permissions: None,
         headers: crate::build::c_sources(root).map(|c| c.headers).unwrap_or_default(),
-        content: crate::build::content_names(root, &[], shipped),
+        content: crate::build::content_names(root, &[], places),
         interfaces: Vec::new(),
     })
 }
@@ -199,7 +203,7 @@ impl Analysis {
     /// build` does: the same inputs, the standard module after the mod's own, the needed mods' interfaces, and the
     /// back end when the checker said no error (its refusals are build errors too).
     pub fn new(root: &Path, modules: Vec<Module>, game: &GameView) -> Analysis {
-        let inputs = inputs(root, game.game.shipped_mods.as_deref());
+        let inputs = inputs(root, crate::build::Places::of(&game.game));
         let texts: Vec<String> = modules.iter().map(|m| m.text.clone()).collect();
         let paths: Vec<String> = modules.iter().map(|m| m.path.clone()).collect();
         let result = lumascript::on_compiler_stack(|| {
@@ -236,17 +240,18 @@ impl Analysis {
             sources.pop();
             let library_modules: Vec<(String, Vec<ast::Module>)> = libraries.into_iter().map(|l| (l.id, l.modules.into_iter().map(|s| s.module).collect())).collect();
             let mut occurrences = Vec::new();
+            let lines: Vec<Lines> = texts.iter().map(|t| Lines::new(t)).collect();
             for (m, source) in sources.iter().enumerate() {
                 let mut found = Vec::new();
                 walk_module(&source.module, &mut found);
                 for (id, at) in found {
                     if let Some(target) = checked.resolved.get(&(m, id)) {
-                        occurrences.push(Occurrence { module: m, at, len: name_len(&texts[m], at), target: Target::R(target.clone()), expr: Some(id) });
+                        occurrences.push(Occurrence { module: m, at, len: lines[m].name_len(at), target: Target::R(target.clone()), expr: Some(id) });
                     }
                 }
             }
             for ((m, at), target) in &checked.named {
-                occurrences.push(Occurrence { module: *m, at: *at, len: name_len(&texts[*m], *at), target: Target::R(target.clone()), expr: None });
+                occurrences.push(Occurrence { module: *m, at: *at, len: lines[*m].name_len(*at), target: Target::R(target.clone()), expr: None });
             }
             for (m, source) in sources.iter().enumerate() {
                 occurrences.extend(Analysis::named_places(&source.module, m, &texts[m], &checked, &game.game));
@@ -294,8 +299,54 @@ impl Analysis {
 
 /// The length in characters of the name written at `at`: a backquoted game name with its quotes, else the word.
 pub fn name_len(text: &str, at: Pos) -> u32 {
-    let Some(line) = text.lines().nth(at.line.saturating_sub(1) as usize) else { return 1 };
-    let rest: Vec<char> = line.chars().skip(at.col.saturating_sub(1) as usize).collect();
+    Lines::new(text).name_len(at)
+}
+
+/// A text as the compiler reads it (lumascript::lex) and an editor shows it: a leading byte-order mark left off, and CR LF
+/// and a lone CR each a line end, made LF. The compiler's places are places in this text (N-4064: the editor read the
+/// text as written, so on a file with a byte-order mark each place on line 1 was one character off and a rename there
+/// changed one letter of the name; on a file of lone CRs every line was the first, and completion stopped the server).
+pub fn as_lexed(text: &str) -> String {
+    text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// A text's lines ([`as_lexed`]), found once: a place's line is then had without reading the text from its start, so
+/// the names and places of a whole module cost time in step with its size (N-4063: each was found from the start, and
+/// a module of 20,000 lines took 5.5 seconds to read where one of 5,000 took 0.3).
+pub struct Lines {
+    text: String,
+    /// The byte where each line starts.
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    pub fn new(text: &str) -> Lines {
+        let text = as_lexed(text);
+        let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        Lines { text, starts }
+    }
+
+    /// Line `n` (from 1) without its end; "" past the last.
+    pub fn line(&self, n: u32) -> &str {
+        let Some(&start) = self.starts.get(n.saturating_sub(1) as usize) else { return "" };
+        let end = self.starts.get(n as usize).map_or(self.text.len(), |next| next - 1);
+        &self.text[start..end.max(start)]
+    }
+
+    /// How many lines: one more than its line ends.
+    pub fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The length in characters of the name written at `at` ([`name_len`]).
+    pub fn name_len(&self, at: Pos) -> u32 {
+        name_len_in(self.line(at.line), at.col)
+    }
+}
+
+/// [`name_len`] on the line the name is on, at column `col`.
+fn name_len_in(line: &str, col: u32) -> u32 {
+    let rest: Vec<char> = line.chars().skip(col.saturating_sub(1) as usize).collect();
     if rest.first() == Some(&'`') {
         return rest.iter().skip(1).position(|c| *c == '`').map_or(rest.len(), |p| p + 2) as u32;
     }
@@ -434,7 +485,7 @@ fn walk_stmt(s: &ast::Stmt, out: &mut Vec<(ExprId, Pos)>) {
             }
             walk_expr(value, out);
         }
-        S::Expect(e) | S::Expr(e) | S::Fail(e) => walk_expr(e, out),
+        S::Expect { value: e, .. } | S::Expr(e) | S::Fail(e) => walk_expr(e, out),
         S::Guard { conds, otherwise } => {
             walk_conds(conds, out);
             walk_block(otherwise, out);
@@ -548,7 +599,7 @@ fn walk_expr(e: &ast::Expr, out: &mut Vec<(ExprId, Pos)>) {
             walk_params(params, out);
             walk_block(body, out);
         }
-        ExprKind::Paren(x) | ExprKind::Unwrap(x) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::WaitUntil(x) | ExprKind::Start(x) => walk_expr(x, out),
+        ExprKind::Paren(x) | ExprKind::Unwrap(x) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::WaitUntil(x) | ExprKind::Start(x) | ExprKind::Optional(x) => walk_expr(x, out),
         ExprKind::Tuple(xs) | ExprKind::List(xs) => xs.iter().for_each(|x| walk_expr(x, out)),
         ExprKind::Braces(kvs) => {
             for (k, v) in kvs {
@@ -598,6 +649,92 @@ mod tests {
         let root = dir.path().to_path_buf();
         let a = Analysis::new(&root, modules(&root, &HashMap::new()), &GameView::default());
         (dir, a)
+    }
+
+    /// N-4063: a module read by the editor, and every place of a name in it, cost time in step with its size: each
+    /// name's length is found on its own line, not by reading the module from its start for every name, and each
+    /// place of a name is held to its definition alone, not to every place before it. Two sizes four times apart; the
+    /// larger may take at most eight times the time (it took eighteen before).
+    #[test]
+    fn a_long_module_is_read_in_time_in_step_with_its_size() {
+        let module = |lines: usize| {
+            let mut text = String::from("fn f() -> i32 {\n    var total = 0\n");
+            for _ in 0..lines {
+                text.push_str("    total = total + total\n");
+            }
+            text.push_str("    return total\n}\n");
+            text
+        };
+        let took: Vec<f64> = [5_000, 20_000]
+            .iter()
+            .map(|&n| {
+                let text = module(n);
+                let start = std::time::Instant::now();
+                let (_d, a) = analysis(&text);
+                // Every place of `total` (its `var`, three on each line, the `return`), as rename and references give them.
+                let game = GameView::default();
+                let target = a.at(0, Pos { line: 3, col: 5 }).expect("total");
+                let places = a.references(&target, &game);
+                let seconds = start.elapsed().as_secs_f64();
+                assert!(a.diags[0].is_empty(), "{:?}", &a.diags[0][..1]);
+                assert_eq!(places.len(), 3 * n + 2);
+                seconds
+            })
+            .collect();
+        assert!(took[1] < took[0] * 8.0, "{took:?}");
+    }
+
+    /// N-4067: completion in a long module costs time in step with its size, and offers the locals in reach alone:
+    /// each local's scope is found in one pass, not by holding it to every scope. Two sizes four times apart; the
+    /// larger may take at most eight times the time (it took twenty before: 0.5 and 10 seconds), each size's best of three.
+    #[test]
+    fn completion_in_a_long_module_takes_time_in_step_with_its_size() {
+        let module = |fns: usize| {
+            let mut text = String::new();
+            for i in 0..fns {
+                text.push_str(&format!("fn f{i}() {{\n    let a{i} = 1\n    if a{i} > 0 {{\n        let b{i} = a{i}\n    }}\n}}\n"));
+            }
+            text.push_str("fn last() {\n    let outer = 1\n    if outer > 0 {\n        let inner = 2\n    }\n    \n}\n");
+            text
+        };
+        let game = GameView::default();
+        let took: Vec<f64> = [1_000usize, 4_000]
+            .iter()
+            .map(|&n| {
+                let (_d, a) = analysis(&module(n));
+                // The best of three: one run on a machine busy with other work can take several times its time.
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    let items = a.complete(0, Pos { line: 6 * n as u32 + 6, col: 5 }, &game).items;
+                    best = best.min(start.elapsed().as_secs_f64());
+                    let has = |name: &str| items.iter().any(|c| c.label == name);
+                    assert!(has("outer") && has("f0") && has("last"), "{n}");
+                    assert!(!has("inner") && !has("a0") && !has("b0"), "{n}: a local out of reach is offered");
+                }
+                best
+            })
+            .collect();
+        assert!(took[1] < took[0] * 8.0, "{took:?}");
+    }
+
+    /// N-4064: the editor's places are the compiler's on a file saved with a byte-order mark or with lone CRs. Before,
+    /// a rename of a name on line 1 after a byte-order mark covered one letter of it, and completion in a file of lone
+    /// CRs stopped the server.
+    #[test]
+    fn places_are_the_compilers_on_a_text_with_a_byte_order_mark_or_lone_crs() {
+        let game = GameView::default();
+        let (_d, a) = analysis("\u{feff}fn speed() {}\nfn f() {\n    speed()\n}\n");
+        let places = a.rename(0, Pos { line: 3, col: 5 }, "pace", &game).unwrap();
+        assert!(places.iter().any(|p| p.at == Pos { line: 1, col: 4 } && p.end == Pos { line: 1, col: 9 }), "{places:?}");
+        let (_d, a) = analysis("fn f() {\r    var count = 1\r    count = count + 1\r    let a = `MR::isD`\r}\r");
+        let target = a.at(0, Pos { line: 3, col: 5 }).expect("count on line 3");
+        let places = a.references(&target, &game);
+        assert_eq!(places.len(), 3, "{places:?}");
+        assert!(places.iter().all(|p| p.end.col - p.at.col == 5), "{places:?}");
+        // In backquotes, and past the end of the text: whatever is found, the server goes on.
+        let _ = a.complete(0, Pos { line: 4, col: 20 }, &game);
+        let _ = a.complete(0, Pos { line: 40, col: 3 }, &game);
     }
 
     #[test]
@@ -680,5 +817,69 @@ mod tests {
         }
         // A value whose type the checker does not know: nothing is guessed.
         assert!(members("fn f() {\n    let n = nothing.\n}\n", Pos { line: 2, col: 21 }).is_empty());
+    }
+
+    /// Every question the editor answers, at every place of text being written (each program cut short at many
+    /// places, and nested as deep as the language allows), asked on a thread with the stack `lumalink lsp`'s main
+    /// thread has (1 MiB on Windows): never a panic, never the stack's end (M13).
+    #[test]
+    fn every_question_at_every_place_of_text_being_written_is_answered() {
+        const WHOLE: &str = "struct P {\n    x: i32\n    y: i32 = 2\n}\n\nenum E { A, B(n: i32) }\n\nfn f(p: P, e: E) -> i32 {\n    match e {\n        E.A => return p.x\n        E.B(n) => return n + p.y\n    }\n}\n\non start {\n    let l = [1, 2, 3]\n    for i in l {\n        log \"i {i} {f(P { x: i }, E.B(2))}\"\n    }\n}\n";
+        // An `if` is two levels (its block and its test), an operator or a bracket one.
+        let depth = lumascript::MAX_DEPTH as usize - 8;
+        let deep_blocks = format!("fn g(a: i32) -> i32 {{\n{}    return a\n{}    return 0\n}}\n", "if a > 0 {\n".repeat(depth / 2), "}\n".repeat(depth / 2));
+        let deep_expr = format!("fn h(a: i32) -> i32 {{\n    return {}a{}\n}}\n", "(".repeat(depth), ")".repeat(depth));
+        let deep_sum = format!("fn k(a: i32) -> i32 {{\n    return a{}\n}}\n", " + a".repeat(depth));
+        let mut texts: Vec<String> = vec![deep_blocks, deep_expr, deep_sum];
+        for deep in &texts {
+            let (_dir, a) = analysis(deep);
+            assert!(a.diags[0].is_empty(), "the deep texts are read whole, within the limit: {:?}", a.diags[0]);
+        }
+        let deep = texts.len();
+        let bounds: Vec<usize> = WHOLE.char_indices().map(|(i, _)| i).chain([WHOLE.len()]).collect();
+        texts.extend(bounds.iter().step_by(11).map(|&at| WHOLE[..at].to_string()));
+        let failures: Vec<String> = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let game = GameView::default();
+                let mut failures = Vec::new();
+                for (n, text) in texts.iter().enumerate() {
+                    let (_dir, a) = analysis(text);
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = a.outline(0);
+                        let _ = a.search("f", &game, 50);
+                        let _ = a.search("", &game, 50);
+                        // A deep text's lines are alike: every eighth, and the first and last few.
+                        let count = lines.len() as u32 + 1;
+                        let every: Vec<u32> = (0..=count).filter(|&l| n >= deep || l % 8 == 0 || l < 4 || l + 4 > count).collect();
+                        for line in every {
+                            let len = lines.get(line.saturating_sub(1) as usize).map_or(0, |l| l.chars().count() as u32);
+                            // Deep lines are long: their ends and a few places, not each column.
+                            let cols: Vec<u32> = if len > 64 { vec![0, 1, 2, len / 2, len, len + 1, len + 2] } else { (0..=len + 2).collect() };
+                            for col in cols {
+                                let at = Pos { line, col };
+                                let _ = a.complete(0, at, &game);
+                                let _ = a.signatures(0, at, &game);
+                                let _ = a.hover(0, at, &game);
+                                let _ = a.rename(0, at, "renamed", &game);
+                                if let Some(t) = a.at(0, at) {
+                                    let _ = a.definition(&t, &game);
+                                    let _ = a.references(&t, &game);
+                                }
+                            }
+                        }
+                    }));
+                    if let Err(p) = asked {
+                        let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                        failures.push(format!("{why} in:\n{}", text.chars().take(300).collect::<String>()));
+                    }
+                }
+                failures
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 }

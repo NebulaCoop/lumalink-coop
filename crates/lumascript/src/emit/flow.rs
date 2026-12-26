@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Statements and control flow: blocks, bindings, assignment, `if`, `match`, `guard`, `while`, `for` over a range,
 //! `return`, `skip`, `log`; and patterns (docs/modding/language/language.md, section 4).
 //!
@@ -5,6 +7,7 @@
 //! bindings made as it holds, and the arm's block runs inside; the next arm runs when the flag stayed down. No C
 //! `switch`, so the script's `break` and `continue` are C's own.
 
+use super::Ny;
 use super::game::GamePlace;
 use super::{lost, assign_line, c_string, components, expr_text, is_view, Ex, Fx, Gen, NotWritten};
 use crate::ast::{self, ArmBody, BinOp, Block, Cond, Expr, ExprKind, Pattern, PatternKind, Pos, Stmt, StmtKind};
@@ -129,6 +132,7 @@ impl<'a> Gen<'a> {
                 }
             },
             StmtKind::Binding(b) => self.binding(fx, b),
+            StmtKind::Fn(f) => self.local_fn(fx, f),
             StmtKind::Assign { target, op, value } => self.assign(fx, target, *op, value, s.at),
             StmtKind::While { cond, body } => {
                 fx.emit("for (;;) {".into());
@@ -178,13 +182,13 @@ impl<'a> Gen<'a> {
             StmtKind::Return(Some(e)) => match fx.ret.clone() {
                 Some((_, t)) => {
                     self.value_into(fx, e, "(*lm_ret)", &t);
-                    // An override's value is the call's result (class.rs).
-                    if let Some(rc) = fx.override_rc.clone() {
-                        fx.emit(format!("LUMA_RESULT(call, {rc}) = *lm_ret;"));
+                    // An override's value is the call's result (class.rs), a text as its kept copy.
+                    if fx.override_rc.is_some() && self.result_put(fx, "(*lm_ret)", &t, e.at, true).is_err() {
+                        self.say(m, e.at, ny!("OverrideNonePtr"));
                     }
                     fx.emit("goto lm_out;".into());
                 }
-                None => self.say(m, e.at, "return with a value here"),
+                None => self.say(m, e.at, ny!("ReturnValueHere")),
             },
             // A log line is made in the scratch (docs/modding/language/language.md, section 6.4) and given back once the core has it (LumaCore.log
             // copies); an empty line is "", never null. Its text is any text value: a literal with its
@@ -213,7 +217,7 @@ impl<'a> Gen<'a> {
                 }
             }
             StmtKind::Log { fact: Some(key), value } => {
-                // A fact for the harness: the log line `fact <key> <JSON>` (docs/modding/lumalink/test-harness.md, section 4).
+                // A fact for the harness: the log line `fact <key> <JSON>` (docs/modding/reference/test-files.md, Facts).
                 let (b, mark) = fx.scratch_builder();
                 fx.emit(format!("lumart_sb_str(&{b}, \"fact \");"));
                 if self.text_into(fx, &b, key).is_err() {
@@ -228,17 +232,21 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Skip(v) => {
                 let Some(hook) = fx.hook.clone() else { return };
-                if let (Some(e), Some(rc)) = (v, &hook.result_c) {
+                if let (Some(e), Some(_)) = (v, &hook.result_c) {
                     let from = self.ty(m, e);
                     let Ok(x) = self.expr(fx, e) else { return };
-                    let _ = from;
-                    fx.emit(format!("LUMA_RESULT(call, {rc}) = {x};"));
+                    let kept = !matches!(strip(e).kind, ExprKind::None | ExprKind::Str(_));
+                    if self.result_put(fx, &x, &from, e.at, kept).is_err() {
+                        self.say(m, e.at, ny!("SkipNonePtr"));
+                        return;
+                    }
                 }
                 fx.emit("*lm_skip = 1;".into());
                 fx.emit("goto lm_out;".into());
             }
-            // `expect` belongs to tests, which `lumalink test` builds (4.8); in a mod's code it is a check.
-            StmtKind::Expect(_) => self.say(m, s.at, "expect outside a test"),
+            // `expect` belongs to tests, which only a test build writes (test.rs).
+            StmtKind::Expect { value, text } if fx.test => self.expect(fx, value, text),
+            StmtKind::Expect { .. } => self.say(m, s.at, ny!("ExpectOutsideTest")),
             // `stop` (11.1): the task's way out (its defers, its counts); in an `on start`, the handler's end.
             // In a machine (docs/modding/language/language.md, section 11.2): the machine stops where it is.
             StmtKind::Stop if fx.task || fx.machine.is_some() => {
@@ -273,13 +281,13 @@ impl<'a> Gen<'a> {
         }
         // `let (a, b) = t`, `let P { x, y } = p`: the value once, then the pattern binds (it cannot fail: docs/modding/language/language.md, section 4).
         let Some(value) = &b.value else {
-            self.say(m, b.at, "a pattern without a value");
+            self.say(m, b.at, ny!("PatternNoValue"));
             return;
         };
         let t = self.ty(m, value);
         let Some(ct) = self.c_type(&t) else {
-            let what = format!("a value of type {}", self.ty_text(&t));
-            self.say(m, b.at, &what);
+            let what = ny!("ValueOfType", "type" => self.ty_text(&t));
+            self.say(m, b.at, what);
             return;
         };
         let Ok(v) = self.expr(fx, value) else { return };
@@ -290,13 +298,27 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `fn f(params) -> R { body }` in a body: the local `f` holds a closure of the body, made where the statement is, as
+    /// `let f = fn(params) -> R { body }` (5.4), except that inside it `f` is the closure itself (it may call itself).
+    fn local_fn(&mut self, fx: &mut Fx, f: &ast::FnDecl) {
+        let m = fx.module;
+        let Some(Resolved::Local(id)) = self.checked.named.get(&(m, f.name.at)).cloned() else {
+            self.say(m, f.name.at, ny!("ThisConstruct"));
+            return;
+        };
+        let t = self.checked.locals[id as usize].ty.clone();
+        let Some(place) = self.declare_local(fx, id, f.name.at) else { return };
+        let Ok(v) = self.closure_value(fx, f.name.at, &f.params, &f.body, &t, Some(id)) else { return };
+        fx.set(&place, &v, "lumart_fn");
+    }
+
     /// A local's C place, declared at the function's top the first time.
     pub(super) fn declare_local(&mut self, fx: &mut Fx, id: crate::check::LocalId, at: Pos) -> Option<String> {
         if fx.declared.insert(id) {
             let t = self.checked.locals[id as usize].ty.clone();
             let Some(ct) = self.c_type(&t) else {
-                let what = format!("a local of type {}", self.ty_text(&t));
-                self.say(fx.module, at, &what);
+                let what = ny!("LocalOfType", "type" => self.ty_text(&t));
+                self.say(fx.module, at, what);
                 return None;
             };
             fx.decl(format!("{ct} l{id};"));
@@ -323,30 +345,13 @@ impl<'a> Gen<'a> {
             }
         }
         // A hook's `const char *` result given a text: the text's kept copy (docs/modding/language/compiled-form.md: the game may hold the
-        // pointer), null for none; a NUL byte inside is S0918.
+        // pointer), null for none; a NUL byte inside is S0918 ([`Emitter::result_put`], as `skip v`).
         if let (ast::AssignOp::Set, ExprKind::Result) = (op, &target.kind) {
             if lt == Ty::Text || matches!(&lt, Ty::Opt(x) if **x == Ty::Text) {
-                let Some(rc) = fx.hook.as_ref().and_then(|h| h.result_c.clone()) else { return };
-                let want = Ty::Opt(Box::new(Ty::Text));
                 let from = self.ty(m, value);
                 let Ok(v) = self.expr(fx, value) else { return };
-                let Ok(v) = self.coerce(fx, &v, &from, &want, value.at) else { return };
-                let Some(ct) = self.c_type(&want) else { return };
-                if !matches!(strip(value).kind, ExprKind::None | ExprKind::Str(_)) {
-                    self.kept.push((fx.file.clone(), at.line, "result".to_string()));
-                }
-                let o = fx.temp(&ct, &v);
-                // A `const char16_t *` result: the text's UTF-16 kept copy, made once.
-                let (kc, keep) = if rc == "const uint16_t*" { ("const uint16_t*", "lumart_text_keep16") } else { ("const char*", "lumart_text_keep") };
-                let k = fx.fresh(kc);
-                fx.emit(format!("{k} = 0;"));
-                fx.emit(format!("if ({o}.some) {{"));
-                fx.depth += 1;
-                fx.emit(format!("{k} = {keep}({o}.value, {}, {}, \"result\", \"result\");", c_string(&fx.file), at.line));
-                fx.fail_if(&format!("{k} == 0"));
-                fx.depth -= 1;
-                fx.emit("}".into());
-                fx.emit(format!("LUMA_RESULT(call, {rc}) = ({rc}){k};"));
+                let kept = !matches!(strip(value).kind, ExprKind::None | ExprKind::Str(_));
+                let _ = self.result_put(fx, &v, &from, at, kept);
                 return;
             }
         }
@@ -363,11 +368,11 @@ impl<'a> Gen<'a> {
                 return;
             }
             Some(Ok(GamePlace::Address(_))) => {
-                self.say(m, target.at, "a whole game object written");
+                self.say(m, target.at, ny!("GameObjectWritten"));
                 return;
             }
             Some(Ok(GamePlace::Array { .. })) => {
-                self.say(m, target.at, "a whole game array written");
+                self.say(m, target.at, ny!("GameArrayWritten"));
                 return;
             }
             Some(Ok(GamePlace::Lvalue(l))) => l,
@@ -454,9 +459,13 @@ impl<'a> Gen<'a> {
     pub(super) fn place(&mut self, fx: &mut Fx, e: &Expr) -> Ex {
         let m = fx.module;
         fx.writing = true;
+        // The receiver `?.` has found already (`a?.push(x)`): the option's value, in its place.
+        if self.pre_read.as_ref().is_some_and(|(id, _)| *id == e.id) {
+            return Ok(self.pre_read.take().map(|(_, v)| v).unwrap_or_default());
+        }
         match self.game_place_of(fx, e) {
             Some(Ok(GamePlace::Lvalue(l))) => return Ok(l),
-            Some(Ok(_)) => return self.not_yet(fx, e, "this game place as a whole"),
+            Some(Ok(_)) => return self.not_yet(fx, e, ny!("GamePlaceWhole")),
             Some(Err(NotWritten)) => return Err(lost()),
             None => {}
         }
@@ -464,18 +473,18 @@ impl<'a> Gen<'a> {
             return p;
         }
         match &e.kind {
-            ExprKind::Name { .. } => match self.resolved(m, e) {
+            ExprKind::Name { name, .. } => match self.resolved(m, e) {
                 Some(Resolved::Local(id)) => Ok(fx.local(*id)),
-                Some(Resolved::Item(item)) => Ok(self.item_value(*item)),
-                _ => self.not_yet(fx, e, "a place of this kind"),
+                Some(Resolved::Item(item)) => Ok(self.item_value(*item, &name.name)),
+                _ => self.not_yet(fx, e, ny!("PlaceKind")),
             },
             ExprKind::Result => match fx.hook.as_ref().and_then(|h| h.result_c.clone()) {
                 Some(rc) => Ok(format!("LUMA_RESULT(call, {rc})")),
-                None => self.not_yet(fx, e, "result of a function with none"),
+                None => self.not_yet(fx, e, ny!("ResultOfNone")),
             },
             ExprKind::Member { base, optional: false, .. } => match self.resolved(m, e) {
                 Some(Resolved::Component(i)) => {
-                    let Ty::Value(v) = self.ty(m, base) else { return self.not_yet(fx, e, "a component of this value") };
+                    let Ty::Value(v) = self.ty(m, base) else { return self.not_yet(fx, e, ny!("ComponentOf")) };
                     let b = self.place(fx, base)?;
                     Ok(format!("{b}.{}", components(v)[*i]))
                 }
@@ -493,7 +502,7 @@ impl<'a> Gen<'a> {
                     let b = self.place(fx, base)?;
                     Ok(format!("{b}.{field}"))
                 }
-                _ => self.not_yet(fx, e, "a member place of this kind"),
+                _ => self.not_yet(fx, e, ny!("MemberPlaceKind")),
             },
             ExprKind::Paren(x) => self.place(fx, x),
             // `xs[i]` / `m[k]` written (or a field of one): the container made this variable's own (copy on write),
@@ -542,14 +551,14 @@ impl<'a> Gen<'a> {
                         fx.rechecks.push(checks);
                         Ok(format!("(*({vc}*)lumart_map_val({b}, {at}))"))
                     }
-                    _ => self.not_yet(fx, e, "this place"),
+                    _ => self.not_yet(fx, e, ny!("ThisPlace")),
                 }
             }
             ExprKind::SelfValue => match &fx.self_c {
                 Some(c) => Ok(c.clone()),
-                None => self.not_yet(fx, e, "self as a place"),
+                None => self.not_yet(fx, e, ny!("SelfAsPlace")),
             },
-            _ => self.not_yet(fx, e, "this place"),
+            _ => self.not_yet(fx, e, ny!("ThisPlace")),
         }
     }
 
@@ -569,8 +578,8 @@ impl<'a> Gen<'a> {
                 Some(p) => {
                     let t = self.ty(m, &c.value);
                     let Some(ct) = self.c_type(&t) else {
-                        let what = format!("if let on {}", self.ty_text(&t));
-                        self.say(m, c.value.at, &what);
+                        let what = ny!("IfLetOn", "type" => self.ty_text(&t));
+                        self.say(m, c.value.at, what);
                         fx.emit("if (0) {".into());
                         fx.depth += 1;
                         opened += 1;
@@ -631,8 +640,8 @@ impl<'a> Gen<'a> {
         let m = fx.module;
         let t = self.ty(m, subject);
         let Some(ct) = self.c_type(&t) else {
-            let what = format!("match on {}", self.ty_text(&t));
-            self.say(m, subject.at, &what);
+            let what = ny!("MatchOn", "type" => self.ty_text(&t));
+            self.say(m, subject.at, what);
             return;
         };
         let Ok(v) = self.expr(fx, subject) else { return };
@@ -680,7 +689,7 @@ impl<'a> Gen<'a> {
         let m = fx.module;
         match &p.kind {
             PatternKind::Tuple(ps) => {
-                let Ty::Tuple(ts) = t else { return self.say_at(fx, p.at, "a tuple pattern on this value") };
+                let Ty::Tuple(ts) = t else { return self.say_at(fx, p.at, ny!("TuplePattern")) };
                 let mut tests = Vec::new();
                 let mut binds = Vec::new();
                 for (i, (sp, st)) in ps.iter().zip(ts.iter()).enumerate() {
@@ -712,8 +721,8 @@ impl<'a> Gen<'a> {
                         Ok((format!("{subject} == {v}"), Vec::new()))
                     }
                     _ => {
-                        let what = format!("a literal pattern on {}", self.ty_text(t));
-                        self.say_at(fx, p.at, &what)
+                        let what = ny!("LiteralPattern", "type" => self.ty_text(t));
+                        self.say_at(fx, p.at, what)
                     }
                 }
             }
@@ -799,7 +808,7 @@ impl<'a> Gen<'a> {
                         }
                         Ok((all(tests), binds))
                     }
-                    _ => self.say_at(fx, p.at, "this pattern"),
+                    _ => self.say_at(fx, p.at, ny!("ThisPattern")),
                 }
             }
         }
@@ -827,8 +836,8 @@ impl<'a> Gen<'a> {
             return;
         }
         let (ExprKind::Binary { op: op @ (BinOp::Range | BinOp::RangeIncl), left, right }, Ty::Range(elem)) = (&strip(iter).kind, self.ty(m, iter)) else {
-            let what = format!("for over {}", self.ty_text(&self.ty(m, iter)));
-            self.say(m, at, &what);
+            let what = ny!("ForOver", "type" => self.ty_text(&self.ty(m, iter)));
+            self.say(m, at, what);
             return;
         };
         let Some(ct) = self.c_type(&elem) else {
@@ -849,7 +858,7 @@ impl<'a> Gen<'a> {
             }
         };
         let Some(place) = bind(self, fx) else {
-            self.say(m, pattern.at, "this pattern in for");
+            self.say(m, pattern.at, ny!("ForPattern"));
             return;
         };
         if *op == BinOp::Range {
@@ -994,24 +1003,24 @@ fn all(tests: Vec<String>) -> String {
     }
 }
 
-pub(super) fn stmt_name(s: &StmtKind) -> &'static str {
+pub(super) fn stmt_name(s: &StmtKind) -> Ny {
     match s {
-        StmtKind::Binding(_) => "let or var",
-        StmtKind::Fn(_) => "a local fn",
-        StmtKind::Return(_) => "return",
-        StmtKind::Break => "break",
-        StmtKind::Continue => "continue",
-        StmtKind::Stop => "stop",
-        StmtKind::Skip(_) => "skip",
-        StmtKind::Go(_) => "go",
-        StmtKind::Defer(_) => "defer",
-        StmtKind::Log { .. } => "log",
-        StmtKind::Expect(_) => "expect",
-        StmtKind::Fail(_) => "fail",
-        StmtKind::Guard { .. } => "guard",
-        StmtKind::While { .. } => "while",
-        StmtKind::For { .. } => "for",
-        StmtKind::Expr(_) => "an expression",
-        StmtKind::Assign { .. } => "an assignment",
+        StmtKind::Binding(_) => ny!("LetOrVar"),
+        StmtKind::Fn(_) => ny!("ThisConstruct"),
+        StmtKind::Return(_) => ny!("Return"),
+        StmtKind::Break => ny!("Break"),
+        StmtKind::Continue => ny!("Continue"),
+        StmtKind::Stop => ny!("Stop"),
+        StmtKind::Skip(_) => ny!("Skip"),
+        StmtKind::Go(_) => ny!("Go"),
+        StmtKind::Defer(_) => ny!("Defer"),
+        StmtKind::Log { .. } => ny!("Log"),
+        StmtKind::Expect { .. } => ny!("Expect"),
+        StmtKind::Fail(_) => ny!("Fail"),
+        StmtKind::Guard { .. } => ny!("Guard"),
+        StmtKind::While { .. } => ny!("While"),
+        StmtKind::For { .. } => ny!("For"),
+        StmtKind::Expr(_) => ny!("Expression"),
+        StmtKind::Assign { .. } => ny!("Assignment"),
     }
 }

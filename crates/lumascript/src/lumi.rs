@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A library mod's interface (docs/modding/language/compiled-form.md): the `lumi1` signature of each exported function
 //! (item 3) and the interface file `<mod id>.lumi` (item 7), written by the library's build and read by the compiler
 //! of a mod that `use`s it.
@@ -66,8 +68,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// The layout of lumart's own values (text blocks, lists, closures) that cross between two mods' libraries. Two
 /// libraries built with different layouts must never bind: every export's signature is taken over it, so the kernel
 /// refuses the bind at load (L505 Name.FunctionSig), and a mod's build refuses a needed mod whose interface file
-/// carries another (S0160). 1: every build before text rows; 2: a text block may be a row of the game's messages.
-pub const RUNTIME_LAYOUT: u32 = 2;
+/// carries another (S0160). 1: every build before text rows; 2: a text block may be a row of the game's messages;
+/// 3: a function value names its maker and its entry (call_mod); 4: a struct crosses with the end of its fields, an
+/// enum with the end of its case's, a struct or enum result with the caller's size, a deep result with its size
+/// checked (M-135, M-138).
+pub const RUNTIME_LAYOUT: u32 = 4;
 
 /// An export's signature (item 3): `lumi1:` and the first 8 bytes of SHA-256 over `lumart<RUNTIME_LAYOUT>:` and its
 /// canonical text `<path>(<param types>)-><result type>`, in lowercase hex.
@@ -212,6 +217,50 @@ pub fn parts(text: &str) -> Vec<Part> {
     parts
 }
 
+/// A permission a library's function needs, as its comment names it ("... the permission inspect.progress").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Permission {
+    /// The module's path (`progress`) and the function's or task's name (`set_grand_stars`).
+    pub module: String,
+    pub name: String,
+    pub permission: String,
+    /// Needed only outside Dev Mode: the comment speaks of dev mode too ("In dev mode, or for a calling mod the
+    /// player granted the permission inspect.progress").
+    pub outside_dev: bool,
+}
+
+/// The permissions an interface file's comments name, each for the `pub fn` or `pub task` under the comment. Any word
+/// after "the permission " is taken; the checker notes only a name the game's services define (MODQA-047).
+pub fn permissions(text: &str) -> Vec<Permission> {
+    let mut out = Vec::new();
+    for part in parts(text) {
+        let mut comment = String::new();
+        for line in part.text.lines() {
+            let l = line.trim();
+            if let Some(c) = l.strip_prefix("//") {
+                comment.push_str(c.trim());
+                comment.push(' ');
+                continue;
+            }
+            let decl = l.strip_prefix("pub fn ").or_else(|| l.strip_prefix("pub task "));
+            if let Some(name) = decl.map(|d| d.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("")).filter(|n| !n.is_empty()) {
+                let mut rest = comment.as_str();
+                while let Some(at) = rest.find("the permission ") {
+                    rest = &rest[at + "the permission ".len()..];
+                    let word: String = rest.trim_start_matches('"').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+                    let word = word.trim_end_matches('.');
+                    if !word.is_empty() && !out.iter().any(|p: &Permission| p.module == part.path && p.name == name && p.permission == word) {
+                        let outside_dev = comment.to_ascii_lowercase().contains("dev mode");
+                        out.push(Permission { module: part.path.clone(), name: name.to_string(), permission: word.to_string(), outside_dev });
+                    }
+                }
+            }
+            comment.clear();
+        }
+    }
+    out
+}
+
 /// Reads an interface file into the library's modules, each parsed with [`crate::parse_interface`]. The errors are
 /// by module path.
 pub fn read(text: &str) -> Result<Vec<Source>, Vec<(String, Diagnostic)>> {
@@ -234,6 +283,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_permissions_a_functions_comment_names_are_read() {
+        let text = "module progress\n// Shown count.\npub fn shown() -> u32  // lumi1:00\n// In dev mode, or for a calling mod the player\n// granted the permission inspect.progress; false otherwise.\npub fn set_grand_stars(count: u32) -> bool  // lumi1:01\n// -- a divider\nmodule input\n// The calling mod needs the permission input.inject.\npub task play(t: Track)  // lumi1:02\npub fn plain()  // lumi1:03\n";
+        let p = permissions(text);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!((p[0].module.as_str(), p[0].name.as_str(), p[0].permission.as_str(), p[0].outside_dev), ("progress", "set_grand_stars", "inspect.progress", true));
+        assert_eq!((p[1].module.as_str(), p[1].name.as_str(), p[1].permission.as_str(), p[1].outside_dev), ("input", "play", "input.inject", false));
+    }
+
+    #[test]
     fn sha256_known_answers() {
         let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -242,7 +300,7 @@ mod tests {
             hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
-        assert_eq!(signature("abc"), "lumi1:d6b34f3b6257033c");
+        assert_eq!(signature("abc"), "lumi1:74923728026ecb7e"); // sha256("lumart4:abc"): the layout is part of it
     }
 
     #[test]

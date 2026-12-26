@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A service's header in the registry's one form (docs/modding/services/registry.md, section 3) read into the
 //! service's LumaScript face (docs/modding/language/language.md). Two steps: [`Header::read`] takes the C text (only what the form
 //! allows: `#define`s, named and anonymous enums, structs, `typedef`s of a type or a function pointer, and service
@@ -36,6 +38,8 @@ pub struct Decl {
     pub ty: CT,
     pub name: String,
     pub array: Option<u64>,
+    /// A second length (`char stars[8][96]`: 8 arrays of 96): a struct field's rows.
+    pub inner: Option<u64>,
     /// The comment after it on its line (a field's), or before it (a table member's).
     pub comment: String,
 }
@@ -665,17 +669,22 @@ impl Header {
             // `T a, b;` and `char x[8];`
             let Some(Tok::Ident(first)) = words.pop() else { return p.err("a field with no name") };
             let Some(ty) = ct_of(&words) else { return p.err(format!("the type of {first} is not in the form")) };
-            let mut names = vec![(first, None)];
+            let mut names = vec![(first, None, None)];
             loop {
-                if p.is_punct('[') {
+                while p.is_punct('[') {
                     p.next_code();
                     let Some(len) = p.next_code().and_then(|t| length_of(&t, numbers)) else { return p.err("an array's length is no whole number nor a #define above it") };
                     p.punct(']')?;
-                    names.last_mut().expect("one name at least").1 = Some(len);
+                    let last = names.last_mut().expect("one name at least");
+                    match (last.1, last.2) {
+                        (None, _) => last.1 = Some(len),
+                        (Some(_), None) => last.2 = Some(len),
+                        _ => return p.err("an array of more than two lengths"),
+                    }
                 }
                 if p.is_punct(',') {
                     p.next_code();
-                    names.push((p.ident()?, None));
+                    names.push((p.ident()?, None, None));
                     continue;
                 }
                 break;
@@ -684,8 +693,8 @@ impl Header {
             p.punct(';')?;
             let trail = p.trailing(end);
             let comment = if trail.is_empty() { lead } else { trail };
-            for (name, array) in names {
-                members.push(Member::Field(Decl { ty: ty.clone(), name, array, comment: comment.clone() }));
+            for (name, array, inner) in names {
+                members.push(Member::Field(Decl { ty: ty.clone(), name, array, inner, comment: comment.clone() }));
             }
         }
     }
@@ -721,7 +730,7 @@ impl Header {
                         }
                     }
                     let base = format!("{}{} (*)()", if r.konst { "const " } else { "" }, r.base) + &"*".repeat(r.ptrs as usize);
-                    fn_param = Some(Decl { ty: CT { base, konst: false, ptrs: 0 }, name: pname, array: None, comment: String::new() });
+                    fn_param = Some(Decl { ty: CT { base, konst: false, ptrs: 0 }, name: pname, array: None, inner: None, comment: String::new() });
                     words.clear();
                 }
                 Some(Tok::Punct(c @ (',' | ')'))) if fn_param.is_some() => {
@@ -746,7 +755,7 @@ impl Header {
                         }
                         let Some(Tok::Ident(pname)) = words.pop() else { return p.err(format!("{name}: a parameter with no name")) };
                         let Some(ty) = ct_of(&words) else { return p.err(format!("{name}: the type of {pname} is not in the form")) };
-                        params.push(Decl { ty, name: pname, array, comment: String::new() });
+                        params.push(Decl { ty, name: pname, array, inner: None, comment: String::new() });
                     }
                     words.clear();
                     if c == ')' {
@@ -881,6 +890,25 @@ pub fn length_out(ps: &[Decl], i: usize) -> bool {
 /// (`input.text_peek`, `assets.entry`): read as the `uint64_t` one, its length asked first with a size of 0.
 pub fn length_out_32(ps: &[Decl], i: usize) -> bool {
     size_32(ps.get(i + 1)) && is_u32(ps.get(i + 2), 1, &["length", "needed"])
+}
+
+/// An event's `data` is text: "UTF-8 text", or text of a kind in UTF-8 ending with a NUL ("JSON in UTF-8 with a NUL",
+/// watch_reload's RELOAD).
+pub fn says_text(comment: &str) -> bool {
+    comment.contains("UTF-8 text") || comment.contains("in UTF-8 with a NUL")
+}
+
+/// A text of a size the comment gives (`char* buf, uint32_t size`, an `int32_t` status, "... and a NUL (15 bytes)"):
+/// its room, the bytes with the NUL. mods.session_hash.
+pub fn fixed_text_room(comment: &str, ps: &[Decl], i: usize, result: &CT) -> Option<u64> {
+    let d = ps.get(i)?;
+    if !(d.ty.base == "char" && d.ty.ptrs == 1 && !d.ty.konst && d.array.is_none() && size_32(ps.get(i + 1)) && result.base == "int32_t" && result.ptrs == 0) {
+        return None;
+    }
+    let end = comment.find(" bytes)")?;
+    let open = comment[..end].rfind('(')?;
+    let room: u64 = comment[open + 1..end].parse().ok()?;
+    (2..=4096).contains(&room).then_some(room)
 }
 
 /// A `uint32_t size` or `uint32_t <x>_size` (a buffer's room or length in 32 bits).
@@ -1072,6 +1100,22 @@ pub struct SFn {
     pub comment: String,
     /// The table member as the header declares it: the back end calls it with these parameters.
     pub c: FnPtr,
+    /// The minor version that added it: its comment's leading `1.<minor>.`, else 0 (the table's first members). A
+    /// table only grows at its end, so a mod that calls it asks the service at this minor at least ([`since_of`]).
+    pub since: u32,
+    /// The permission the call needs that the service as a whole does not: its comment's `the permission "<name>"`, a
+    /// name the header defines (`#define LUMA_<..>_PERMISSION "<name>"`), and whether only outside Dev Mode
+    /// (inspect.set_grand_stars: "outside Dev Mode without the permission "inspect.progress""). None for most.
+    pub permission: Option<(String, bool)>,
+}
+
+/// The permission a function's comment names (`the permission "<name>"`), when the header defines that name as one, and
+/// whether the comment says it holds only outside Dev Mode.
+fn permission_in(comment: &str, header: &Header) -> Option<(String, bool)> {
+    let at = comment.find("the permission \"")? + "the permission \"".len();
+    let name = &comment[at..at + comment[at..].find('"')?];
+    let defined = header.texts.iter().any(|(k, v)| k.starts_with("LUMA_") && k.ends_with("_PERMISSION") && v == name);
+    defined.then(|| (name.to_string(), comment.contains("outside Dev Mode")))
 }
 
 /// One catalogued service's LumaScript face.
@@ -1394,6 +1438,32 @@ const OPTIONAL_FN: [&str; 5] = ["`fn` null", "fn (null", "With `fn`", "a null fn
 const NOT_ANSWERS: [&str; 5] =["LUMA_E_ARGUMENT", "LUMA_E_THREAD", "LUMA_E_HANDLE", "LUMA_E_LIMIT", "LUMA_E_CANCELLED"];
 
 /// The statuses (`LUMA_OK`, `LUMA_PENDING`, `LUMA_E_*`) a comment names, in order, each once.
+/// The minor version a table member's comment starts with (`1.4. Game thread. ...` is 4); 0 with none.
+pub fn since_of(comment: &str) -> u32 {
+    let rest = comment.trim_start();
+    let Some((major, rest)) = rest.split_once('.') else { return 0 };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || !rest[digits.len()..].starts_with('.') {
+        return 0;
+    }
+    digits.parse().unwrap_or(0)
+}
+
+impl Face {
+    /// The minor version that added the function `name` (0 for a name the face does not have).
+    pub fn since(&self, name: &str) -> u32 {
+        self.functions.iter().find(|f| f.name == name).map_or(0, |f| f.since)
+    }
+
+    /// The version's major, as its import names it.
+    pub fn major(&self) -> &str {
+        self.version.split_once('.').map_or(self.version.as_str(), |(major, _)| major)
+    }
+}
+
 fn statuses_in(comment: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in comment.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
@@ -1750,7 +1820,8 @@ impl Face {
             members.push(FnPtr { comment: member_comment(header, table, i, 4), ..f.clone() });
         }
         for f in &members {
-            let made = face.make_fn(f, &named, &known, &members);
+            let mut made = face.make_fn(f, &named, &known, &members);
+            made.permission = permission_in(&f.comment, header).filter(|(p, _)| face.permission.as_ref() != Some(p));
             face.functions.push(made);
         }
         face.read_streams(header, service, &own);
@@ -1839,13 +1910,25 @@ impl Face {
             }
             _ => None,
         };
+        // `data: ..., as STOPPED's`: the data is the named kind's, so the header's words for it are that kind's.
+        let data_said = match comment.find(", as ").map(|at| &comment[at + ", as ".len()..]) {
+            Some(rest) if rest.contains("'s") => {
+                let other = &rest[..rest.find("'s").unwrap_or(0)];
+                let other_case = format!("_EVENT_{other}");
+                let found = (!other.is_empty() && other.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+                    .then(|| header.enums.iter().flat_map(|e| e.cases.iter()).find(|(c, _, _)| c.starts_with("LUMA_") && c.ends_with(&other_case)).map(|(_, _, c)| c.clone()))
+                    .flatten();
+                found.unwrap_or_else(|| comment.clone())
+            }
+            _ => comment.clone(),
+        };
         let mut fields = Vec::new();
         for n in names {
             let ty = match n.as_str() {
                 "socket" => handle.cloned().ok_or_else(|| format!("events: {up}'s socket, and the member gives no handle"))?,
-                "data" if comment.contains("UTF-8 text") => STy::Text,
+                "data" if says_text(&data_said) => STy::Text,
                 // A struct of the header (`data, a LumaCaptureCameraFrame (valid during the call)`): the script's copy.
-                "data" => match comment.find("data, a Luma").map(|at| &comment[at + "data, a ".len()..]) {
+                "data" => match data_said.find("data, a Luma").map(|at| &data_said[at + "data, a ".len()..]) {
                     Some(rest) => {
                         let c = &rest[..rest.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(rest.len())];
                         own(c).filter(|n| self.structs.contains_key(n)).map(STy::Struct).ok_or_else(|| format!("events: {up}'s data is a {c}, no struct of the service"))?
@@ -1943,6 +2026,19 @@ impl Face {
                     continue;
                 }
             }
+            // Rows of a fixed count (`char stars[8][96]`, `float v[3][3]`): a list of texts or vectors, read whole.
+            if let (Some(n), Some(m)) = (d.array, d.inner) {
+                let item = match &d.ty {
+                    CT { base, ptrs: 0, .. } if base == "char" => Some(STy::Text),
+                    CT { base, ptrs: 0, .. } if base == "float" && (2..=4).contains(&m) => Some(STy::Vec(m as u8)),
+                    _ => None,
+                };
+                match item.filter(|_| (1..=64).contains(&n)) {
+                    Some(item) => fields.push((d.name.clone(), STy::List(Box::new(item)))),
+                    None => self.unreadable.push((format!("{name}.{}", d.name), format!("an array of {n} arrays of {m} {}", d.ty.base))),
+                }
+                continue;
+            }
             let ty = match (&d.ty, d.array) {
                 (CT { base, ptrs: 0, .. }, Some(_)) if base == "char" => STy::Text,
                 (CT { base, ptrs: 0, .. }, Some(n @ 2..=4)) if base == "float" => STy::Vec(n as u8),
@@ -2021,6 +2117,8 @@ impl Face {
             ranges: ranges_in(&f.comment, &f.params),
             comment: f.comment.clone(),
             c: f.clone(),
+            since: since_of(&f.comment),
+            permission: None,
         };
         let not = |why: String| Shape::NotCallable(Unfit::Form(why));
         let unfit = |param: &str, why: ParamWhy, c_type: String| Shape::NotCallable(Unfit::Param { param: param.to_string(), why, c_type });
@@ -2115,6 +2213,11 @@ impl Face {
                         return unfit(&d.name, ParamWhy::Buffer, format!("{}*", t.base));
                     }
                     params.push(SParam::Value { name: d.name.clone(), ty: if t.base == "char" { STy::Text } else { STy::Bytes } });
+                    i += 2;
+                    continue;
+                }
+                if buffer && fixed_text_room(&f.comment, ps, i, &f.result).is_some() {
+                    outs.push(STy::Text);
                     i += 2;
                     continue;
                 }
@@ -2282,7 +2385,7 @@ impl Face {
         }
         let comment = &self.events.get(kind)?.1;
         let says = comment.contains("`data`") || comment.contains("data the ") || comment.contains("data its ") || (comment.contains("data: ") && !comment.contains("data: none"));
-        says.then(|| (if comment.contains("UTF-8 text") { STy::Text } else { STy::Bytes }, None))
+        says.then(|| (if says_text(comment) { STy::Text } else { STy::Bytes }, None))
     }
 
     pub fn function(&self, name: &str) -> Option<&SFn> {

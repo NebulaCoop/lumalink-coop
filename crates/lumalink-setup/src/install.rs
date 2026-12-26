@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Installing, updating and removing LumaLink, for the signed-in user only: no administrator, nothing outside the
 //! user's own folders (and on Windows the user's own registry).
 //!
@@ -36,6 +38,35 @@ const ASIDE: &str = ".lumalink-old";
 static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 
 /// LumaLink's icon as a PNG of `size` (128, 256 or 512; build.rs draws them), for Linux's menu and macOS's bundle.
+/// Text in a property list or XML file.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// .luma and .lumas: Nebula's types (CONTRACT-M1-M2 10), declared as imported (Nebula owns them) and opened
+    /// by LumaLink at the rank "Alternate", so it is in "Open With" and never the default.
+    pub(crate) fn document_types() -> String {
+        let types = [("dev.nebula.luma", "luma", "LumaLink.Setup.FileType"), ("dev.nebula.lumas", "lumas", "LumaLink.Setup.FileTypePack")];
+        let mut out = String::from("\t<key>CFBundleDocumentTypes</key>\n\t<array>\n");
+        for (uti, _, row) in types {
+            out.push_str(&format!(
+                "\t\t<dict>\n\t\t\t<key>CFBundleTypeName</key>\n\t\t\t<string>{}</string>\n\t\t\t<key>CFBundleTypeRole</key>\n\t\t\t<string>Editor</string>\n\t\t\t<key>LSHandlerRank</key>\n\t\t\t<string>Alternate</string>\n\t\t\t<key>LSItemContentTypes</key>\n\t\t\t<array>\n\t\t\t\t<string>{uti}</string>\n\t\t\t</array>\n\t\t</dict>\n",
+                plist_text(&lumalink_core::text::say_in(0, row, &[]))
+            ));
+        }
+        out.push_str("\t</array>\n\t<key>UTImportedTypeDeclarations</key>\n\t<array>\n");
+        for (uti, ending, row) in types {
+            out.push_str(&format!(
+                "\t\t<dict>\n\t\t\t<key>UTTypeIdentifier</key>\n\t\t\t<string>{uti}</string>\n\t\t\t<key>UTTypeDescription</key>\n\t\t\t<string>{}</string>\n\t\t\t<key>UTTypeConformsTo</key>\n\t\t\t<array>\n\t\t\t\t<string>public.zip-archive</string>\n\t\t\t</array>\n\t\t\t<key>UTTypeTagSpecification</key>\n\t\t\t<dict>\n\t\t\t\t<key>public.filename-extension</key>\n\t\t\t\t<array>\n\t\t\t\t\t<string>{ending}</string>\n\t\t\t\t</array>\n\t\t\t</dict>\n\t\t</dict>\n",
+                plist_text(&lumalink_core::text::say_in(0, row, &[]))
+            ));
+        }
+        out.push_str("\t</array>\n");
+        out
+    }
+
 #[cfg(unix)]
 fn icon_png(size: u32) -> &'static [u8] {
     match size {
@@ -97,18 +128,7 @@ pub fn install(choices: &Choices, progress: &dyn Progress) -> Result<()> {
         bail!(say!("LumaLink.Setup.Empty", setup = update::package_name(VERSION)));
     }
     std::fs::create_dir_all(folder).map_err(|e| anyhow::anyhow!(say!("LumaLink.Setup.CannotWrite", folder = folder.display(), why = e)))?;
-    // A running LumaLink (a window, `lumalink lsp` in an editor, a build's clang) holds its files. It is waited for a
-    // moment (an update starts while the window it replaces closes), then named, as Uninstall names it.
-    let start = std::time::Instant::now();
-    loop {
-        match system::in_use(own_files(folder)).first() {
-            None => break,
-            Some(first) if start.elapsed() >= HELD_FOR => {
-                bail!(say!("LumaLink.Setup.InUse", file = first.display(), why = say!("LumaLink.Setup.Running")))
-            }
-            Some(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
-        }
-    }
+    until_free(folder, Need::Move, HELD_FOR)?;
     remove_set_aside(folder);
     let whole: u64 = (0..archive.len()).filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.size())).sum();
     let mut done = 0u64;
@@ -187,13 +207,15 @@ pub fn install(choices: &Choices, progress: &dyn Progress) -> Result<()> {
     written.extend(system::register(choices, folder_size(folder).saturating_sub(linked))?);
     // What the last install wrote and this one did not.
     if let Ok(last) = std::fs::read_to_string(folder.join(MANIFEST)) {
+        let mut gone = Vec::new();
         for relative in last.lines().filter(|l| !l.is_empty() && !written.contains(*l)) {
             let path = folder.join(relative);
             if path.starts_with(folder) && !relative.contains("..") {
                 remove_or_set_aside(&path);
+                gone.push(path);
             }
         }
-        remove_empty_folders(folder);
+        remove_own_empty_folders(folder, &gone);
     }
     let list: String = written.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(folder.join(MANIFEST), list)?;
@@ -286,19 +308,22 @@ fn files_under(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Removes the empty folders under `folder` (deepest first), never `folder` itself.
-fn remove_empty_folders(folder: &Path) {
-    fn walk(dir: &Path, top: bool) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                walk(&entry.path(), false);
-            }
-        }
-        if !top {
-            let _ = std::fs::remove_dir(dir);
+/// Removes the folders under `folder` that held LumaLink's `files`, each when that leaves it empty (deepest first),
+/// never `folder` itself: a folder of the person's own in the install folder stays, empty or not, since the install
+/// folder may be one they chose with their own things in it.
+fn remove_own_empty_folders(folder: &Path, files: &[PathBuf]) {
+    let mut held = BTreeSet::new();
+    for file in files {
+        let mut at = file.parent();
+        while let Some(dir) = at.filter(|d| *d != folder && d.starts_with(folder)) {
+            held.insert(dir.to_path_buf());
+            at = dir.parent();
         }
     }
-    walk(folder, true);
+    // A folder sorts before the folders in it, so the reverse order empties the deepest first.
+    for dir in held.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 fn folder_size(folder: &Path) -> u64 {
@@ -320,48 +345,104 @@ fn present(path: &Path) -> bool {
 /// The files an install wrote in `folder` (its list; for an install without one, LumaLink's own names), the files
 /// moved aside, and the list itself. Nothing else in the folder is LumaLink's.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = match std::fs::read_to_string(folder.join(MANIFEST)) {
-        Ok(list) => list.lines().filter(|l| !l.is_empty() && !l.contains("..")).map(|l| folder.join(l)).collect(),
-        Err(_) => [CLI, GUI, SETUP_NAME, "LICENSE", "README.md"]
-            .iter()
-            .map(|n| folder.join(n))
-            .chain(["toolchain", "lumakit", "licenses"].iter().flat_map(|d| files_under(&folder.join(d))))
-            .collect(),
-    };
-    out.extend(files_under(folder).into_iter().filter(|f| f.to_string_lossy().ends_with(ASIDE)));
-    out.push(folder.join(MANIFEST));
+    let mut out = listed_files(folder);
     out.retain(|f| present(f) && !f.is_dir());
     out
 }
 
-/// The files of `found` that a running program holds (a LumaLink window, `lumalink lsp` in an editor, a build). Only
-/// Windows keeps a running program's file from being removed.
-pub fn in_use(found: &Found) -> Vec<PathBuf> {
-    system::in_use(own_files(&found.folder))
+/// [`own_files`] with those that are gone already: an uninstall that stopped has left their empty folders.
+fn listed_files(folder: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match std::fs::read_to_string(folder.join(MANIFEST)) {
+        Ok(list) => list.lines().filter(|l| inside(l)).map(|l| folder.join(l)).collect(),
+        Err(_) => [CLI, GUI, SETUP_NAME, "LICENSE", "NOTICE", "README.md"]
+            .iter()
+            .map(|n| folder.join(n))
+            .chain(["toolchain", "lumakit", "licenses", "targets"].iter().flat_map(|d| files_under(&folder.join(d))))
+            .collect(),
+    };
+    out.extend(files_under(folder).into_iter().filter(|f| f.to_string_lossy().ends_with(ASIDE)));
+    out.push(folder.join(MANIFEST));
+    out
 }
 
-/// Removes LumaLink: its files (and its folder when nothing else is in it), its records in the system, and its
-/// settings (`update::data_folder`).
-pub fn uninstall(found: &Found) -> Result<()> {
-    let busy = in_use(found);
-    if let Some(first) = busy.first() {
-        bail!(say!("LumaLink.Setup.InUse", file = first.display(), why = say!("LumaLink.Setup.Running")));
+/// Whether a line of the install's list names a place inside the install folder: a relative path of plain names only.
+/// An absolute path, a drive, `..` or `.` is not one of the files an install writes, so it is never removed.
+fn inside(line: &str) -> bool {
+    !line.is_empty() && Path::new(line).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// What is about to be done with LumaLink's programs, and so what must be free first (asked on Windows alone).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// An install moves the old files aside ([`put`]). Windows lets a running program's file be moved, so an update
+    /// goes on while an editor runs `lumalink lsp`; a file another program has open may not be moved.
+    Move,
+    /// An uninstall removes them, and a running program's file cannot be removed.
+    Remove,
+}
+
+/// Waits until LumaLink's programs in `folder` are free for `need`, for up to `limit`, then names the first one that is
+/// not. The antivirus scan holds a file for a moment right after a build has run it, and the window an update replaces
+/// is still closing; a LumaLink window, `lumalink lsp` in an editor and a build's clang run for longer.
+fn until_free(folder: &Path, need: Need, limit: std::time::Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match system::in_use(own_files(folder), need).first() {
+            None => return Ok(()),
+            Some(first) if start.elapsed() >= limit => {
+                bail!(say!("LumaLink.Setup.InUse", file = first.display(), why = say!("LumaLink.Setup.Running")))
+            }
+            Some(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
     }
+}
+
+/// The install's own files in `folder` in the order an uninstall removes them: the command line program, the Setup and
+/// the list of files last (the system's record goes after them all). An uninstall that stops at a file has then left
+/// what the next one needs.
+fn removal_order(folder: &Path, mut own: Vec<PathBuf>) -> Vec<PathBuf> {
+    let last = [CLI, SETUP_NAME, MANIFEST].map(|name| folder.join(name));
+    own.sort_by_key(|f| last.iter().position(|l| l == f).map_or(0, |place| place + 1));
+    own
+}
+
+/// Whether `found` can be removed now: an error names the program that is in use ([`until_free`]).
+pub fn removable(found: &Found) -> Result<()> {
+    until_free(&found.folder, Need::Remove, HELD_FOR)
+}
+
+/// Removes LumaLink: its files (and its folder when nothing else is in it), its records in the system, its added
+/// targets and imported game files (`targets::remove_own`), and its own files in its data folder
+/// (`update::remove_own_data`); a folder goes only when nothing else is in it.
+pub fn uninstall(found: &Found) -> Result<()> {
+    removable(found)?;
     system::unregister(found)?;
+    remove_files(&found.folder)?;
+    // On Windows and Apple's systems the targets are in the data folder, so they go first.
+    if let Some(targets) = lumalink_core::targets::targets_folder() {
+        lumalink_core::targets::remove_own(&targets);
+    }
+    if let Some(data) = update::data_folder() {
+        update::remove_own_data(&data);
+    }
+    system::forget();
+    Ok(())
+}
+
+/// Removes LumaLink's files from `folder` and the folders that leaves empty, `folder` too. When a file cannot be
+/// removed it stops there, and can be run again ([`removal_order`]).
+fn remove_files(folder: &Path) -> Result<()> {
     let me = std::env::current_exe().unwrap_or_default();
-    for file in own_files(&found.folder) {
+    let listed = listed_files(folder);
+    for file in removal_order(folder, own_files(folder)) {
         // On Windows this Setup's own file goes once it has ended (main: the copy in the temporary folder).
         if cfg!(windows) && same_file(&file, &me) {
             continue;
         }
         patiently(|| std::fs::remove_file(&file)).map_err(|e| anyhow::anyhow!(say!("LumaLink.Setup.InUse", file = file.display(), why = e)))?;
     }
-    remove_empty_folders(&found.folder);
-    let _ = std::fs::remove_dir(&found.folder);
-    if let Some(data) = update::data_folder() {
-        let _ = std::fs::remove_dir_all(data);
-    }
-    system::forget();
+    remove_own_empty_folders(folder, &listed);
+    let _ = std::fs::remove_dir(folder);
     Ok(())
 }
 
@@ -380,6 +461,10 @@ pub mod system {
     // Each name split where it would read as a text row's id (text::tests).
     /// LumaLink's file type for "Open with".
     const PROG_ID: &str = concat!("LumaLink", ".Mod");
+    /// The modpack's (CONTRACT-M1-M2 10: Nebula's own is `Nebula.LumaPack`).
+    const PACK_PROG_ID: &str = concat!("LumaLink", ".Modpack");
+    /// Each file type LumaLink is in "Open with" for: its ending, LumaLink's ProgID for it and the type's name row.
+    const TYPES: [(&str, &str, &str); 2] = [(".luma", PROG_ID, "LumaLink.Setup.FileType"), (".lumas", PACK_PROG_ID, "LumaLink.Setup.FileTypePack")];
     /// The shortcuts' file name.
     const SHORTCUT: &str = concat!("LumaLink", ".lnk");
 
@@ -432,14 +517,16 @@ pub mod system {
         key.set_value("EstimatedSize", &((size / 1024).min(u64::from(u32::MAX)) as u32))?;
         key.set_value("NoRepair", &1u32)?;
 
-        // .luma: LumaLink in "Open with"; the default (Nebula's, when it is installed) stays.
+        // .luma and .lumas: LumaLink in "Open with"; the default (Nebula's, when it is installed) stays.
         let classes = r"Software\Classes";
-        let (progid, _) = hkcu().create_subkey(format!(r"{classes}\{PROG_ID}"))?;
-        progid.set_value("", &say!("LumaLink.Setup.FileType"))?;
-        progid.create_subkey("DefaultIcon")?.0.set_value("", &format!("{},0", gui.display()))?;
-        progid.create_subkey(r"shell\open\command")?.0.set_value("", &format!("{} \"%1\"", quoted(&gui)))?;
-        let (open_with, _) = hkcu().create_subkey(format!(r"{classes}\.luma\OpenWithProgids"))?;
-        open_with.set_raw_value(PROG_ID, &RegValue { bytes: vec![], vtype: RegType::REG_NONE })?;
+        for (ending, prog_id, name) in TYPES {
+            let (progid, _) = hkcu().create_subkey(format!(r"{classes}\{prog_id}"))?;
+            progid.set_value("", &lumalink_core::text::say(name, &[]))?;
+            progid.create_subkey("DefaultIcon")?.0.set_value("", &format!("{},0", gui.display()))?;
+            progid.create_subkey(r"shell\open\command")?.0.set_value("", &format!("{} \"%1\"", quoted(&gui)))?;
+            let (open_with, _) = hkcu().create_subkey(format!(r"{classes}\{ending}\OpenWithProgids"))?;
+            open_with.set_raw_value(prog_id, &RegValue { bytes: vec![], vtype: RegType::REG_NONE })?;
+        }
         shell::associations_changed();
 
         set_path(folder, choices.path)?;
@@ -462,15 +549,18 @@ pub mod system {
         for link in [shell::programs_folder(), shell::desktop_folder()].into_iter().flatten() {
             let _ = std::fs::remove_file(link.join(SHORTCUT));
         }
-        let _ = hkcu().delete_subkey_all(format!(r"Software\Classes\{PROG_ID}"));
-        if let Ok(key) = hkcu().open_subkey_with_flags(r"Software\Classes\.luma\OpenWithProgids", winreg::enums::KEY_ALL_ACCESS) {
-            let _ = key.delete_value(PROG_ID);
-        }
-        // The keys LumaLink's entry was in go once nothing else is in them (Nebula keeps its own there).
-        for key in [r"Software\Classes\.luma\OpenWithProgids", r"Software\Classes\.luma"] {
-            let empty = hkcu().open_subkey(key).and_then(|k| k.query_info()).is_ok_and(|info| info.values == 0 && info.sub_keys == 0);
-            if empty {
-                let _ = hkcu().delete_subkey(key);
+        for (ending, prog_id, _) in TYPES {
+            let _ = hkcu().delete_subkey_all(format!(r"Software\Classes\{prog_id}"));
+            let open_with = format!(r"Software\Classes\{ending}\OpenWithProgids");
+            if let Ok(key) = hkcu().open_subkey_with_flags(&open_with, winreg::enums::KEY_ALL_ACCESS) {
+                let _ = key.delete_value(prog_id);
+            }
+            // The keys LumaLink's entry was in go once nothing else is in them (Nebula keeps its own there).
+            for key in [open_with, format!(r"Software\Classes\{ending}")] {
+                let empty = hkcu().open_subkey(&key).and_then(|k| k.query_info()).is_ok_and(|info| info.values == 0 && info.sub_keys == 0);
+                if empty {
+                    let _ = hkcu().delete_subkey(&key);
+                }
             }
         }
         shell::associations_changed();
@@ -483,16 +573,22 @@ pub mod system {
         let _ = hkcu().delete_subkey_all(UNINSTALL_KEY);
     }
 
-    /// Of `files`, the programs another process is running (a running program's file opens for no one else: share
-    /// mode 0 fails).
-    pub fn in_use(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    /// Of `files`, the programs (those moved aside too) that are not free for `need`.
+    ///
+    /// A file another program has open refuses to be opened alone (share mode 0). A running program's file does not:
+    /// Windows closes it once the program is loaded, and refuses only to open it for writing (32, 33) while it runs.
+    /// Any other refusal to write (5: a read-only file, no rights) says nothing about that.
+    pub(super) fn in_use(files: Vec<PathBuf>, need: Need) -> Vec<PathBuf> {
         use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_ALL: u32 = 7;
         let me = std::env::current_exe().unwrap_or_default();
+        let open = |f: &Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(f).is_err();
+        let runs = |f: &Path| std::fs::OpenOptions::new().write(true).share_mode(SHARE_ALL).open(f).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)));
         files
             .into_iter()
-            .filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll")))
+            .filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll")) || (need == Need::Remove && f.to_string_lossy().ends_with(ASIDE)))
             .filter(|f| !same_file(f, &me))
-            .filter(|f| std::fs::OpenOptions::new().read(true).share_mode(0).open(f).is_err() && f.exists())
+            .filter(|f| (open(f) || (need == Need::Remove && runs(f))) && f.exists())
             .collect()
     }
 
@@ -520,7 +616,7 @@ pub mod system {
     }
 
     fn from_wide(bytes: &[u8]) -> String {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
         String::from_utf16_lossy(&units[..end])
     }
@@ -702,6 +798,9 @@ pub mod system {
     /// Nebula's type for a .luma (Nebula's platform/linux/dev.nebula.galaxy.xml).
     #[cfg(not(target_os = "macos"))]
     const LUMA_TYPE: &str = "application/x-nebula-luma";
+    /// Nebula's type for a .lumas modpack (CONTRACT-M1-M2 10).
+    #[cfg(not(target_os = "macos"))]
+    const LUMAS_TYPE: &str = "application/x-nebula-lumas";
 
     fn home() -> PathBuf {
         std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).unwrap_or_else(|| PathBuf::from("/"))
@@ -779,7 +878,7 @@ pub mod system {
     }
 
     /// A running program's file can be replaced and removed here.
-    pub fn in_use(_files: Vec<PathBuf>) -> Vec<PathBuf> {
+    pub(super) fn in_use(_files: Vec<PathBuf>, _need: Need) -> Vec<PathBuf> {
         Vec::new()
     }
 
@@ -1020,7 +1119,7 @@ pub mod system {
                 out.push_str(&format!("Comment[{locale}]={}\n", value(&text)));
             }
             out.push_str(&format!("Icon={APP_ID}\nExec={} %F\nTerminal=false\nCategories=Development;\n", exec_argument(&folder.join(GUI))));
-            out.push_str(&format!("MimeType={LUMA_TYPE};\nStartupWMClass={APP_ID}\n"));
+            out.push_str(&format!("MimeType={LUMA_TYPE};{LUMAS_TYPE};\nStartupWMClass={APP_ID}\n"));
             if !in_menu {
                 // Only "Open with" lists it.
                 out.push_str("NoDisplay=true\n");
@@ -1033,14 +1132,17 @@ pub mod system {
         }
 
         pub fn type_definition() -> String {
-            let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- LumaLink Setup: Nebula's type of a .luma, for \"Open with\". -->\n");
+            let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- LumaLink Setup: Nebula's types of a .luma and a .lumas, for \"Open with\". -->\n");
             out.push_str("<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n");
-            out.push_str(&format!("  <mime-type type=\"{LUMA_TYPE}\">\n"));
-            out.push_str(&format!("    <comment>{}</comment>\n", xml(&lumalink_core::text::say_in(0, "LumaLink.Setup.FileType", &[]))));
-            for (locale, text) in translations("LumaLink.Setup.FileType") {
-                out.push_str(&format!("    <comment xml:lang=\"{locale}\">{}</comment>\n", xml(&text)));
+            for (kind, row, glob) in [(LUMA_TYPE, "LumaLink.Setup.FileType", "*.luma"), (LUMAS_TYPE, "LumaLink.Setup.FileTypePack", "*.lumas")] {
+                out.push_str(&format!("  <mime-type type=\"{kind}\">\n"));
+                out.push_str(&format!("    <comment>{}</comment>\n", xml(&lumalink_core::text::say_in(0, row, &[]))));
+                for (locale, text) in translations(row) {
+                    out.push_str(&format!("    <comment xml:lang=\"{locale}\">{}</comment>\n", xml(&text)));
+                }
+                out.push_str(&format!("    <sub-class-of type=\"application/zip\"/>\n    <glob pattern=\"{glob}\"/>\n  </mime-type>\n"));
             }
-            out.push_str("    <sub-class-of type=\"application/zip\"/>\n    <glob pattern=\"*.luma\"/>\n  </mime-type>\n</mime-info>\n");
+            out.push_str("</mime-info>\n");
             out
         }
 
@@ -1135,8 +1237,9 @@ pub mod system {
                  \t<key>CFBundleShortVersionString</key>\n\t<string>{numbers}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n\
                  \t<key>CFBundleExecutable</key>\n\t<string>LumaLink</string>\n\t<key>CFBundleIconFile</key>\n\t<string>LumaLink</string>\n\
                  \t<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>\n\t<key>NSHighResolutionCapable</key>\n\t<true/>\n\
-                 \t<key>NSHumanReadableCopyright</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
-                xml(&lumalink_core::text::say_in(0, "LumaLink.Setup.Tagline", &[]))
+                 \t<key>NSHumanReadableCopyright</key>\n\t<string>{}</string>\n{}</dict>\n</plist>\n",
+                xml(lumalink_core::update::COPYRIGHT),
+                crate::install::document_types()
             )
         }
 
@@ -1274,19 +1377,71 @@ pub mod system {
         fn the_desktop_entry_quotes_its_program_and_names_the_type() {
             let entry = desktop::entry(Path::new("/home/a/my $tools/lumalink"), false);
             assert!(entry.contains(r#"Exec="/home/a/my \\$tools/lumalink/lumalink-gui" %F"#), "{entry}");
-            assert!(entry.contains("MimeType=application/x-nebula-luma;") && entry.contains("NoDisplay=true"), "{entry}");
+            assert!(entry.contains("MimeType=application/x-nebula-luma;application/x-nebula-lumas;") && entry.contains("NoDisplay=true"), "{entry}");
             assert!(entry.contains("Comment[de]=") && entry.contains("Comment[ja]="), "{entry}");
             assert!(!desktop::entry(Path::new("/x"), true).contains("NoDisplay"));
             assert_eq!(desktop::exec_argument(Path::new("/a/100%")), r#""/a/100%%""#);
             let types = desktop::type_definition();
             assert!(types.contains("<glob pattern=\"*.luma\"/>") && types.contains("xml:lang=\"zh_TW\""), "{types}");
+            assert!(types.contains("<mime-type type=\"application/x-nebula-lumas\">") && types.contains("<glob pattern=\"*.lumas\"/>"), "{types}");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// macOS: both types declared as Nebula's, LumaLink at the rank "Alternate" (Open With, never the default), and
+    /// the property list's tags balanced.
+    #[test]
+    fn the_bundle_opens_both_types_as_an_alternate() {
+        let types = super::document_types();
+        assert_eq!(types.matches("<string>Alternate</string>").count(), 2, "{types}");
+        for (uti, ending) in [("dev.nebula.luma", "luma"), ("dev.nebula.lumas", "lumas")] {
+            assert_eq!(types.matches(&format!("<string>{uti}</string>")).count(), 2, "{uti}: {types}");
+            assert!(types.contains(&format!("<string>{ending}</string>")), "{types}");
+        }
+        for tag in ["array", "dict", "key", "string"] {
+            assert_eq!(types.matches(&format!("<{tag}>")).count(), types.matches(&format!("</{tag}>")).count(), "{tag}: {types}");
+        }
+        assert!(!types.contains("Owner") && !types.contains("Default"), "{types}");
+    }
+
     use super::*;
+
+    /// M-163: only plain relative lines of the install's list are taken as its files; an absolute path, a drive, `..`
+    /// or `.` never is, so uninstall cannot remove a file outside the install folder.
+    #[test]
+    fn the_install_list_names_only_files_inside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("LumaLink");
+        std::fs::create_dir_all(folder.join("toolchain")).unwrap();
+        std::fs::write(folder.join("toolchain").join("clang"), "x").unwrap();
+        let outside = dir.path().join("keep.txt");
+        std::fs::write(&outside, "x").unwrap();
+        let absolute = outside.to_string_lossy().into_owned();
+        let list = format!("toolchain/clang\n{absolute}\n../keep.txt\n./toolchain/clang\nC:keep.txt\n/keep.txt\n\n");
+        std::fs::write(folder.join(MANIFEST), list).unwrap();
+        let mut found: Vec<String> = own_files(&folder).iter().map(|f| f.strip_prefix(&folder).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        found.sort();
+        assert_eq!(found, [MANIFEST.to_string(), "toolchain/clang".to_string()]);
+    }
+
+    /// N-4041: only the folders LumaLink's files were in go, when empty; an empty folder of the person's own in the
+    /// install folder stays (fails before: every empty folder under it was removed).
+    #[test]
+    fn only_lumalinks_own_empty_folders_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Tools");
+        for d in ["toolchain/bin", "lumakit/source", "my projects/empty", "notes"] {
+            std::fs::create_dir_all(folder.join(d)).unwrap();
+        }
+        std::fs::write(folder.join("notes/keep.txt"), "mine").unwrap();
+        let files = [folder.join("toolchain/bin/clang"), folder.join("lumakit/source/camera.lum"), folder.join("lumalink")];
+        remove_own_empty_folders(&folder, &files);
+        assert!(!folder.join("toolchain").exists() && !folder.join("lumakit").exists(), "LumaLink's emptied folders go");
+        assert!(folder.join("my projects/empty").is_dir(), "the person's empty folder stays");
+        assert!(folder.join("notes/keep.txt").is_file() && folder.is_dir());
+    }
 
     #[test]
     fn a_file_put_over_its_place_replaces_it() {
@@ -1319,6 +1474,110 @@ mod tests {
         // The old file was moved aside on the way; the next Setup removes it.
         remove_set_aside(dir.path());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// An uninstall right after a build: the antivirus scan still holds the build's linker for a moment. It is waited
+    /// for, and only a program that stays in use is named.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_held_for_a_moment_is_not_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let linker = dir.path().join("ld.lld.exe");
+        std::fs::write(&linker, "linker").unwrap();
+        std::fs::write(dir.path().join(MANIFEST), "ld.lld.exe\n").unwrap();
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&linker).unwrap();
+
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        removable(&Found { folder: dir.path().to_path_buf(), version: String::new() }).unwrap();
+        release.join().unwrap();
+
+        let held = hold();
+        let refused = until_free(dir.path(), Need::Remove, Duration::from_millis(300)).unwrap_err().to_string();
+        assert!(refused.contains("ld.lld.exe"), "{refused}");
+        drop(held);
+    }
+
+    /// `lumalink lsp` in an editor while LumaLink is removed or updated, with a program that really runs (a copy of
+    /// Windows' `sort`, which reads until its input ends): the uninstall is refused until it ends, also once an update
+    /// has moved its file aside; the update itself goes on.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_stops_an_uninstall_and_not_an_update() {
+        use std::process::{Child, Command, Stdio};
+        struct Ends(Child);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join(CLI);
+        std::fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("sort.exe"), &program).unwrap();
+        std::fs::write(dir.path().join(MANIFEST), format!("{CLI}\n")).unwrap();
+        let found = Found { folder: dir.path().to_path_buf(), version: String::new() };
+        let refused = || until_free(dir.path(), Need::Remove, std::time::Duration::from_millis(300)).map_err(|e| e.to_string());
+        removable(&found).unwrap();
+
+        let mut running = Ends(Command::new(&program).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        assert!(running.0.try_wait().unwrap().is_none(), "the program runs");
+        let why = refused().unwrap_err();
+        assert!(why.contains(CLI), "{why}");
+
+        // An update: the running program's file is moved aside and the new one takes its place.
+        until_free(dir.path(), Need::Move, HELD_FOR).unwrap();
+        let new = dir.path().join("lumalink.exe.new");
+        std::fs::write(&new, "new").unwrap();
+        put(&new, &program).unwrap();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new");
+        assert!(running.0.try_wait().unwrap().is_none(), "the program still runs");
+        let why = refused().unwrap_err();
+        assert!(why.contains(ASIDE), "{why}");
+
+        drop(running);
+        removable(&found).unwrap();
+    }
+
+    /// A program that starts while LumaLink is removed stops the uninstall at its file. What is needed to run it again is
+    /// still there then, and the next one leaves nothing, the folders the first one emptied too.
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_uninstall_is_finished_by_the_next() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("LumaLink");
+        for f in ["LICENSE", "lumakit/source/net/a.lum", "toolchain/bin/clang.exe", SETUP_NAME] {
+            std::fs::create_dir_all(folder.join(f).parent().unwrap()).unwrap();
+            std::fs::write(folder.join(f), f).unwrap();
+        }
+        std::fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("sort.exe"), folder.join(CLI)).unwrap();
+        std::fs::write(folder.join(MANIFEST), format!("LICENSE\n{SETUP_NAME}\n{CLI}\nlumakit/source/net/a.lum\ntoolchain/bin/clang.exe\n")).unwrap();
+        let mut running = Command::new(folder.join(CLI)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let stopped = remove_files(&folder);
+        let left: Vec<bool> = [CLI, SETUP_NAME, MANIFEST].iter().map(|f| folder.join(f).is_file()).collect();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(stopped.unwrap_err().to_string().contains(CLI));
+        assert_eq!(left, [true; 3], "the program, the Setup and the list");
+        remove_files(&folder).unwrap();
+        assert!(!folder.exists(), "left: {:?}", files_under(&folder));
+    }
+
+    /// An uninstall that stops at a file leaves the program, the Setup and the list for the next one.
+    #[test]
+    fn the_setup_and_its_list_are_removed_last() {
+        let folder = Path::new("LumaLink");
+        let own = ["LICENSE", SETUP_NAME, MANIFEST, GUI, CLI, "targets/mine/tools/deep/x", "toolchain/bin/clang"].map(|f| folder.join(f)).to_vec();
+        let nested = folder.join("targets").join(CLI);
+        let order = removal_order(folder, own.into_iter().chain([nested.clone()]).collect());
+        assert_eq!(order[order.len() - 3..], [folder.join(CLI), folder.join(SETUP_NAME), folder.join(MANIFEST)]);
+        assert_eq!(order[..5], [folder.join("LICENSE"), folder.join(GUI), folder.join("targets/mine/tools/deep/x"), folder.join("toolchain/bin/clang"), nested]);
     }
 
     /// A new file that never frees leaves the old one in its place.

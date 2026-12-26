@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Compiles LumaLink's own lines from `text/LumaLinkText.tsv` (id, then the game's 14 languages, the layout of
 //! Nebula's `localization/NebulaText.tsv`) into the library. The build fails when a row lacks a language (EuEnglish may
 //! be empty: it is then UsEnglish's), when an id is there twice, or when a language's placeholders differ from
@@ -81,4 +83,53 @@ fn main() {
     out.push_str("];\n");
     let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("lumalink_text.rs");
     std::fs::write(dest, out).unwrap();
+    release(&manifest);
+    templates(&manifest);
+}
+
+/// The project templates (`templates/<name>/`, src/templates.rs) built in: every file of each, in path order.
+fn templates(manifest: &std::path::Path) {
+    let root = manifest.join("templates");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut files: Vec<(String, String, PathBuf)> = vec![];
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+            let rel: Vec<String> = path.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            files.push((rel[0].clone(), rel[1..].join("/"), path));
+        }
+    }
+    files.sort();
+    let mut out = String::from("static FILES: &[(&str, &str, &[u8])] = &[\n");
+    for (template, path, full) in &files {
+        let _ = writeln!(out, "    ({template:?}, {path:?}, include_bytes!({:?})),", full.display().to_string());
+    }
+    out.push_str("];\n");
+    let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("templates.rs");
+    std::fs::write(dest, out).unwrap();
+}
+
+/// The Nebula release of the tree LumaLink links (`project(Nebula VERSION x.y.z` in nebula/CMakeLists.txt): the
+/// release its validator, cooker and own target are, never a number kept by hand.
+fn release(manifest: &std::path::Path) {
+    let cmake = manifest.join("../../nebula/CMakeLists.txt");
+    println!("cargo:rerun-if-changed={}", cmake.display());
+    let text = std::fs::read_to_string(&cmake).unwrap_or_else(|e| panic!("{}: {e}", cmake.display()));
+    let at = text.find("project(Nebula VERSION ").unwrap_or_else(|| panic!("{}: no project(Nebula VERSION", cmake.display()));
+    let rest = &text[at + "project(Nebula VERSION ".len()..];
+    let version: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    if version.split('.').count() != 3 || version.split('.').any(|p| p.is_empty()) {
+        panic!("{}: the Nebula release {version:?} is not major.minor.patch", cmake.display());
+    }
+    let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("nebula_release.rs");
+    std::fs::write(dest, format!("/// The Nebula release of the linked tree.
+pub const RELEASE: &str = {version:?};
+")).unwrap();
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 // LumaLink's icon, drawn in code (no picture files): a sky-blue rounded square with two white four-point sparkles.
 // Build scripts include this file: lumalink-gui's (the window's icon and the program's), lumalink-setup's and lumalink's.
 // tools/icon_files.py draws the same icon as files for the README and web pages (assets/icon): change both together.
@@ -107,7 +109,7 @@ mod icon {
         out.extend_from_slice(&0u32.to_le_bytes()); // version
         out.extend_from_slice(&0u32.to_le_bytes()); // characteristics
         out.extend_from_slice(data);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }

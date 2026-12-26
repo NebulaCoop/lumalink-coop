@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! `lumalink lsp`: the Language Server Protocol over stdin and stdout, for any editor that speaks it
 //! (VS Code, Neovim, Helix, Zed...). Each message is `Content-Length: <n>` then a blank line then n bytes of JSON-RPC.
 //! What it answers is [`crate::editor`]'s: each module's diagnostics as `lumalink build` gives them (their S-codes and
@@ -5,11 +7,11 @@
 //! interface, an SDK header, or the game's reference page), references, rename, signature help, a module's outline,
 //! a search of the mod's and the game's names, and formatting in the one style.
 
-use crate::editor::{self, Analysis, GameView, Kind, Place, RenameRefused};
+use crate::editor::{self, Analysis, GameView, Kind, Lines, Place, RenameRefused};
 use lumascript::ast::Pos;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The most names a workspace search gives.
@@ -36,8 +38,14 @@ pub fn read_message(input: &mut impl BufRead) -> std::io::Result<Option<Value>> 
             }
         }
     }
-    let mut body = vec![0u8; length.unwrap_or(0)];
-    input.read_exact(&mut body)?;
+    // Read as it comes, not made at the size the header says: a length past the input is its end, not an
+    // allocation of that size.
+    let length = length.unwrap_or(0);
+    let mut body = Vec::new();
+    (&mut *input).take(length as u64).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    }
     Ok(Some(serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
@@ -49,15 +57,23 @@ pub fn write_message(output: &mut impl Write, message: &Value) -> std::io::Resul
     output.flush()
 }
 
-/// A `file:` URI's path (percent-decoded; `file:///C:/x` is `C:/x` on Windows).
+/// A `file:` URI's path (percent-decoded; `file:///C:/x` is `C:/x` on Windows). A host other than `localhost` is a
+/// share's server: `file://server/share/x` is `//server/share/x`, as editors on Windows name a file on a network share
+/// (N-4040).
 pub fn uri_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+    let after = uri.strip_prefix("file://")?;
+    let rest = match after.strip_prefix("localhost/") {
+        Some(local) => format!("/{local}"),
+        None if after.starts_with('/') => after.to_string(),
+        None => format!("//{after}"),
+    };
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&raw[i + 1..i + 3]).ok()?, 16) {
+            // Two hex digits; anything else (a character of more than one byte too) leaves the `%` as it is.
+            if let Some(b) = std::str::from_utf8(&raw[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 bytes.push(b);
                 i += 3;
                 continue;
@@ -72,10 +88,13 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(text))
 }
 
-/// A path as a `file:` URI.
+/// A path as a `file:` URI; a share's (`//server/share/x`) has its server as the host (`file://server/share/x`).
 pub fn path_uri(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::from(if text.starts_with('/') { "file://" } else { "file:///" });
+    let (mut out, text) = match text.strip_prefix("//") {
+        Some(share) => (String::from("file://"), share.to_string()),
+        None => (String::from(if text.starts_with('/') { "file://" } else { "file:///" }), text),
+    };
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
             out.push(b as char);
@@ -86,7 +105,8 @@ pub fn path_uri(path: &Path) -> String {
     out
 }
 
-/// The protocol's place (line from 0, character in UTF-16 units) as the compiler's (both from 1, in characters).
+/// The protocol's place (line from 0, character in UTF-16 units) as the compiler's (both from 1, in characters). A
+/// line past what a `Pos` holds is the last it holds, past every text.
 pub fn to_pos(text: &str, line: u64, character: u64) -> Pos {
     let l = text.split('\n').nth(line as usize).unwrap_or("");
     let (mut units, mut chars) = (0u64, 0u32);
@@ -97,18 +117,26 @@ pub fn to_pos(text: &str, line: u64, character: u64) -> Pos {
         units += c.len_utf16() as u64;
         chars += 1;
     }
-    Pos { line: line as u32 + 1, col: chars + 1 }
+    Pos { line: u32::try_from(line).map_or(u32::MAX, |l| l.saturating_add(1)), col: chars + 1 }
 }
 
 /// The compiler's place as the protocol's.
 pub fn from_pos(text: &str, at: Pos) -> Value {
-    let l = text.split('\n').nth(at.line.saturating_sub(1) as usize).unwrap_or("").trim_end_matches('\r');
-    let units: usize = l.chars().take(at.col.saturating_sub(1) as usize).map(char::len_utf16).sum();
+    from_pos_in(&Lines::new(text), at)
+}
+
+/// [`from_pos`] on a text's lines found once (N-4063: each place was found from the text's start).
+fn from_pos_in(lines: &Lines, at: Pos) -> Value {
+    let units: usize = lines.line(at.line).chars().take(at.col.saturating_sub(1) as usize).map(char::len_utf16).sum();
     json!({ "line": at.line.saturating_sub(1), "character": units })
 }
 
 fn range(text: &str, from: Pos, to: Pos) -> Value {
-    json!({ "start": from_pos(text, from), "end": from_pos(text, to) })
+    range_in(&Lines::new(text), from, to)
+}
+
+fn range_in(lines: &Lines, from: Pos, to: Pos) -> Value {
+    json!({ "start": from_pos_in(lines, from), "end": from_pos_in(lines, to) })
 }
 
 /// CompletionItemKind and SymbolKind number them differently.
@@ -301,7 +329,7 @@ impl Server {
                         places.retain(|p| *p != def);
                     }
                 }
-                Ok(Value::Array(places.iter().map(|p| self.location(p)).collect()))
+                Ok(Value::Array(self.locations(&places)))
             }
             "textDocument/prepareRename" => {
                 let Some((a, m, pos, text)) = self.place(file.as_deref(), at()) else { return Ok(Value::Null) };
@@ -320,9 +348,9 @@ impl Server {
                 let Some((a, m, pos, _)) = self.place(file.as_deref(), at()) else { return Ok(Value::Null) };
                 let places = a.rename(m, pos, new, &self.game).map_err(|why| (-32602, self.refusal(why)))?;
                 let mut changes: serde_json::Map<String, Value> = serde_json::Map::new();
+                let texts = self.texts_of(&places);
                 for p in &places {
-                    let text = self.text_of(&p.file);
-                    let edit = json!({ "range": range(&text, p.at, p.end), "newText": new });
+                    let edit = json!({ "range": range_in(&Lines::new(&texts[&p.file]), p.at, p.end), "newText": new });
                     changes.entry(path_uri(&p.file)).or_insert_with(|| json!([])).as_array_mut().expect("a list").push(edit);
                 }
                 Ok(json!({ "changes": changes }))
@@ -369,7 +397,8 @@ impl Server {
             }
             "textDocument/documentSymbol" => {
                 let Some((a, m, _, text)) = self.place(file.as_deref(), (0, 0)) else { return Ok(json!([])) };
-                Ok(Value::Array(a.outline(m).iter().map(|s| symbol(&text, s)).collect()))
+                let lines = Lines::new(&text);
+                Ok(Value::Array(a.outline(m).iter().map(|s| symbol(&lines, s)).collect()))
             }
             "workspace/symbol" => {
                 let query = params.get("query").and_then(Value::as_str).unwrap_or("");
@@ -399,8 +428,10 @@ impl Server {
                 if styled == text {
                     return Ok(json!([]));
                 }
-                let lines = text.split('\n').count() - 1;
-                let last = text.rsplit('\n').next().unwrap_or("").encode_utf16().count();
+                // The old text's end as the editor counts it (N-4064: a file of lone CRs was one line here).
+                let shown = Lines::new(&text);
+                let lines = shown.count() - 1;
+                let last = shown.line(shown.count() as u32).encode_utf16().count();
                 Ok(json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": lines, "character": last } }, "newText": styled }]))
             }
             _ if method.starts_with("$/") => Ok(Value::Null),
@@ -426,6 +457,24 @@ impl Server {
         json!({ "uri": path_uri(&p.file), "range": range(&text, p.at, p.end) })
     }
 
+    /// Each file of `places` read once (N-4063: a file was read again for each place in it).
+    fn texts_of(&self, places: &[Place]) -> HashMap<PathBuf, String> {
+        let mut texts = HashMap::new();
+        for p in places {
+            if !texts.contains_key(&p.file) {
+                texts.insert(p.file.clone(), self.text_of(&p.file));
+            }
+        }
+        texts
+    }
+
+    /// The locations of `places`, each file read and its lines found once.
+    fn locations(&self, places: &[Place]) -> Vec<Value> {
+        let texts = self.texts_of(places);
+        let lines: HashMap<&PathBuf, Lines> = texts.iter().map(|(file, text)| (file, Lines::new(text))).collect();
+        places.iter().map(|p| json!({ "uri": path_uri(&p.file), "range": range_in(&lines[&p.file], p.at, p.end) })).collect()
+    }
+
     /// The mod's reading, the module and the compiler's place for a request at (line, character) in `file`; None for a
     /// file that is no module of a mod (no luma.json above it, or not under its `source/`).
     fn place(&self, file: Option<&Path>, (line, character): (u64, u64)) -> Option<(&Analysis, usize, Pos, String)> {
@@ -443,10 +492,10 @@ impl Server {
         let modules = editor::modules(&root, &self.open);
         let analysis = Analysis::new(&root, modules, &self.game);
         let mut now = Vec::new();
-        let diagnostic = |text: &str, d: &lumascript::Diagnostic| {
-            let len = editor::name_len(text, d.at);
+        let diagnostic = |lines: &Lines, d: &lumascript::Diagnostic| {
+            let len = lines.name_len(d.at);
             json!({
-                "range": range(text, d.at, Pos { line: d.at.line, col: d.at.col + len }),
+                "range": range_in(lines, d.at, Pos { line: d.at.line, col: d.at.col + len }),
                 "severity": if lumascript::diag::is_note(d.code) { 3 } else { 1 },
                 "code": format!("S{:04}", d.code),
                 "source": "lumalink",
@@ -454,17 +503,19 @@ impl Server {
             })
         };
         for (m, module) in analysis.modules.iter().enumerate() {
-            let diagnostics: Vec<Value> = analysis.diags[m].iter().map(|d| diagnostic(&module.text, d)).collect();
+            let lines = Lines::new(&module.text);
+            let diagnostics: Vec<Value> = analysis.diags[m].iter().map(|d| diagnostic(&lines, d)).collect();
             notes.push(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": path_uri(&module.file), "diagnostics": diagnostics } }));
             now.push(module.file.clone());
         }
         let manifest = root.join("luma.json");
         let manifest_text = self.text_of(&manifest);
+        let manifest_lines = Lines::new(&manifest_text);
         let outside: Vec<Value> = analysis
             .outside
             .iter()
             .map(|(what, d)| {
-                let mut v = diagnostic(&manifest_text, d);
+                let mut v = diagnostic(&manifest_lines, d);
                 v["message"] = json!(format!("{what}: {}", v["message"].as_str().unwrap_or("")));
                 v
             })
@@ -493,15 +544,15 @@ fn word_start(text: &str, at: Pos) -> Pos {
     Pos { line: at.line, col: col as u32 + 1 }
 }
 
-fn symbol(text: &str, s: &editor::OutlineItem) -> Value {
-    let selection = range(text, s.name_at, Pos { line: s.name_at.line, col: s.name_at.col + s.name_len });
-    let whole = range(text, s.start.min(s.name_at), s.end.max(Pos { line: s.name_at.line, col: s.name_at.col + s.name_len }));
+fn symbol(lines: &Lines, s: &editor::OutlineItem) -> Value {
+    let selection = range_in(lines, s.name_at, Pos { line: s.name_at.line, col: s.name_at.col + s.name_len });
+    let whole = range_in(lines, s.start.min(s.name_at), s.end.max(Pos { line: s.name_at.line, col: s.name_at.col + s.name_len }));
     let mut v = json!({ "name": s.name, "kind": kind_number(s.kind, false), "range": whole, "selectionRange": selection });
     if !s.detail.is_empty() {
         v["detail"] = json!(s.detail);
     }
     if !s.children.is_empty() {
-        v["children"] = Value::Array(s.children.iter().map(|c| symbol(text, c)).collect());
+        v["children"] = Value::Array(s.children.iter().map(|c| symbol(lines, c)).collect());
     }
     v
 }
@@ -606,6 +657,12 @@ mod tests {
     fn uris_and_paths_go_both_ways() {
         assert_eq!(uri_path("file:///C:/mods/a%20b/main.lum"), Some(PathBuf::from("C:/mods/a b/main.lum")));
         assert_eq!(uri_path("file:///home/x/main.lum"), Some(PathBuf::from("/home/x/main.lum")));
+        // N-4040: a file on a network share, both ways (fails before: `server/share/m.lum`, a path from the current
+        // folder, and `file:////server/...`, a URI no editor gives).
+        assert_eq!(uri_path("file://server/share/mods/m.lum"), Some(PathBuf::from("//server/share/mods/m.lum")));
+        assert_eq!(path_uri(Path::new("//server/share/mods/m.lum")), "file://server/share/mods/m.lum");
+        assert_eq!(uri_path(&path_uri(Path::new("//server/share/a b.lum"))), Some(PathBuf::from("//server/share/a b.lum")));
+        assert_eq!(uri_path("file://localhost/home/x/main.lum"), Some(PathBuf::from("/home/x/main.lum")));
         assert_eq!(path_uri(Path::new("/home/x/a b.lum")), "file:///home/x/a%20b.lum");
     }
 
@@ -773,5 +830,104 @@ mod tests {
 
         // References without the declaration: the two uses.
         assert_eq!(answer(&said, 14).as_array().unwrap().len(), 2);
+    }
+
+    /// A message whose length is more than the input holds, or more than memory could, is the input's end (an
+    /// error), never an allocation of that size or a panic; a length that is no number is no message (M13).
+    #[test]
+    fn a_message_of_impossible_length_ends_the_input() {
+        for length in ["18446744073709551615", "9223372036854775807", "4294967296", "100"] {
+            let input = format!("Content-Length: {length}\r\n\r\n{{\"jsonrpc\": \"2.0\"}}");
+            let got = read_message(&mut std::io::Cursor::new(input.into_bytes()));
+            assert!(got.is_err(), "{length}: {got:?}");
+        }
+        for length in ["99999999999999999999999", "-1", "x", ""] {
+            let input = format!("Content-Length: {length}\r\n\r\n{{\"jsonrpc\": \"2.0\"}}");
+            let got = read_message(&mut std::io::Cursor::new(input.into_bytes()));
+            assert!(matches!(got, Ok(None)), "{length}: {got:?}");
+        }
+        // A body that is not JSON is a message of nothing; the next one is read.
+        let input = b"Content-Length: 3\r\n\r\n{{{Content-Length: 2\r\n\r\n{}".to_vec();
+        let mut r = std::io::Cursor::new(input);
+        assert_eq!(read_message(&mut r).unwrap(), Some(Value::Null));
+        assert_eq!(read_message(&mut r).unwrap(), Some(json!({})));
+    }
+
+    /// Places past every end (the largest line and character the protocol can send, a line past the text), wrong
+    /// URIs and params of the wrong shape: every request is answered and the server goes on (M13).
+    #[test]
+    fn every_request_with_a_place_or_uri_out_of_reach_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("luma.json"), r#"{"id":"test.mod","version":"1.0.0"}"#).unwrap();
+        std::fs::create_dir_all(dir.path().join("source")).unwrap();
+        let main = dir.path().join("source").join("main.lum");
+        let text = "fn f(a: i32) -> i32 {\n    return a + 1\n}\n\non start {\n    log \"é🎮 {f(1)}\"\n}\n";
+        std::fs::write(&main, text).unwrap();
+        let uri = path_uri(&main);
+        let methods = [
+            "textDocument/hover",
+            "textDocument/definition",
+            "textDocument/references",
+            "textDocument/prepareRename",
+            "textDocument/rename",
+            "textDocument/completion",
+            "textDocument/signatureHelp",
+            "textDocument/documentSymbol",
+            "textDocument/formatting",
+            "workspace/symbol",
+        ];
+        let places: [(u64, u64); 9] = [(0, 0), (5, 9), (5, 10), (5, 11), (6, 1), (7, 0), (4_294_967_295, 0), (4_294_967_296, 3), (u64::MAX, u64::MAX)];
+        let uris = [uri.as_str(), "", "file://", "file:///", "file:///%", "file:///%zz", "file:///%aé/x.lum", "file:///%C3", "file://server", "http://x/y.lum", "file:///C:", "file:///C:/no/such/mod/source/main.lum"];
+        let mut messages = vec![json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} })];
+        messages.push(json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": { "uri": uri, "text": text } } }));
+        let mut id = 1;
+        for method in methods {
+            for (line, character) in places {
+                let mut r = request(id, method, &uri, (line, character));
+                r["params"]["newName"] = json!("g");
+                r["params"]["query"] = json!("f");
+                messages.push(r);
+                id += 1;
+            }
+            for u in uris {
+                messages.push(request(id, method, u, (1, 4)));
+                id += 1;
+            }
+            // Params of the wrong shape: none, a list, a number, a negative place, a text place.
+            for params in [Value::Null, json!([1, 2]), json!(7), json!({ "textDocument": { "uri": uri }, "position": { "line": -1, "character": -5 } }), json!({ "textDocument": { "uri": 3 }, "position": { "line": "1", "character": "2" } })] {
+                messages.push(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+                id += 1;
+            }
+        }
+        for change in [json!(null), json!([]), json!([{ "text": 5 }]), json!([{ "text": "fn" }])] {
+            messages.push(json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri }, "contentChanges": change } }));
+            messages.push(request(id, "textDocument/hover", &uri, (0, 1)));
+            id += 1;
+        }
+        messages.push(json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": { "changes": [{ "uri": "file:///%" }, { "uri": 4 }, {}] } }));
+        messages.push(json!({ "jsonrpc": "2.0", "id": id, "method": "no/such/method", "params": {} }));
+        id += 1;
+        // The mod was read and still is: its outline, after all of the above, has `f`.
+        let outline = id;
+        messages.push(json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri }, "contentChanges": [{ "text": text }] } }));
+        messages.push(request(outline, "textDocument/documentSymbol", &uri, (0, 0)));
+        id += 1;
+        let said = session(GameView::default(), &messages);
+        assert!(answer(&said, outline).as_array().is_some_and(|s| s.iter().any(|s| s["name"] == "f")), "{}", answer(&said, outline));
+        for n in 0..id {
+            assert!(said.iter().any(|m| m["id"] == n), "no answer {n}: {}", messages.iter().find(|m| m["id"] == n).unwrap());
+        }
+    }
+
+    /// The protocol's largest line is past every text: no overflow, and no wrap to a line that exists.
+    #[test]
+    fn a_line_past_what_a_place_holds_stays_past_the_text() {
+        assert_eq!(to_pos("a\nb", 4_294_967_295, 0), Pos { line: u32::MAX, col: 1 });
+        assert_eq!(to_pos("a\nb", 4_294_967_296, 0), Pos { line: u32::MAX, col: 1 });
+        assert_eq!(to_pos("a\nb", u64::MAX, u64::MAX), Pos { line: u32::MAX, col: 1 });
+        assert_eq!(to_pos("a\nbc", 1, u64::MAX), Pos { line: 2, col: 3 });
+        // A `%` not followed by two hex digits is itself, even before a character of more than one byte.
+        assert_eq!(uri_path("file:///x/%aé.lum"), Some(PathBuf::from("/x/%aé.lum")));
+        assert_eq!(uri_path("file:///x/%"), Some(PathBuf::from("/x/%")));
     }
 }

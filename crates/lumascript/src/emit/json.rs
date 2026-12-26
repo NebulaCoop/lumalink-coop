@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! json: `json.Value` literals, `json.encode`, `json.decode<T>` as one generated reader per type
 //! (`lm_jd_<n>`, no interpretation of the data's shape at run time beyond lumart's reader), and json.Value's methods.
 //!
@@ -146,13 +148,13 @@ impl<'a> Gen<'a> {
             ExprKind::Paren(x) => self.json_pieces(fx, x, out)?,
             ExprKind::Number(text) => match json_number(text) {
                 Some(n) => put(out, n.as_bytes()),
-                None => return self.not_yet(fx, e, "this number in JSON"),
+                None => return self.not_yet(fx, e, ny!("JsonNumber")),
             },
             ExprKind::Neg(x) => {
-                let ExprKind::Number(text) = &x.kind else { return self.not_yet(fx, e, "this value in JSON") };
+                let ExprKind::Number(text) = &x.kind else { return self.not_yet(fx, e, ny!("JsonValue")) };
                 match json_number(text) {
                     Some(n) => put(out, format!("-{n}").as_bytes()),
-                    None => return self.not_yet(fx, e, "this number in JSON"),
+                    None => return self.not_yet(fx, e, ny!("JsonNumber")),
                 }
             }
             ExprKind::True => put(out, b"true"),
@@ -160,7 +162,7 @@ impl<'a> Gen<'a> {
             ExprKind::None => put(out, b"null"),
             ExprKind::Str(lit) => {
                 if lit.prefix != StrPrefix::None && lit.prefix != StrPrefix::Raw {
-                    return self.not_yet(fx, e, "bytes in JSON");
+                    return self.not_yet(fx, e, ny!("JsonBytes"));
                 }
                 if lit.parts.iter().all(|p| matches!(p, StrPart::Text(_))) {
                     let mut bytes = Vec::new();
@@ -194,7 +196,7 @@ impl<'a> Gen<'a> {
             ExprKind::Braces(entries) => {
                 put(out, b"{");
                 for (i, (k, v)) in entries.iter().enumerate() {
-                    let Some(v) = v else { return self.not_yet(fx, e, "a set in JSON") };
+                    let Some(v) = v else { return self.not_yet(fx, e, ny!("JsonSet")) };
                     if i > 0 {
                         put(out, b", ");
                     }
@@ -226,7 +228,7 @@ impl<'a> Gen<'a> {
     /// when it does not read, or when anything but white space follows.
     pub(super) fn json_decode(&mut self, fx: &mut Fx, e: &Expr, data: &str, dt: &Ty, t: &Ty) -> Ex {
         if !matches!(t, Ty::Opt(_)) {
-            return self.not_yet(fx, e, "json.decode of this type");
+            return self.not_yet(fx, e, ny!("DecodeType"));
         }
         let (p, n) = match dt {
             Ty::Bytes => (format!("lumart_bytes_p({data})"), format!("lumart_list_n({data})")),
@@ -235,15 +237,21 @@ impl<'a> Gen<'a> {
         self.json_read_whole(fx, e, &p, &n, t).map(|(r, _)| r)
     }
 
-    /// `keep(value)`: the value as json handed to LumaCore's `keep` (reload.md 4); true when kept. Over 1 MiB encoded
-    /// (or no memory in the game) is false and one line in the mod log.
+    /// `keep(value)`: the value as json handed to LumaCore's `keep` (reload.md 4); true when kept. Not kept is false
+    /// and one line in the mod log naming the cause: over 1 MiB encoded, or the core's refusal (M-139).
     pub(super) fn keep_value(&mut self, fx: &mut Fx, e: &Expr, x: &str, xt: &Ty, arg: &Expr) -> Ex {
         let text = self.json_encode(fx, e, x, xt, arg)?;
         let r = fx.fresh("uint8_t");
-        fx.emit(format!(
-            "{r} = lumart_text_n({text}) <= 1048576u && luma_rt_core->keep(luma_rt_self, lumart_text_p({text}), (uint32_t)lumart_text_n({text})) == 0;"
-        ));
-        fx.emit(format!("if (!{r}) lumart_log(\"keep: the value was not kept (more than 1 MiB as json)\");"));
+        let k = fx.fresh("int32_t");
+        fx.emit(format!("{r} = 0;"));
+        fx.emit(format!("if (lumart_text_n({text}) > 1048576u) {{"));
+        fx.emit("    lumart_log(\"keep: the value was not kept (more than 1 MiB as json)\");".into());
+        fx.emit("} else {".into());
+        fx.emit(format!("    {k} = luma_rt_core->keep(luma_rt_self, lumart_text_p({text}), (uint32_t)lumart_text_n({text}));"));
+        fx.emit(format!("    if ({k} == 0) {r} = 1;"));
+        fx.emit(format!("    else if ({k} == -3) lumart_log(\"keep: the value was not kept (not on the game thread)\");"));
+        fx.emit("    else lumart_log(\"keep: the value was not kept (no memory in the game)\");".into());
+        fx.emit("}".into());
         Ok(r)
     }
 
@@ -478,11 +486,13 @@ impl<'a> Gen<'a> {
                 for (v, n) in self.game_enum_values(en) {
                     chain.push_str(&format!("if ({}) {place} = (int32_t){n}; else ", text_is(&name, &v)));
                 }
-                dx.emit(format!("{chain}{{ lm_st = 2; goto lm_out; }}"));
+                // A value the enum does not name: its number, as json.encode writes it (M-130).
+                let num = dx.fresh_kept("int64_t");
+                dx.emit(format!("{chain}if (lumart_text_parse_i64({name}, &{num}) && {num} >= INT32_MIN && {num} <= INT32_MAX) {place} = (int32_t){num}; else {{ lm_st = 2; goto lm_out; }}"));
             }
             other => {
-                let what = format!("json.decode of {}", self.ty_text(other));
-                return self.not_yet(dx, e, &what);
+                let what = ny!("DecodeOf", "type" => self.ty_text(other));
+                return self.not_yet(dx, e, what);
             }
         }
         Ok(())
@@ -588,15 +598,18 @@ impl<'a> Gen<'a> {
                         for (v, n) in self.game_enum_values(en) {
                             chain.push_str(&format!("if ({}) {key} = (int32_t){n}; else ", text_is(&name, &v)));
                         }
+                        // A value the enum does not name: its number, as json.encode writes it (M-130).
+                        let num = dx.fresh_kept("int64_t");
+                        chain.push_str(&format!("if (lumart_text_parse_i64({name}, &{num}) && {num} >= INT32_MIN && {num} <= INT32_MAX) {key} = (int32_t){num}; else "));
                     }
-                    _ => return self.not_yet(dx, e, "a map key of an enum with values in JSON"),
+                    _ => return self.not_yet(dx, e, ny!("JsonEnumKey")),
                 }
                 dx.emit(format!("{chain}{{ lm_st = 2; goto lm_out; }}"));
                 dx.emit(format!("lm_rel_lumart_text(&{name});"));
             }
             other => {
-                let what = format!("json.decode of a map keyed by {}", self.ty_text(other));
-                return self.not_yet(dx, e, &what);
+                let what = ny!("DecodeMapKeyed", "type" => self.ty_text(other));
+                return self.not_yet(dx, e, what);
             }
         }
         Ok(())
@@ -702,7 +715,7 @@ impl<'a> Gen<'a> {
                 fx.fail_if(&call);
                 fx.emit(format!("{r}.some = {some};"));
             }
-            _ => return self.not_yet(fx, e, &format!("json.Value.{name}()")),
+            _ => return self.not_yet(fx, e, ny!("MethodOf", "type" => "json.Value".to_string(), "name" => name.to_string())),
         }
         Ok(r)
     }

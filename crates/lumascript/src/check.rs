@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The checker. Part (b), here: each module's items,
 //! its `use`s, and its declarations (every written type resolved; structs, enums, classes, options, states). Part
 //! (c), `body`: every expression typed and every name resolved. Every error names its place; one mistake is said
@@ -88,10 +90,13 @@ pub fn std_source() -> Source {
 }
 
 /// A library mod the mod `use`s, by source (docs/modding/language/compiled-form.md): its id and its modules.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Library {
     pub id: String,
     pub modules: Vec<Source>,
+    /// The permissions its functions' comments name ([`crate::lumi::permissions`]): a call to one from a mod that
+    /// does not ask for it is noted (S0164) as a call to the service would be, when the game names the permission.
+    pub permissions: Vec<crate::lumi::Permission>,
 }
 
 /// An option of `luma.json` (luma-format `options`).
@@ -122,12 +127,15 @@ pub struct ModFacts<'a> {
     /// The content a content literal may name (docs/modding/language/language.md, section 10); None outside a mod's build (a check of loose modules),
     /// and then content literals are not checked.
     pub content: Option<&'a ContentNames>,
+    /// The permissions luma.json asks for (their names); None outside a mod's build, and then calls that need one are
+    /// not checked.
+    pub permissions: Option<&'a [String]>,
 }
 
 impl<'a> ModFacts<'a> {
     /// Facts with no needs, options, C headers or content: a module checked against the game alone.
     pub fn of_game(game: &'a Game) -> ModFacts<'a> {
-        ModFacts { needs: &[], options: &[], c_headers: &[], game, content: None }
+        ModFacts { needs: &[], options: &[], c_headers: &[], game, content: None, permissions: None }
     }
 }
 
@@ -326,6 +334,20 @@ pub fn service_type(services: &crate::svc::Services, service: &str, name: &str) 
     None
 }
 
+/// Every service function's form as a script calls it, by service and function in the faces' order: what
+/// `lumalink services --forms` prints for the services' pages. The form is None for a function a script does not
+/// call by name (a take, one set by `on`, one no script can call); the second, `wait ...`, is there for a request a
+/// task may wait.
+pub fn service_forms(services: &crate::svc::Services) -> Vec<(String, String, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    for (name, face) in &services.faces {
+        for f in &face.functions {
+            out.push((name.clone(), f.name.clone(), body::service_form(face, f), body::service_wait_form(face, f)));
+        }
+    }
+    out
+}
+
 /// One module's scope after part (b).
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
@@ -381,11 +403,42 @@ struct Checker<'a> {
     /// Part (c): the game's enum values by every name a script may write for one (`Enum::Value`, and an unscoped
     /// enum's `Value` in the enum's own scope), made once.
     game_values: HashMap<String, body::GameValue>,
+    /// Part (g): the calls whose needs are proved where they are, said after every body.
+    needs: body::Needs,
+    /// What is left of [`NEAR_BUDGET`] for this check's unknown names.
+    near_budget: usize,
+    /// Module values on the path of the work list of [`body`], their reads being found: one read while another's value
+    /// is walked closes a cycle (N-4032; one only waiting on the list is no cycle, N-4043).
+    listed: std::collections::HashSet<ItemRef>,
+    /// Walks that only look for what a value reads (part c's work list): while one runs nothing is said or marked said.
+    quiet: u32,
+    /// Each virtual's direct overrides by the function facts, (name, signature) to the rows that override it: made
+    /// the first time `every override of` asks (N-4033).
+    overriders: std::cell::OnceCell<HashMap<(String, String), Vec<(String, String)>>>,
+    /// Each item's members by name, made the first time a use asks ([`MemberIndex`]).
+    member_index: MemberIndexes,
+    /// The mod's state machines by class and name, made the first time a `go` or `is_state` asks ([`Machines`]).
+    machines: std::cell::OnceCell<Machines>,
+    /// The names of the classes of the mod and of the libraries it uses, in ASCII lower case, made the first time a
+    /// `make` asks (N-4046).
+    class_names: std::cell::OnceCell<std::collections::HashSet<String>>,
+}
+
+/// The mod's `states` items, found once a check: each `go` and `is_state` finds its machine and state in constant time,
+/// where a scan of every item of every module made each cost the mod's size (N-4044).
+#[derive(Debug, Default)]
+pub(crate) struct Machines {
+    /// Each class's machines, in module and item order.
+    pub(crate) of_class: HashMap<ItemRef, Vec<ItemRef>>,
+    /// A class's machine by its name (the first of the name).
+    pub(crate) by_name: HashMap<(ItemRef, String), ItemRef>,
+    /// Each machine's states by name.
+    pub(crate) states: HashMap<ItemRef, std::collections::HashSet<String>>,
 }
 
 /// Checks a mod's modules (part b) against its libraries and facts.
 pub fn check(modules: &[Source], libraries: &[Library], facts: ModFacts<'_>) -> Checked {
-    let mut c = Checker { modules, libraries, facts, out: Checked::default(), hiding_noted: Default::default(), inferred: HashMap::new(), inferring: Default::default(), noted: Default::default(), lib_locals: Vec::new(), game_values: HashMap::new() };
+    let mut c = Checker { modules, libraries, facts, out: Checked::default(), hiding_noted: Default::default(), inferred: HashMap::new(), inferring: Default::default(), noted: Default::default(), lib_locals: Vec::new(), game_values: HashMap::new(), needs: Default::default(), near_budget: NEAR_BUDGET, listed: Default::default(), quiet: 0, overriders: Default::default(), member_index: Default::default(), machines: Default::default(), class_names: Default::default() };
     c.out.option_index = c.facts.options.iter().enumerate().map(|(i, o)| (o.key.clone(), i as u32)).collect();
     if let Some(content) = c.facts.content {
         if let Some(models) = content.names.get("model") {
@@ -442,6 +495,7 @@ pub fn check(modules: &[Source], libraries: &[Library], facts: ModFacts<'_>) -> 
         }
     }
     c.value_cycles();
+    c.type_depths();
     // Pass 4: bodies (part c).
     body::bodies(&mut c);
     c.out.diags.sort_by_key(|d| (module_order(modules, &d.0), d.1.at));
@@ -483,7 +537,7 @@ pub fn why_phrase(why: &NotCrossing) -> &'static str {
 }
 
 /// The language's own type names and how many type arguments each takes.
-const BUILTIN_TYPES: [(&str, usize); 29] = [
+const BUILTIN_TYPES: [(&str, usize); 30] = [
     ("bool", 0),
     ("i8", 0),
     ("i16", 0),
@@ -505,6 +559,8 @@ const BUILTIN_TYPES: [(&str, usize); 29] = [
     ("color", 0),
     ("text", 0),
     ("bytes", 0),
+    // A task's handle (`start f()`); `task` is a keyword, and the parser gives it here as this name.
+    ("task", 0),
     ("list", 1),
     ("set", 1),
     // Content values: a name of the mod's content (`model "x"`), a text at run time.
@@ -558,11 +614,27 @@ pub fn type_text(t: &ast::Type) -> String {
     s
 }
 
+/// How many known names one check compares unknown names with, in all, for their nearest (N-4027). A file of thousands
+/// of mistakes among thousands of names would otherwise compare each with each; past this, a mistake is said without
+/// the nearest names. A real module's mistakes never come near it.
+pub const NEAR_BUDGET: usize = 1_000_000;
+
 /// The names nearest `name` among `known` (within a third of its length in edits, at least one and at most three), at
-/// most three, closest first.
-pub fn nearest<'k>(name: &str, known: impl Iterator<Item = &'k str>) -> Vec<&'k str> {
+/// most three, closest first. Each known name looked at takes one from `budget`; none left, none are found.
+pub fn nearest<'k>(name: &str, known: impl Iterator<Item = &'k str>, budget: &mut usize) -> Vec<&'k str> {
     let limit = (name.chars().count() / 3).clamp(1, 3);
-    let mut found: Vec<(usize, &str)> = known.filter(|k| *k != name).filter_map(|k| Some((edits(name, k, limit)?, k))).collect();
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for k in known {
+        if *budget == 0 {
+            return Vec::new();
+        }
+        *budget -= 1;
+        if k != name {
+            if let Some(d) = edits(name, k, limit) {
+                found.push((d, k));
+            }
+        }
+    }
     found.sort();
     found.dedup();
     found.into_iter().take(3).map(|(_, k)| k).collect()
@@ -588,6 +660,97 @@ fn edits(a: &str, b: &str, limit: usize) -> Option<usize> {
     (d <= limit && (d > 0 || a != b)).then_some(d.max(1))
 }
 
+/// The places of each name in one list of an item (its fields, functions, cases, a class's members), first declared
+/// first: a use finds its member in constant time, where a scan of the list made each use of a large item cost its size
+/// (N-4035).
+#[derive(Debug, Default)]
+pub(crate) struct Names(HashMap<String, Vec<usize>>);
+
+impl Names {
+    fn add(&mut self, name: &str, at: usize) {
+        self.0.entry(name.to_string()).or_default().push(at);
+    }
+
+    /// Every place of `name` in the list, first declared first.
+    pub(crate) fn of(&self, name: &str) -> &[usize] {
+        self.0.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The first place of `name` in the list.
+    pub(crate) fn first(&self, name: &str) -> Option<usize> {
+        self.of(name).first().copied()
+    }
+
+    fn of_fields(fields: &[ast::Field]) -> Self {
+        let mut names = Names::default();
+        for (i, f) in fields.iter().enumerate() {
+            names.add(&f.name.name, i);
+        }
+        names
+    }
+}
+
+/// An item's lists by name ([`Names`]).
+#[derive(Debug, Default)]
+pub(crate) struct MemberIndex {
+    /// A struct's fields.
+    pub(crate) fields: Names,
+    /// A struct's functions.
+    pub(crate) fns: Names,
+    /// An enum's cases.
+    pub(crate) cases: Names,
+    /// The fields of each of an enum's cases, by the case's place.
+    pub(crate) case_fields: Vec<Names>,
+    /// A class's members: a binding under each name its pattern binds, a function or an override under its name (a
+    /// hook has none).
+    pub(crate) members: Names,
+}
+
+impl MemberIndex {
+    pub(crate) fn of(item: &ast::Item) -> Self {
+        let mut index = MemberIndex::default();
+        match &item.kind {
+            ItemKind::Struct(s) => {
+                index.fields = Names::of_fields(&s.fields);
+                for (i, f) in s.fns.iter().enumerate() {
+                    index.fns.add(&f.name.name, i);
+                }
+            }
+            ItemKind::Enum(e) => {
+                for (k, c) in e.cases.iter().enumerate() {
+                    index.cases.add(&c.name.name, k);
+                    index.case_fields.push(Names::of_fields(&c.fields));
+                }
+            }
+            ItemKind::Class(cd) => {
+                for (i, m) in cd.members.iter().enumerate() {
+                    match m {
+                        ClassMember::Binding(b) => {
+                            let mut idents = Vec::new();
+                            pattern_names(&b.pattern, &mut idents);
+                            for n in idents {
+                                index.members.add(&n.name, i);
+                            }
+                        }
+                        ClassMember::Fn(f) | ClassMember::Override(f) => index.members.add(&f.name.name, i),
+                        ClassMember::Hook(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        index
+    }
+}
+
+/// The member indexes made so far, by item.
+pub(crate) type MemberIndexes = std::cell::RefCell<HashMap<ItemRef, std::rc::Rc<MemberIndex>>>;
+
+/// `item`'s index (at `at`), made the first time it is asked.
+pub(crate) fn members_of(made: &MemberIndexes, at: ItemRef, item: &ast::Item) -> std::rc::Rc<MemberIndex> {
+    made.borrow_mut().entry(at).or_insert_with(|| std::rc::Rc::new(MemberIndex::of(item))).clone()
+}
+
 /// The names a module-level binding's pattern binds.
 fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
     match &p.kind {
@@ -600,7 +763,7 @@ fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
 impl Checker<'_> {
     /// A diagnostic in a module of the mod; a library's are not said here (it is checked when it is built).
     fn say(&mut self, m: ModRef, d: Diagnostic) {
-        if m.owner == Owner::Mod {
+        if m.owner == Owner::Mod && self.quiet == 0 {
             self.out.diags.push((self.modules[m.module].path.clone(), d));
         }
     }
@@ -785,7 +948,11 @@ impl Checker<'_> {
         let n = edges.len();
         // 0 unseen, 1 on the path, 2 done.
         let mut state = vec![0u8; n];
-        let mut said = std::collections::BTreeSet::new();
+        // Where each module on the path stands in it.
+        let mut on_path = vec![0usize; n];
+        // A cycle is the path from the `use`'s target to its module: one per pair (two `use`s of one module close the
+        // same cycle). Each module is on a path once, so no pair comes back from another walk.
+        let mut said = std::collections::HashSet::new();
         for start in 0..n {
             if state[start] != 0 {
                 continue;
@@ -793,6 +960,7 @@ impl Checker<'_> {
             let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
             let mut path: Vec<usize> = vec![start];
             state[start] = 1;
+            on_path[start] = 0;
             while let Some((node, next)) = stack.last_mut() {
                 let node = *node;
                 if *next < edges[node].len() {
@@ -801,21 +969,15 @@ impl Checker<'_> {
                     match state[to] {
                         0 => {
                             state[to] = 1;
+                            on_path[to] = path.len();
                             stack.push((to, 0));
                             path.push(to);
                         }
-                        1 => {
-                            let from = path.iter().position(|p| *p == to).unwrap_or(0);
-                            let mut ring: Vec<usize> = path[from..].to_vec();
-                            // One message per cycle, whichever module the walk entered it by.
-                            let low = ring.iter().enumerate().min_by_key(|(_, p)| **p).map(|(i, _)| i).unwrap_or(0);
-                            ring.rotate_left(low);
-                            if said.insert(ring.clone()) {
-                                let mut chain: Vec<&str> = path[from..].iter().map(|p| self.modules[*p].path.as_str()).collect();
-                                chain.push(&self.modules[to].path);
-                                let d = Diagnostic::new(code::MODULE_CYCLE, at).with("chain", Arg::Text(chain.join(" -> ")));
-                                self.say(ModRef::of_mod(node), d);
-                            }
+                        1 if said.insert((to, node)) => {
+                            let ring = &path[on_path[to]..];
+                            let chain = chain_text(ring.len() + 1, |k| self.modules[ring.get(k).copied().unwrap_or(to)].path.clone());
+                            let d = Diagnostic::new(code::MODULE_CYCLE, at).with("chain", Arg::Text(chain));
+                            self.say(ModRef::of_mod(node), d);
                         }
                         _ => {}
                     }
@@ -906,8 +1068,8 @@ impl Checker<'_> {
     }
 
     fn unknown_type(&mut self, m: ModRef, at: Pos, written: &str) -> Ty {
-        let known = self.type_names(m);
-        let near = nearest(written, known.iter().map(String::as_str));
+        let known = if self.near_budget > 0 && self.quiet == 0 { self.type_names(m) } else { Vec::new() };
+        let near = nearest(written, known.iter().map(String::as_str), &mut self.near_budget);
         let d = if near.is_empty() {
             Diagnostic::new(code::UNKNOWN_TYPE, at).with("found", Arg::Text(written.to_string()))
         } else {
@@ -981,6 +1143,10 @@ impl Checker<'_> {
                 }
                 if parts.len() == 1 {
                     let name = parts[0].name.as_str();
+                    if name == "pending" && args.is_empty() {
+                        // A task without a result, called: `pending<>`.
+                        return Ty::Pending(Box::new(Ty::Unit));
+                    }
                     if let Some(n) = arity(name) {
                         if args.len() != n {
                             return self.arg_count(m, t.at, name, n);
@@ -1017,8 +1183,8 @@ impl Checker<'_> {
     /// A note when a name of the language or the mod hides a game type of that name: the game's
     /// is reached in backquotes. Once per name; none when both are the same type (`f32`).
     fn hides_game_type(&mut self, m: ModRef, at: Pos, name: &str, ours: &Ty) {
-        // A library's names were noted when it was built; the note is the mod's, once.
-        if m.owner != Owner::Mod {
+        // A library's names were noted when it was built; the note is the mod's, once (and not marked by a quiet walk).
+        if m.owner != Owner::Mod || self.quiet > 0 {
             return;
         }
         let Some(types) = self.facts.game.types.as_ref() else { return };
@@ -1058,7 +1224,9 @@ impl Checker<'_> {
         }
         // 0 unseen, 1 on the path, 2 done; as `cycles`.
         let mut state: HashMap<ItemRef, u8> = HashMap::new();
-        let mut said = std::collections::BTreeSet::new();
+        let mut on_path: HashMap<ItemRef, usize> = HashMap::new();
+        // One message per pair (target, holder), as `cycles` (two fields of one struct close the same cycle).
+        let mut said = std::collections::HashSet::new();
         for start in nodes {
             if state.get(&start).copied().unwrap_or(0) != 0 {
                 continue;
@@ -1066,6 +1234,7 @@ impl Checker<'_> {
             let mut stack: Vec<(ItemRef, usize)> = vec![(start, 0)];
             let mut path: Vec<ItemRef> = vec![start];
             state.insert(start, 1);
+            on_path.insert(start, 0);
             while let Some((node, next)) = stack.last_mut() {
                 let node = *node;
                 let list = edges.get(&node).map(Vec::as_slice).unwrap_or(&[]);
@@ -1075,20 +1244,15 @@ impl Checker<'_> {
                     match state.get(&to).copied().unwrap_or(0) {
                         0 => {
                             state.insert(to, 1);
+                            on_path.insert(to, path.len());
                             stack.push((to, 0));
                             path.push(to);
                         }
-                        1 => {
-                            let from = path.iter().position(|p| *p == to).unwrap_or(0);
-                            let mut ring: Vec<ItemRef> = path[from..].to_vec();
-                            let low = ring.iter().enumerate().min_by_key(|(_, p)| **p).map(|(i, _)| i).unwrap_or(0);
-                            ring.rotate_left(low);
-                            if said.insert(ring) {
-                                let mut chain: Vec<String> = path[from..].iter().map(|p| self.item_name(*p)).collect();
-                                chain.push(self.item_name(to));
-                                let d = Diagnostic::new(code::VALUE_CYCLE, at).with("chain", Arg::Text(chain.join(" -> ")));
-                                self.say(node.module_ref(), d);
-                            }
+                        1 if said.insert((to, node)) => {
+                            let ring = &path[on_path[&to]..];
+                            let chain = chain_text(ring.len() + 1, |k| self.item_name(ring.get(k).copied().unwrap_or(to)));
+                            let d = Diagnostic::new(code::VALUE_CYCLE, at).with("chain", Arg::Text(chain));
+                            self.say(node.module_ref(), d);
                         }
                         _ => {}
                     }
@@ -1098,6 +1262,136 @@ impl Checker<'_> {
                     path.pop();
                 }
             }
+        }
+    }
+
+    /// How deep each struct and enum nests through its fields' types and theirs (N-4051). Each later pass walks a
+    /// type by recursion, into the types a struct holds, on [`crate::COMPILER_STACK`]; nesting written out is held to
+    /// [`crate::MAX_DEPTH`] by the parser, and nesting through declarations is held to it here. A struct's depth is one
+    /// more than its deepest field's type (`list<T>` one more than T); structs that reach each other (through a list)
+    /// count the sum of theirs, the most a walk through them can take. Past the limit it is S0022, once at each
+    /// struct or enum of the mod that no other one past the limit holds; the field types of each one past it are not
+    /// kept (an error said), so no pass walks deeper. Every step here is a loop.
+    fn type_depths(&mut self) {
+        let mut nodes: Vec<ItemRef> = Vec::new();
+        let mut keys: Vec<Vec<String>> = Vec::new();
+        let mods = self.modules.iter().enumerate().map(|(m, s)| (Owner::Mod, m, &s.module));
+        let libs = self.libraries.iter().enumerate().flat_map(|(l, lib)| lib.modules.iter().enumerate().map(move |(m, s)| (Owner::Library(l), m, &s.module)));
+        for (owner, m, module) in mods.chain(libs) {
+            for (i, item) in module.items.iter().enumerate() {
+                let k: Vec<String> = match &item.kind {
+                    ItemKind::Struct(s) => s.fields.iter().map(|f| format!(".{}", f.name.name)).collect(),
+                    ItemKind::Enum(e) => e.cases.iter().flat_map(|c| c.fields.iter().map(move |f| format!("{}.{}", c.name.name, f.name.name))).collect(),
+                    _ => continue,
+                };
+                nodes.push(ItemRef { owner, module: m, item: i });
+                keys.push(k);
+            }
+        }
+        let index: HashMap<ItemRef, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        let types = |v: usize| keys[v].iter().filter_map(|k| self.out.types.get(&(nodes[v], k.clone()))).collect::<Vec<&Ty>>();
+        let adj: Vec<Vec<usize>> = (0..nodes.len())
+            .map(|v| {
+                let mut held = Vec::new();
+                for t in types(v) {
+                    items_in(t, &mut held);
+                }
+                held.iter().filter_map(|i| index.get(i).copied()).collect()
+            })
+            .collect();
+        // Strongly connected parts (Tarjan's, by a loop): each part comes after every part it reaches.
+        let n = nodes.len();
+        let (mut order, mut low, mut on_stack) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
+        let (mut comp, mut comps, mut stack, mut next) = (vec![usize::MAX; n], Vec::<Vec<usize>>::new(), Vec::new(), 0);
+        for s in 0..n {
+            if order[s] != usize::MAX {
+                continue;
+            }
+            let mut calls: Vec<(usize, usize)> = vec![(s, 0)];
+            (order[s], low[s], on_stack[s]) = (next, next, true);
+            next += 1;
+            stack.push(s);
+            while let Some(&(v, e)) = calls.last() {
+                if let Some(&w) = adj[v].get(e) {
+                    calls.last_mut().expect("a call").1 += 1;
+                    if order[w] == usize::MAX {
+                        (order[w], low[w], on_stack[w]) = (next, next, true);
+                        next += 1;
+                        stack.push(w);
+                        calls.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(order[w]);
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some(&(u, _)) = calls.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == order[v] {
+                    let mut part = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        comp[w] = comps.len();
+                        part.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    comps.push(part);
+                }
+            }
+        }
+        let mut depth = vec![0u64; comps.len()];
+        for (c, part) in comps.iter().enumerate() {
+            let cyclic = part.len() > 1 || adj[part[0]].contains(&part[0]);
+            let held = |i: &ItemRef| index.get(i).map_or(0, |&w| if comp[w] == c { 0 } else { depth[comp[w]] });
+            let mut d = 0u64;
+            for &v in part {
+                let own = 1 + types(v).iter().map(|t| levels(t, &held)).max().unwrap_or(0);
+                d = if cyclic { d.saturating_add(own) } else { own };
+            }
+            depth[c] = d;
+        }
+        let limit = u64::from(crate::MAX_DEPTH);
+        let deep = |c: usize| depth[c] > limit;
+        let mut held_by_deep = vec![false; comps.len()];
+        for v in 0..n {
+            for &w in &adj[v] {
+                if comp[w] != comp[v] && deep(comp[v]) {
+                    held_by_deep[comp[w]] = true;
+                }
+            }
+        }
+        for (c, part) in comps.iter().enumerate() {
+            if !deep(c) {
+                continue;
+            }
+            let mut mine: Vec<ItemRef> = part.iter().map(|&v| nodes[v]).filter(|i| i.owner == Owner::Mod).collect();
+            mine.sort();
+            if let (false, Some(&first)) = (held_by_deep[c], mine.first()) {
+                let at = self.item_name_at(first);
+                self.say(first.module_ref(), Diagnostic::too_deep(at));
+            }
+            for item in mine {
+                let v = index[&item];
+                for k in &keys[v] {
+                    self.out.types.insert((item, k.clone()), Ty::Error);
+                }
+            }
+        }
+    }
+
+    /// Where a struct's or enum's name is written.
+    fn item_name_at(&self, item: ItemRef) -> Pos {
+        let module = match item.owner {
+            Owner::Mod => &self.modules[item.module].module,
+            Owner::Library(l) => &self.libraries[l].modules[item.module].module,
+        };
+        match &module.items[item.item].kind {
+            ItemKind::Struct(s) => s.name.at,
+            ItemKind::Enum(e) => e.name.at,
+            _ => Pos { line: 1, col: 1 },
         }
     }
 
@@ -1111,6 +1405,14 @@ impl Checker<'_> {
             ItemKind::Struct(s) => s.name.name.clone(),
             ItemKind::Enum(e) => e.name.name.clone(),
             ItemKind::Class(c) => c.name.name.clone(),
+            // Calls name their callee by it: a function, task, C function, option or module value (one name).
+            ItemKind::Fn(f) => f.name.name.clone(),
+            ItemKind::Task { name, .. } | ItemKind::Extern { name, .. } | ItemKind::Export { name, .. } => name.name.clone(),
+            ItemKind::Option { key, .. } => key.name.clone(),
+            ItemKind::Binding(b) => match &b.pattern.kind {
+                ast::PatternKind::Path { path, args: None, fields: None } if path.len() == 1 => path[0].name.clone(),
+                _ => String::new(),
+            },
             _ => String::new(),
         }
     }
@@ -1143,6 +1445,7 @@ impl Checker<'_> {
             "color" => Ty::Value(Value::Color),
             "text" => Ty::Text,
             "bytes" => Ty::Bytes,
+            "task" => Ty::Task,
             "model" | "effect" | "sound" | "layout" | "font" | "movie" => Ty::Content(name.to_string()),
             "list" => Ty::List(Box::new(a.remove(0))),
             "set" | "map" => {
@@ -1236,7 +1539,11 @@ impl Checker<'_> {
                 }
             }
             ItemKind::Fn(f) => self.fn_decl(m, me, "", f),
-            ItemKind::Task { params, ret, .. } => {
+            ItemKind::Task { name, params, ret, .. } => {
+                for p in params.iter().filter(|p| p.var) {
+                    let at = p.name.as_ref().map_or(p.at, |n| n.at);
+                    self.say(m, Diagnostic::new(code::TASK_VAR_PARAM, at).with("found", Arg::Text(name.name.clone())));
+                }
                 self.params(m, me, "", params);
                 if let Some(r) = ret {
                     let ty = self.resolve(m, r);
@@ -1466,6 +1773,52 @@ fn held_by_value(ty: &Ty, out: &mut Vec<ItemRef>) {
         Ty::Opt(t) => held_by_value(t, out),
         _ => {}
     }
+}
+
+/// The structs and enums a type names anywhere in it (by value or not).
+fn items_in(ty: &Ty, out: &mut Vec<ItemRef>) {
+    match ty {
+        Ty::Struct(i) | Ty::Enum(i) => out.push(*i),
+        Ty::List(t) | Ty::Set(t) | Ty::Opt(t) | Ty::Ref(t) | Ty::Pending(t) | Ty::Range(t) => items_in(t, out),
+        Ty::Map(k, v) => {
+            items_in(k, out);
+            items_in(v, out);
+        }
+        Ty::Tuple(ts) => ts.iter().for_each(|t| items_in(t, out)),
+        Ty::Fn(ps, r) => {
+            ps.iter().for_each(|t| items_in(t, out));
+            items_in(r, out);
+        }
+        _ => {}
+    }
+}
+
+/// How many levels a walk into `ty` takes: one for each type around another, a struct or enum its `held` depth.
+fn levels(ty: &Ty, held: &dyn Fn(&ItemRef) -> u64) -> u64 {
+    let inner = |ts: &mut dyn Iterator<Item = &Ty>| 1 + ts.map(|t| levels(t, held)).max().unwrap_or(0);
+    match ty {
+        Ty::Struct(i) | Ty::Enum(i) => held(i),
+        Ty::List(t) | Ty::Set(t) | Ty::Opt(t) | Ty::Ref(t) | Ty::Pending(t) | Ty::Range(t) => inner(&mut std::iter::once(&**t)),
+        Ty::Map(k, v) => inner(&mut [&**k, &**v].into_iter()),
+        Ty::Tuple(ts) => inner(&mut ts.iter()),
+        Ty::Fn(ps, r) => inner(&mut ps.iter().chain(std::iter::once(&**r))),
+        _ => 1,
+    }
+}
+
+/// The most names a cycle's chain shows; a longer one shows its start and its end around `...` (a message of every
+/// name of every cycle grows with the square of a long chain: M13).
+const CHAIN_SHOWN: usize = 16;
+
+/// A cycle's chain, `a -> b -> a`: its `len` names by their index, the last the first again.
+fn chain_text(len: usize, name: impl Fn(usize) -> String) -> String {
+    let half = CHAIN_SHOWN / 2;
+    let shown: Vec<String> = if len <= CHAIN_SHOWN {
+        (0..len).map(&name).collect()
+    } else {
+        (0..half).map(&name).chain(std::iter::once("...".to_string())).chain((len - half..len).map(&name)).collect()
+    };
+    shown.join(" -> ")
 }
 
 fn name_at(n: &Name) -> Pos {

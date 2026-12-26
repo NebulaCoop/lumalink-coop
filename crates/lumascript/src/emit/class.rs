@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A mod's class derived from a game class (docs/modding/language/language.md, section 5.5, docs/modding/language/classes.md): `define_class` at the mod's
 //! start with its overrides; its own fields in data the kernel keeps beside each object (`class_data`), first values
 //! written by `made` when the factory makes one; each `override fn` a wrap the kernel runs for the class's own objects
@@ -5,8 +7,12 @@
 //!
 //! A field may hold text or a container: `gone` gives its count back before the kernel frees the data.
 //!
-//! Not written yet (S0800, each named): a first value that needs code to run (`made` may run off the game thread), a
-//! class's own `fn` and its hooks.
+//! A first value that needs code (a call, a text made, a container) is written by `<class>_first`, which `made` runs on
+//! the game thread only; an object a mod's C makes off it keeps those fields zero (M-018).
+//!
+//! A class's own `fn` is a C function of the mod (`<class>__<name>_fn`) whose `self` is the object: its fields are read
+//! through `class_data` as an override's are. A hook written in a class is the mod's hook on that game function, run
+//! for the class's own objects only (`own_class` of `this`), `self` the object.
 
 use super::{assign_line, c_string, counted, Body, Ex, Fx, Gen, HookFx};
 use crate::ast::{self, ClassMember, Expr, ExprKind, HookKind, ItemKind};
@@ -16,9 +22,9 @@ use crate::game::{GameTy, Scalar, Value};
 use std::fmt::Write as _;
 
 impl Gen<'_> {
-    /// A class field's first value as one C expression with no statements (`made` may run off the game thread, so it
-    /// runs no script code): a value the plain path writes with none, else a constant folded here (a negated number,
-    /// a vector of such numbers, `none` as the option zeroed, in parentheses). Ok(None): it needs code.
+    /// A class field's first value as one C expression with no statements, written by `made` on any thread: a value the
+    /// plain path writes with none, else a constant folded here (a negated number, a vector of such numbers, `none` as
+    /// the option zeroed, in parentheses). Ok(None): it needs code (`<class>_first`, on the game thread).
     fn first_value(&mut self, m: usize, file: &str, v: &Expr, t: &Ty) -> Result<Option<String>, super::NotWritten> {
         let plain = {
             let mut fx = Fx::new(file, m);
@@ -72,14 +78,16 @@ impl Gen<'_> {
         let cname = self.item_c(me, &c.name.name);
         let data = format!("{cname}_d");
         let number = format!("{cname}_n");
-        // Fields: their C types and first values (a C expression with no statements, so `made` runs no script code).
+        // Fields: their C types and first values (a C expression with no statements, written on any thread); the
+        // first values that need code, written by `<class>_first` on the game thread.
         let mut fields: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut coded: Vec<(String, &Expr, Ty)> = Vec::new();
         let mut ok = true;
         for member in &c.members {
             match member {
                 ClassMember::Binding(b) => {
                     let ast::PatternKind::Path { .. } = &b.pattern.kind else {
-                        self.say(m, b.pattern.at, "a class field bound by a pattern");
+                        self.say(m, b.pattern.at, ny!("ClassFieldPattern"));
                         ok = false;
                         continue;
                     };
@@ -89,7 +97,7 @@ impl Gen<'_> {
                     };
                     let t = self.declared_ty(me, &format!(".{name}"));
                     let Some(ct) = self.c_type(&t) else {
-                        self.say(m, b.pattern.at, "a class field of this type");
+                        self.say(m, b.pattern.at, ny!("ClassFieldType"));
                         ok = false;
                         continue;
                     };
@@ -98,8 +106,7 @@ impl Gen<'_> {
                         Some(v) => match self.first_value(m, file, v, &t) {
                             Ok(Some(x)) => Some(x),
                             Ok(None) => {
-                                self.say(m, v.at, "a class field whose first value needs code to run");
-                                ok = false;
+                                coded.push((name.clone(), v, t.clone()));
                                 None
                             }
                             Err(_) => {
@@ -110,15 +117,7 @@ impl Gen<'_> {
                     };
                     fields.push((name, ct, first));
                 }
-                ClassMember::Fn(f) => {
-                    self.say(m, f.name.at, "a class's own fn");
-                    ok = false;
-                }
-                ClassMember::Hook(h) => {
-                    self.say(m, h.at, "a hook in a class");
-                    ok = false;
-                }
-                ClassMember::Override(_) => {}
+                ClassMember::Fn(_) | ClassMember::Hook(_) | ClassMember::Override(_) => {}
             }
         }
         if !ok {
@@ -132,7 +131,7 @@ impl Gen<'_> {
             _ => None,
         };
         if !machines.is_empty() && control.is_none() {
-            self.say(m, c.name.at, "states for a class whose base has no control() to run them from");
+            self.say(m, c.name.at, ny!("StatesNoControl"));
             return None;
         }
         let mut machine_code = String::new();
@@ -157,13 +156,31 @@ impl Gen<'_> {
         self.globals.push(format!("extern int32_t {number}; /* class {}'s number (define_class), -1 before */", c.name.name));
         let _ = writeln!(out, "int32_t {number} = -1;\n");
         // `made`: the first values, in the data the kernel zeroed.
-        let made = if fields.iter().any(|(_, _, f)| f.is_some()) {
+        // The first values that need code: script code, so on the game thread only (lumart's pools have no locks).
+        let first = if coded.is_empty() {
+            None
+        } else {
+            let first = format!("{cname}_first");
+            let mut fx = Fx::new(file, m);
+            for (name, v, t) in &coded {
+                self.value_into(&mut fx, v, &format!("d->{name}"), t);
+            }
+            self.out_defers(&mut fx);
+            out.push_str(&fx.function(&format!("static int32_t {first}({data}* d)"), c.name.at));
+            out.push('\n');
+            Some(first)
+        };
+        let made = if fields.iter().any(|(_, _, f)| f.is_some()) || first.is_some() {
             let made = format!("{cname}_made");
             let _ = writeln!(out, "static void {made}(void* object, void* data, void* user) {{\n    (void)object;\n    (void)user;\n    {data}* d = ({data}*)data;");
             for (name, ct, first) in &fields {
                 if let Some(v) = first {
                     let _ = writeln!(out, "    {}", assign_line(&format!("d->{name}"), v, ct));
                 }
+            }
+            // Off the game thread (an object a mod's C made there): those fields stay zero (M-018).
+            if let Some(f) = &first {
+                let _ = writeln!(out, "    if (luma_rt_core->game_thread()) (void){f}(d);");
             }
             out.push_str("}\n\n");
             made
@@ -174,11 +191,13 @@ impl Gen<'_> {
         // back: a waiting state's frame, then each counted field. No script code runs (the object is gone): a
         // waiting state's task is not resumed, its defers do not run.
         let counted_fields: Vec<&(String, String, Option<String>)> = fields.iter().filter(|(_, ct, _)| counted(ct)).collect();
-        let gone = if counted_fields.is_empty() && machine_gone.is_empty() {
+        // A class with data and overrides marks the watches of their base calls (lumart_class_gone, M-133).
+        let overrides = c.members.iter().any(|x| matches!(x, ClassMember::Override(_)));
+        let gone = if !has_data || (counted_fields.is_empty() && machine_gone.is_empty() && !overrides) {
             None
         } else {
             let gone = format!("{cname}_gone");
-            let mut g = format!("static void {gone}(void* object, void* data, void* user) {{\n    (void)object;\n    (void)user;\n    {data}* d = ({data}*)data;\n");
+            let mut g = format!("static void {gone}(void* object, void* data, void* user) {{\n    (void)object;\n    (void)user;\n    {data}* d = ({data}*)data;\n    (void)d;\n    lumart_class_gone(data);\n");
             for f in &machine_gone {
                 let _ = writeln!(g, "    {f}(d);");
             }
@@ -236,6 +255,20 @@ impl Gen<'_> {
             );
             table.push(format!("    {{{}, {}, {hook}, 0}},", c_string(&target.name), c_string(&target.signature)));
         }
+        // Its hooks: each the mod's hook on that game function, run for the class's own objects only.
+        for (n, member) in c.members.iter().enumerate() {
+            let ClassMember::Hook(h) = member else { continue };
+            let class = super::HookClass { data: has_data.then(|| data.clone()), number: number.clone() };
+            let text = self.hook_in(m, me, &format!(".hook{n}"), h, Some(class), file)?;
+            out.push_str(&text);
+        }
+        // Its own functions (called on one of its objects: `self.f()`, `obj.f()`, or `f()` in its body).
+        for member in &c.members {
+            let ClassMember::Fn(f) = member else { continue };
+            let c_name = self.class_fn_c(me, &f.name.name);
+            let text = self.class_fn(m, me, f, &c_name, has_data.then_some((data.as_str(), number.as_str())), file)?;
+            out.push_str(&text);
+        }
         let table_name = format!("{cname}_ovt");
         if !table.is_empty() {
             let _ = writeln!(out, "static const LumaOverride {table_name}[{}] = {{\n{}\n}};\n", table.len(), table.join("\n"));
@@ -266,7 +299,7 @@ impl Gen<'_> {
     #[allow(clippy::too_many_arguments)]
     fn override_body(&mut self, m: usize, me: ItemRef, f: &ast::FnDecl, signature: &str, c_name: &str, data: Option<(&str, &str)>, file: &str) -> Option<String> {
         let Ok(fnty) = self.game.hook_signature(signature) else {
-            self.say(m, f.name.at, "an override whose signature does not cross");
+            self.say(m, f.name.at, ny!("OverrideNoCross"));
             return None;
         };
         let sig = crate::ctype::parse_signature(signature).ok()?;
@@ -275,9 +308,11 @@ impl Gen<'_> {
             GameTy::Scalar(s) => Some(super::scalar_c(*s).to_string()),
             GameTy::Value(v) => Some(super::value_c(*v).to_string()),
             GameTy::Enum(_) => Some("int32_t".to_string()),
+            GameTy::Opt(_) if fnty.text16_result => Some("const uint16_t*".to_string()),
             GameTy::View { .. } | GameTy::Opt(_) => Some("void*".to_string()),
+            GameTy::Runs => Some(super::RUNS_C.to_string()),
             other => {
-                self.say(m, f.name.at, &format!("an override of a function returning {other:?}"));
+                self.say(m, f.name.at, ny!("OverrideReturning", "type" => super::game_ty_text(other)));
                 return None;
             }
         };
@@ -299,7 +334,7 @@ impl Gen<'_> {
                 }
             }
             let Some(place) = self.hook_param(g, c, fnty.c_index(i) + 1) else {
-                self.say(m, p.at, &format!("an override parameter of type {g:?}"));
+                self.say(m, p.at, ny!("OverrideParam", "type" => super::game_ty_text(g)));
                 return None;
             };
             let id = match p.name.as_ref().and_then(|n| self.checked.named.get(&(m, n.at))) {
@@ -335,6 +370,36 @@ impl Gen<'_> {
         Some(fx.function(&head, f.name.at))
     }
 
+    /// A class's own function: `self` the object (`lm_self`), its fields in the class's data (`lm_d`).
+    fn class_fn(&mut self, m: usize, me: ItemRef, f: &ast::FnDecl, c_name: &str, data: Option<(&str, &str)>, file: &str) -> Option<String> {
+        let key = format!(".{}", f.name.name);
+        let Some((head, params, ret, self_c)) = self.fn_head(me, &key, c_name, f) else {
+            self.say(m, f.name.at, ny!("FnSignatureType"));
+            return None;
+        };
+        let mut fx = Fx::new(file, m);
+        for (id, var) in params {
+            fx.declared.insert(id);
+            if var {
+                fx.places.insert(id, format!("(*l{id})"));
+            }
+        }
+        fx.ret = ret;
+        // One with no `self` (`W.f()`) has no object and so no fields of one.
+        let data = data.filter(|_| self_c.is_some());
+        fx.self_c = self_c;
+        if let Some((d, number)) = data {
+            fx.decl(format!("{d}* lm_d;"));
+            fx.emit(format!("lm_d = ({d}*)luma_rt_core->class_data(luma_rt_self, lm_self, {number});"));
+            fx.fail_if("lm_d == 0");
+            fx.class_data = Some(me);
+        }
+        self.block(&mut fx, &f.body);
+        self.protos.push(format!("{head};"));
+        self.out_defers(&mut fx);
+        Some(fx.function(&head, f.name.at))
+    }
+
     /// `base.<name>(...)` in an override: the base class's own version (the kernel's proceed) with these arguments. A
     /// value parameter's slot is set to its argument for the call and given back after, so the override's own names
     /// keep their values; a reference parameter is passed on as the override has it.
@@ -348,10 +413,10 @@ impl Gen<'_> {
                 continue;
             }
             if matches!(g, GameTy::Opt(x) if matches!(**x, GameTy::Place { .. })) {
-                return self.not_yet(fx, &a.value, "base.f(...) given another value for a pointer parameter to a number or vector");
+                return self.not_yet(fx, &a.value, ny!("BaseOtherValue"));
             }
             if !matches!(g, GameTy::Scalar(_) | GameTy::Value(_) | GameTy::Enum(_) | GameTy::View { .. } | GameTy::Opt(_)) {
-                return self.not_yet(fx, &a.value, "base.f(...) given another object for a reference parameter");
+                return self.not_yet(fx, &a.value, ny!("BaseOtherObject"));
             }
             let from = self.ty(m, &a.value);
             let to = match id {
@@ -371,16 +436,28 @@ impl Gen<'_> {
         }
         fx.place_args_back();
         fx.emit("*lm_proceeded = 1;".into());
-        fx.emit("(void)lm_next(call);".into());
+        if fx.class_data.is_some() {
+            // An object the base call destroyed: its data is freed; lm_d none after it (M-133).
+            fx.emit("{".into());
+            fx.depth += 1;
+            fx.emit("lumart_base_watch lm_w = {(void*)lm_d, 0, lumart_base_top};".into());
+            fx.emit("lumart_base_top = &lm_w;".into());
+            fx.emit("(void)lm_next(call);".into());
+            fx.emit("lumart_base_top = lm_w.prev;".into());
+            fx.emit("if (lm_w.gone) lm_d = 0;".into());
+            fx.depth -= 1;
+            fx.emit("}".into());
+        } else {
+            fx.emit("(void)lm_next(call);".into());
+        }
         fx.place_args_in();
         for ((place, _, _), s) in sets.iter().zip(saved) {
             fx.emit(format!("{place} = {s};"));
         }
         match fx.hook.as_ref().and_then(|h| h.result_c.clone()) {
-            Some(rc) => {
+            Some(_) => {
                 let t = self.ty(m, e);
-                let ct = self.c_type(&t).ok_or_else(super::lost)?;
-                Ok(fx.temp(&ct, &format!("LUMA_RESULT(call, {rc})")))
+                self.result_value(fx, &t, e.at.line)
             }
             None => Ok(String::new()),
         }
@@ -405,9 +482,12 @@ impl Gen<'_> {
             _ => false,
         };
         if own && fx.class_data == Some(owner) {
+            // lm_d is none once a base call destroyed the object (any earlier base call, a loop's too).
+            let file = c_string(&fx.file);
+            fx.fail_if(&format!("lm_d == 0 && lumart_raise({file}, {}, 906, 1, (const char* const[]){{\"self\"}})", e.at.line));
             return Some(Ok(format!("lm_d->{name}")));
         }
-        let ExprKind::Member { base, .. } = &e.kind else { return Some(self.not_yet(fx, e, "a class field outside its class's overrides")) };
+        let ExprKind::Member { base, .. } = &e.kind else { return Some(self.not_yet(fx, e, ny!("ClassFieldOutside"))) };
         let b = match self.expr(fx, base) {
             Ok(b) => b,
             Err(x) => return Some(Err(x)),

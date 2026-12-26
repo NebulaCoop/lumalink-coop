@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The game as the checker sees it (checker design, sections 2 and 3, revision
 //! 2): the function rows and the types file as the validator's one reader gives them, and the mapping of the game's C++
 //! type text to what crosses into LumaScript. Nothing here guesses: a text it cannot map says why, and the checker
@@ -99,6 +101,10 @@ pub enum GameTy {
     Enum(String),
     /// `const char *`: the game's text, read.
     Text,
+    /// The game's text in runs (`TextRuns`, by value or `const TextRuns &`; the form every text of the game takes): the
+    /// script's `text`, made into runs by the kernel where the game takes them (LumaCore.text_runs, kept while the mod
+    /// runs) and read back as a text where the game gives them (LumaCore.runs_text).
+    Runs,
     /// A record that is plain data, by value: the script's own copy (`GameStruct`; [`Game::by_value`]).
     Struct(String),
     /// A record in the game's memory: its fields are read and written in the game's object.
@@ -124,6 +130,9 @@ pub enum GameTy {
 /// The record of a `kept` and `nullable` parameter's view: no record of the game's has this name, so no script
 /// value is of its type and the parameter takes `none` alone, passed as null.
 pub const KEPT_NONE: &str = "kept pointer (LUMA_KEPT)";
+
+/// The game's record of a text in runs ([`GameTy::Runs`]).
+pub const RUNS_RECORD: &str = "TextRuns";
 
 /// Where a type text stands: it decides what a record by value or a reference is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +246,9 @@ pub struct FnTy {
     /// The `const char *` parameters (C indices) marked `in`: the game reads the text during the call only, so a
     /// text made for it lives in the scratch until the call returns (docs/modding/language/language.md, section 6.4, docs/modding/language/compiled-form.md), not kept.
     pub transient: Vec<usize>,
+    /// The parameters (C indices) the function facts mark `nullable`: the game takes null there, so a script `T?`
+    /// goes as it is, none as null (M-118). An unmarked pointer takes a literal `none` only.
+    pub nulls: Vec<usize>,
     /// A hook's parameters that do not cross (C index, why): `Unit` in `params`; the hook binds each as `_`, never
     /// by a name (S0060). Empty outside hooks.
     pub opaque: Vec<(usize, NotCrossing)>,
@@ -278,7 +290,14 @@ pub struct PlaceTy {
     /// A constant the game's module does not define (docs/modding/language/types.md, section 2): its value as the types file
     /// writes it. It binds nothing; the checker folds it, read only, and no import row names it.
     pub constant: Option<String>,
+    /// A pointer field the game reads without testing it for null (no LUMA_NULLABLE, so no `"nullable": true` in the
+    /// types file; M-123): it reads as `T?`, but a write takes a `T` (S0163). An `extern c fn` may still clear it.
+    pub takes_some: bool,
 }
+
+/// The game's object factory, in cCreateTable's order: each placement name and the class its creator makes (None
+/// where the facts do not say).
+pub type FactoryRows = Vec<(String, Option<String>)>;
 
 /// The game for one game version: its function rows and types (design section 2). Plain data; LumaLink reads it from
 /// the kernel build's luma folder with the validator's reader ([`Game::from_names`]), the tests from fixtures.
@@ -304,11 +323,15 @@ pub struct Game {
     /// smg_game.luma-placement.json): each name and the class its creator makes, None where the facts do not say.
     /// None when LumaLink was given no placement facts, and then `made by` and `replaces` are the kernel's to refuse
     /// at define_class.
-    pub factory: Option<Vec<(String, Option<String>)>>,
+    pub factory: Option<FactoryRows>,
     /// Whether the SDK's luma.h gives LumaModInfo its `runtime_layout` field: the mod's record then carries
     /// lumi::RUNTIME_LAYOUT, so the loader refuses by name two mods built with different runtime layouts. A build
     /// against an SDK without it writes the record as before.
     pub mod_info_layout: bool,
+    /// Whether the SDK's luma.h gives LumaModInfo its `cut` field (and LumaCore its call_mod): the mod's record then
+    /// names its cut (the runtime's calls in progress put back, then its `on mods.cut`). A build against an SDK without
+    /// it writes no cut; `on mods.cut` then never runs.
+    pub mod_info_cut: bool,
     /// The tables of the game's data LumaCore.table and set_table take, by name (docs/modding/language/numbers.md;
     /// luma_numbers.json's `tables`). None when LumaLink was given none, and then `set_table` and `table` cannot be
     /// laid out (S0150).
@@ -316,6 +339,12 @@ pub struct Game {
     /// The folder of the `.luma` files the game comes with (`mods` in its self-description folder, LumaKit): a mod
     /// these need is read from there when it is neither beside the mod nor installed. None when the folder has none.
     pub shipped_mods: Option<std::path::PathBuf>,
+    /// The modder's mod folder (`--mods`): with it, a needed mod is looked for there (a folder or a `.luma`) and in
+    /// `shipped_mods` alone, so a build does not depend on what this machine has installed. None: beside the mod,
+    /// then the installed game's mods (unless `no_installed`), then `shipped_mods`.
+    pub mods_folder: Option<std::path::PathBuf>,
+    /// The installed game's mods are not looked in (`--no-installed`).
+    pub no_installed: bool,
 }
 
 /// A table of the game's data as luma_numbers.json lists it.
@@ -736,6 +765,7 @@ impl Game {
     fn record(&self, r: String, konst: bool, place: Place) -> Result<GameTy, NotCrossing> {
         match place {
             Place::Field | Place::Global => Ok(GameTy::View { record: r, konst }),
+            Place::Param | Place::HookParam | Place::Result if r == RUNS_RECORD => Ok(GameTy::Runs),
             Place::Param | Place::HookParam | Place::Result => {
                 self.by_value(&r)?;
                 Ok(GameTy::Struct(r))
@@ -814,6 +844,8 @@ impl Game {
         match to {
             CType::Named { name, konst, volatile: false, .. } => match self.named(name)? {
                 Named::Void => Err(NotCrossing::VoidValue),
+                // `const TextRuns &`: a text, as by value.
+                Named::Record(r) if *konst && r == RUNS_RECORD => Ok(GameTy::Runs),
                 Named::Record(r) => Ok(GameTy::View { record: r, konst: *konst }),
                 Named::Scalar(s) => Ok(GameTy::Place { of: Box::new(GameTy::Scalar(s)), konst: *konst }),
                 Named::Value(v) => Ok(GameTy::Place { of: Box::new(GameTy::Value(v)), konst: *konst }),
@@ -881,6 +913,7 @@ impl Game {
         let counts: Vec<(usize, usize)> = marks.iter().enumerate().filter_map(|(i, m)| m.and_then(|m| m.count).map(|c| (c, i))).collect();
         let mut params = Vec::with_capacity(sig.params.len());
         let mut transient = Vec::new();
+        let nulls: Vec<usize> = marks.iter().enumerate().filter(|(_, m)| m.is_some_and(|m| m.nullable)).map(|(i, _)| i).collect();
         for (i, p) in sig.params.iter().enumerate() {
             let at = |why| SigNotCrossing { param: Some(i), why };
             if counts.iter().any(|(c, _)| *c == i) {
@@ -911,7 +944,7 @@ impl Game {
             Some(r) => self.map(r, Place::Result, 0).map_err(|why| SigNotCrossing { param: None, why })?,
             None => GameTy::Unit,
         };
-        Ok(FnTy { params, result, konst: sig.konst, counts, transient, opaque: Vec::new(), text16_result: false })
+        Ok(FnTy { params, result, konst: sig.konst, counts, transient, nulls, opaque: Vec::new(), text16_result: false })
     }
 
     /// A `const char *` parameter: `text?` to the script.
@@ -982,7 +1015,7 @@ impl Game {
             Some(r) => self.map(r, Place::Result, 0).map_err(|why| SigNotCrossing { param: None, why })?,
             None => GameTy::Unit,
         };
-        Ok(FnTy { params, result, konst: sig.konst, counts: Vec::new(), transient: Vec::new(), opaque, text16_result: text16 })
+        Ok(FnTy { params, result, konst: sig.konst, counts: Vec::new(), transient: Vec::new(), nulls: Vec::new(), opaque, text16_result: text16 })
     }
 
     /// A record's own field: a bit-field, an array (its `extents`), or a place of its type.
@@ -998,16 +1031,17 @@ impl Game {
                 GameTy::Enum(e) => self.enum_scalar(&e).ok_or_else(|| NotCrossing::BitFieldType(field.ty.clone()))?,
                 _ => return Err(NotCrossing::BitFieldType(field.ty.clone())),
             };
-            return Ok(PlaceTy { ty: GameTy::Bits { of, width }, read_only, constant: None });
+            return Ok(PlaceTy { ty: GameTy::Bits { of, width }, read_only, constant: None, takes_some: false });
         }
         if field.bits.is_some() {
             return Err(NotCrossing::Other(field.ty.clone()));
         }
         let ty = self.map(&t, Place::Field, 0)?;
         if field.extents.is_empty() {
-            return Ok(PlaceTy { read_only: read_only || matches!(ty, GameTy::Opt(ref t) if **t == GameTy::Text), ty, constant: None });
+            let takes_some = matches!(ty, GameTy::Opt(_)) && !field.nullable;
+            return Ok(PlaceTy { read_only: read_only || matches!(ty, GameTy::Opt(ref t) if **t == GameTy::Text), ty, constant: None, takes_some });
         }
-        Ok(PlaceTy { ty: GameTy::Array { of: Box::new(ty), extents: field.extents.clone() }, read_only, constant: None })
+        Ok(PlaceTy { ty: GameTy::Array { of: Box::new(ty), extents: field.extents.clone() }, read_only, constant: None, takes_some: false })
     }
 
     /// A global by name: its place and whether a script may write it (docs/modding/language/compiled-form.md: a const global is read only).
@@ -1019,7 +1053,7 @@ impl Game {
             if let Some(value) = &global.value {
                 let t = ctype::parse_type(&global.ty).map_err(NotCrossing::Unreadable)?;
                 return match self.map(&t, Place::Global, 0)? {
-                    ty @ (GameTy::Scalar(_) | GameTy::Enum(_)) => Ok(PlaceTy { ty, read_only: true, constant: Some(value.clone()) }),
+                    ty @ (GameTy::Scalar(_) | GameTy::Enum(_)) => Ok(PlaceTy { ty, read_only: true, constant: Some(value.clone()), takes_some: false }),
                     _ => Err(NotCrossing::Other(global.ty.clone())),
                 };
             }
@@ -1032,7 +1066,7 @@ impl Game {
         };
         let t = ctype::parse_type(&global.ty).map_err(NotCrossing::Unreadable)?;
         let ty = self.map(&t, Place::Global, 0)?;
-        Ok(PlaceTy { read_only: global.is_const || top_const(&t) || matches!(ty, GameTy::Opt(ref t) if **t == GameTy::Text), ty, constant: None })
+        Ok(PlaceTy { read_only: global.is_const || top_const(&t) || matches!(ty, GameTy::Opt(ref t) if **t == GameTy::Text), ty, constant: None, takes_some: false })
     }
 
     /// A table's element as a part of the table's bytes: the record it names (any record, plain data or not: the
@@ -1077,9 +1111,17 @@ impl Game {
     /// A type text's part of a table: a record, an array of a part, or a number, enum or value; a pointer and anything
     /// else is no place `set_table` writes.
     fn table_part(&self, t: &CType) -> Result<TablePart, &'static str> {
+        self.table_part_at(t, 0)
+    }
+
+    /// [`Game::table_part`]; `depth` counts typedefs followed.
+    fn table_part_at(&self, t: &CType, depth: u32) -> Result<TablePart, &'static str> {
+        if depth > MAX_TYPEDEF_DEPTH {
+            return Err("Script.Table.Type");
+        }
         match t {
             CType::Array { of, len: Some(n) } if !is_matrix(self, t) => {
-                let inner = self.table_part(of)?;
+                let inner = self.table_part_at(of, depth)?;
                 Ok(match inner {
                     TablePart::Array { of, mut extents } => {
                         extents.insert(0, *n);
@@ -1089,12 +1131,19 @@ impl Game {
                 })
             }
             CType::Ptr { .. } | CType::MemberPtr { .. } | CType::Ref(_) | CType::RRef(_) | CType::Func(_) => Err("Script.Table.Pointer"),
-            CType::Named { name, .. } => {
+            CType::Named { name, konst, volatile, .. } => {
                 if let Some((row, record)) = self.types().and_then(|ty| ty.record(name)) {
                     if let Some(v) = self.values.get(row) {
                         return Ok(TablePart::Leaf(TableLeaf::Value(*v)));
                     }
                     return Ok(TablePart::Record { name: row.to_string(), size: record.size });
+                }
+                // A typedef is followed to what it names, so a typedef of an array (`Mtx44`, `f32[4][4]`) is that
+                // array's part; `map` gives no part for an array (N-4028).
+                if !*volatile {
+                    if let Ok(Named::Typedef(of)) = self.named(name) {
+                        return self.table_part_at(&with_const(of, *konst), depth + 1);
+                    }
                 }
                 match self.map(t, Place::Field, 0) {
                     Ok(GameTy::Scalar(s)) => Ok(TablePart::Leaf(TableLeaf::Scalar(s))),

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Expressions: literals that take their place's type (docs/modding/language/language.md, section 3), strings and their escapes,
 //! names in the lookup order, members of every kind of value, operators (3), `as`, `if` and `match` as
 //! values (4), closures (5.4), `wait` (11.1) and `ref` (6.2).
@@ -42,7 +44,6 @@ pub(super) fn array_element(of: &GameTy, extents: &[u64]) -> Ty {
     }
 }
 
-/// A game type where a value is read: numbers and vectors as LumaScript's, a place's referent, a pointer's `?`.
 /// `-N` with N a number literal that is not 0 (through `( )`).
 fn negative_literal(e: &Expr) -> bool {
     let ExprKind::Neg(x) = &e.kind else { return false };
@@ -67,11 +68,12 @@ fn number_text(e: &Expr) -> String {
     }
 }
 
+/// A game type where a value is read: numbers and vectors as LumaScript's, a place's referent, a pointer's `?`.
 pub(super) fn from_game_place(g: &GameTy) -> Ty {
     match g {
         GameTy::Unit => Ty::Unit,
         GameTy::Scalar(_) | GameTy::Value(_) => Ty::from_game(g.clone()),
-        GameTy::Text => Ty::Text,
+        GameTy::Text | GameTy::Runs => Ty::Text,
         GameTy::Opt(of) => Ty::Opt(Box::new(from_game_place(of))),
         GameTy::Place { of, .. } => from_game_place(of),
         GameTy::Bits { of: Scalar::Bool, .. } => Ty::Bool,
@@ -283,15 +285,17 @@ fn bad_escape(text: &str, bytes: bool) -> Option<String> {
                 i += 4;
             }
             'u' => {
-                let rest: String = chars.iter().skip(i + 2).collect();
-                let close = rest.find('}');
-                let ok = rest.starts_with('{')
-                    && close.is_some_and(|c| (2..=7).contains(&c) && u32::from_str_radix(&rest[1..c], 16).ok().and_then(char::from_u32).is_some());
+                // Read in place: a copy of the rest of the text for each escape made a text of many cost their square
+                // (N-4047).
+                let rest = &chars[i + 2..];
+                let close = rest.iter().position(|c| *c == '}');
+                let ok = rest.first() == Some(&'{')
+                    && close.is_some_and(|c| (2..=7).contains(&c) && u32::from_str_radix(&rest[1..c].iter().collect::<String>(), 16).ok().and_then(char::from_u32).is_some());
                 if !ok {
-                    let shown: String = rest.chars().take_while(|c| *c != '}').take(9).collect();
+                    let shown: String = rest.iter().take_while(|c| **c != '}').take(9).collect();
                     return Some(format!("\\u{shown}{}", if close.is_some() { "}" } else { "" }));
                 }
-                i += 2 + rest[..=close.unwrap_or(0)].chars().count();
+                i += 3 + close.unwrap_or(0);
             }
             other => return Some(format!("\\{other}")),
         }
@@ -513,6 +517,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 self.expr(inner, Want::Ty(&Ty::Bool));
                 Ty::Bool
             }
+            ExprKind::Optional(inner) => self.optional_game_call(e, inner),
             ExprKind::Binary { op, left, right } => self.binary(e, *op, left, right, want),
             // The amount is read once, before the wait; `until`'s condition on each frame after it starts.
             ExprKind::Wait { amount, unit } => {
@@ -992,13 +997,30 @@ impl<'w, 'a> Walk<'w, 'a> {
         // What the arms before shows given by not holding (`if x == none { } else { x... }`): an arm with one plain
         // condition runs only when it held, so the later arms and the `else` run where it did not.
         let mut otherwise_given: Vec<String> = Vec::new();
+        // And what they prove by not holding (`if !can(F) { } else { F() }`, part g).
+        let mut otherwise_proved: Vec<String> = Vec::new();
         for (conds, block) in arms {
             self.arm_waits(&base);
             self.scope_push();
             self.given.extend(otherwise_given.iter().cloned());
+            self.prove(otherwise_proved.clone());
             self.conds(conds);
             if let [ast::Cond { pattern: None, value }] = conds.as_slice() {
-                self.given_by(value, false, &mut otherwise_given);
+                // Each once: an arm copies them, and a copy of every arm's before it made an `if` of many arms cost
+                // their square (N-4048).
+                let (mut given, mut proved) = (Vec::new(), Vec::new());
+                self.given_by(value, false, &mut given);
+                self.proved_by(value, false, &mut proved);
+                for g in given {
+                    if !otherwise_given.contains(&g) {
+                        otherwise_given.push(g);
+                    }
+                }
+                for p in proved {
+                    if !otherwise_proved.contains(&p) {
+                        otherwise_proved.push(p);
+                    }
+                }
             }
             base = self.path_waits();
             let leaves = self.arm_block(block, arm_want, &mut joined);
@@ -1015,6 +1037,9 @@ impl<'w, 'a> Walk<'w, 'a> {
                 let mut shown = Vec::new();
                 self.given_by(value, false, &mut shown);
                 self.given.extend(shown);
+                let mut proved = Vec::new();
+                self.proved_by(value, false, &mut proved);
+                self.prove(proved);
             }
         }
         self.arm_waits(&base);
@@ -1022,6 +1047,7 @@ impl<'w, 'a> Walk<'w, 'a> {
             Some(b) => {
                 self.scope_push();
                 self.given.extend(otherwise_given);
+                self.prove(otherwise_proved);
                 let leaves = self.arm_block(b, arm_want, &mut joined);
                 self.scope_pop();
                 all_leave &= leaves;
@@ -1139,7 +1165,14 @@ impl<'w, 'a> Walk<'w, 'a> {
         match op {
             BinOp::And | BinOp::Or => {
                 self.expr(l, Want::Ty(&Ty::Bool));
+                // The right side runs only when the left is true (`and`) or false (`or`): what that proves (part g)
+                // holds in it.
+                let mut proved = Vec::new();
+                self.proved_by(l, op == BinOp::And, &mut proved);
+                let mark = self.frame().proved.len();
+                self.prove(proved);
                 self.expr(r, Want::Ty(&Ty::Bool));
+                self.frame_mut().proved.truncate(mark);
                 Ty::Bool
             }
             BinOp::Coalesce => {
@@ -1352,7 +1385,8 @@ impl<'w, 'a> Walk<'w, 'a> {
         self.equatable_in(t, &mut Vec::new())
     }
 
-    /// `seen`: the structs and enums being looked into (a `list<Self>` field leads back to one, which holds then).
+    /// `seen`: the structs and enums being looked into or already found to compare (a `list<Self>` field leads back to
+    /// one, which holds then).
     fn equatable_in(&self, t: &Ty, seen: &mut Vec<ItemRef>) -> bool {
         match t {
             // A service's enum and `svc.Answer`; its struct when each field is. Handles and requests: `same`.
@@ -1379,9 +1413,9 @@ impl<'w, 'a> Walk<'w, 'a> {
                     ast::ItemKind::Enum(e) => e.cases.iter().flat_map(|c| c.fields.iter().map(move |f| format!("{}.{}", c.name.name, f.name.name))).collect(),
                     _ => Vec::new(),
                 };
-                let ok = keys.iter().all(|k| self.equatable_in(&self.declared(*item, k), seen));
-                seen.pop();
-                ok
+                // Kept in `seen` after: every part is joined by "and", so a struct found not to compare makes the
+                // whole answer no, and one found to compare is not looked into again on another way down to it.
+                keys.iter().all(|k| self.equatable_in(&self.declared(*item, k), seen))
             }
             _ => true,
         }
@@ -1426,17 +1460,9 @@ impl<'w, 'a> Walk<'w, 'a> {
     fn has_member(&self, members: &Members, name: &str) -> bool {
         match members {
             Members::Mod(class) => {
-                if let ast::ItemKind::Class(cd) = &self.item_of(*class).kind {
-                    let own = cd.members.iter().any(|m| match m {
-                        ast::ClassMember::Binding(b) => {
-                            let mut idents = Vec::new();
-                            crate::check::pattern_names(&b.pattern, &mut idents);
-                            idents.iter().any(|i| i.name == name)
-                        }
-                        ast::ClassMember::Fn(f) | ast::ClassMember::Override(f) => f.name.name == name,
-                        ast::ClassMember::Hook(_) => false,
-                    });
-                    if own {
+                if let ast::ItemKind::Class(_) = &self.item_of(*class).kind {
+                    // A binding under each name it binds, a function or an override under its own; no hook.
+                    if !self.members_of(*class).members.of(name).is_empty() {
                         return true;
                     }
                 }
@@ -1478,6 +1504,25 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
     }
 
+    /// `optional <game call>`: the call's result as an option, none when the game lacks the function; for a function
+    /// with no result, whether it ran. An option it gives already stays one.
+    fn optional_game_call(&mut self, e: &'a Expr, inner: &'a Expr) -> Ty {
+        // Its own value is this one's: a call of no result is no value missing here.
+        let t = self.expr(inner, Want::Drop);
+        if t == Ty::Error {
+            return Ty::Error;
+        }
+        if !matches!(inner.kind, ExprKind::Call { .. }) || !matches!(self.res.get(&inner.id), Some(Resolved::GameFn { .. })) {
+            self.say(Diagnostic::new(code::OPTIONAL_NOT_GAME_CALL, e.at));
+            return Ty::Error;
+        }
+        match t {
+            Ty::Unit => Ty::Bool,
+            Ty::Opt(_) | Ty::Never => t,
+            other => Ty::Opt(Box::new(other)),
+        }
+    }
+
     pub(super) fn not_a_value(&mut self, at: Pos, found: &str, what: &'static str) -> Ty {
         self.say(Diagnostic::new(code::NOT_A_VALUE, at).with("found", Arg::Text(found.to_string())).with("what", Arg::Phrase(what)));
         Ty::Error
@@ -1489,7 +1534,11 @@ impl<'w, 'a> Walk<'w, 'a> {
         let t = match kind {
             ast::ItemKind::Binding(_) => self.module_name_ty(item, name, e.at),
             ast::ItemKind::Option { .. } => self.declared(item, ""),
-            ast::ItemKind::Fn(f) => self.fn_type(item, "", &f.params, f.ret.is_some()),
+            ast::ItemKind::Fn(f) => {
+                // Given away: no caller the checker sees proves its needs (part g).
+                self.given_away(item);
+                self.fn_type(item, "", &f.params, f.ret.is_some())
+            }
             ast::ItemKind::Extern { params, ret, .. } | ast::ItemKind::Export { params, ret, .. } => self.fn_type(item, "", params, ret.is_some()),
             ast::ItemKind::Task { .. } => return self.not_a_value(e.at, name, "Script.Kind.Task"),
             _ => return self.not_a_value(e.at, name, "Script.Kind.Type"),
@@ -1511,7 +1560,7 @@ impl<'w, 'a> Walk<'w, 'a> {
             Members::Mod(class) => {
                 let class = *class;
                 if let ast::ItemKind::Class(cd) = &self.item_of(class).kind {
-                    let is_fn = cd.members.iter().any(|m| matches!(m, ast::ClassMember::Fn(f) | ast::ClassMember::Override(f) if f.name.name == name));
+                    let is_fn = self.class_fn_named(cd, class, name);
                     if is_fn {
                         return self.not_a_value(e.at, name, "Script.Kind.Function");
                     }
@@ -1535,14 +1584,12 @@ impl<'w, 'a> Walk<'w, 'a> {
 
     fn has_own_field(&self, class: ItemRef, name: &str) -> bool {
         let ast::ItemKind::Class(cd) = &self.item_of(class).kind else { return false };
-        cd.members.iter().any(|m| match m {
-            ast::ClassMember::Binding(b) => {
-                let mut idents = Vec::new();
-                crate::check::pattern_names(&b.pattern, &mut idents);
-                idents.iter().any(|i| i.name == name)
-            }
-            _ => false,
-        })
+        self.members_of(class).members.of(name).iter().any(|&i| matches!(cd.members[i], ast::ClassMember::Binding(_)))
+    }
+
+    /// Whether the class has a function or an override named `name`.
+    fn class_fn_named(&self, cd: &ast::ClassDecl, class: ItemRef, name: &str) -> bool {
+        self.members_of(class).members.of(name).iter().any(|&i| matches!(cd.members[i], ast::ClassMember::Fn(_) | ast::ClassMember::Override(_)))
     }
 
     /// A game name written bare: an enum's value, a global, or a function (no value).
@@ -1689,6 +1736,9 @@ impl<'w, 'a> Walk<'w, 'a> {
                     } else if konst {
                         self.read_only.insert(e.id, "Script.Place.ConstView");
                     }
+                    if place.takes_some {
+                        self.takes_some.insert(e.id, format!("{record}::{name}"));
+                    }
                 }
                 let t = self.place_ty(e, &place.ty, konst);
                 // A record field of a copy is part of the copy.
@@ -1806,12 +1856,13 @@ impl<'w, 'a> Walk<'w, 'a> {
         match t {
             Ty::Struct(item) => {
                 let item = *item;
-                let ast::ItemKind::Struct(s) = &self.item_of(item).kind else { return Ty::Error };
-                if s.fields.iter().any(|f| f.name.name == n) {
+                let ast::ItemKind::Struct(_) = &self.item_of(item).kind else { return Ty::Error };
+                let index = self.members_of(item);
+                if !index.fields.of(n).is_empty() {
                     self.res.insert(e.id, Resolved::Member { owner: item, name: n.to_string() });
                     return self.declared(item, &format!(".{n}"));
                 }
-                if s.fns.iter().any(|f| f.name.name == n) {
+                if !index.fns.of(n).is_empty() {
                     return self.not_a_value(name.at, n, "Script.Kind.Function");
                 }
                 let found = self.c.item_name(item);
@@ -1824,7 +1875,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                     return self.class_field_ty(class, n, name.at);
                 }
                 let ast::ItemKind::Class(cd) = &self.item_of(class).kind else { return Ty::Error };
-                if cd.members.iter().any(|m| matches!(m, ast::ClassMember::Fn(f) | ast::ClassMember::Override(f) if f.name.name == n)) {
+                if self.class_fn_named(cd, class, n) {
                     return self.not_a_value(name.at, n, "Script.Kind.Function");
                 }
                 match self.class_base(class) {
@@ -1928,7 +1979,7 @@ impl<'w, 'a> Walk<'w, 'a> {
     /// `Type.name` as a value: an enum's case without data.
     fn type_member(&mut self, e: &'a Expr, item: ItemRef, name: &'a ast::Ident) -> Ty {
         match &self.item_of(item).kind {
-            ast::ItemKind::Enum(decl) => match decl.cases.iter().find(|c| c.name.name == name.name) {
+            ast::ItemKind::Enum(decl) => match self.members_of(item).cases.first(&name.name).map(|k| &decl.cases[k]) {
                 Some(case) if case.fields.is_empty() => {
                     self.res.insert(e.id, Resolved::Case { item, case: case.name.name.clone() });
                     Ty::Enum(item)
@@ -1939,7 +1990,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                     Ty::Error
                 }
             },
-            ast::ItemKind::Struct(s) if s.fns.iter().any(|f| f.name.name == name.name) => self.not_a_value(e.at, &name.name, "Script.Kind.Function"),
+            ast::ItemKind::Struct(_) if !self.members_of(item).fns.of(&name.name).is_empty() => self.not_a_value(e.at, &name.name, "Script.Kind.Function"),
             _ => {
                 let found = self.c.item_name(item);
                 self.say(Diagnostic::new(code::NO_MEMBER, name.at).with("name", Arg::Text(name.name.clone())).with("found", Arg::Text(found)));
@@ -1963,32 +2014,36 @@ impl<'w, 'a> Walk<'w, 'a> {
             _ => {}
         }
         let target = self.struct_path(path);
-        let (owner, prefix, decl_fields, result, shown) = match target {
+        let (owner, prefix, decl_fields, result, shown, case) = match target {
             Some((item, None)) => match &self.item_of(item).kind {
-                ast::ItemKind::Struct(s) => (item, ".".to_string(), &s.fields, Ty::Struct(item), s.name.name.clone()),
+                ast::ItemKind::Struct(s) => (item, ".".to_string(), &s.fields, Ty::Struct(item), s.name.name.clone(), None),
                 _ => return self.not_struct(at, &written, fields),
             },
             Some((item, Some(case))) => {
                 let ast::ItemKind::Enum(decl) = &self.item_of(item).kind else { return self.not_struct(at, &written, fields) };
                 let c = &decl.cases[case];
                 self.named.insert(path[path.len() - 1].at, Resolved::Case { item, case: c.name.name.clone() });
-                (item, format!("{}.", c.name.name), &c.fields, Ty::Enum(item), format!("{}.{}", decl.name.name, c.name.name))
+                (item, format!("{}.", c.name.name), &c.fields, Ty::Enum(item), format!("{}.{}", decl.name.name, c.name.name), Some(case))
             }
             None => return self.not_struct(at, &written, fields),
         };
-        let mut given: Vec<&str> = Vec::new();
+        let index = self.members_of(owner);
+        let names = match case {
+            Some(k) => &index.case_fields[k],
+            None => &index.fields,
+        };
+        let mut given: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (ident, value) in fields {
-            let Some(f) = decl_fields.iter().find(|f| f.name.name == ident.name) else {
+            let Some(f) = names.first(&ident.name).map(|i| &decl_fields[i]) else {
                 self.say(Diagnostic::new(code::NO_MEMBER, ident.at).with("name", Arg::Text(ident.name.clone())).with("found", Arg::Text(shown.clone())));
                 if let Some(v) = value {
                     self.expr(v, Want::Ty(&Ty::Error));
                 }
                 continue;
             };
-            if given.contains(&ident.name.as_str()) {
+            if !given.insert(&ident.name) {
                 self.say(Diagnostic::new(code::ARG_TWICE, ident.at).with("name", Arg::Text(ident.name.clone())));
             }
-            given.push(&ident.name);
             let ty = self.declared(owner, &format!("{prefix}{}", f.name.name));
             match value {
                 Some(v) => {
@@ -2073,7 +2128,7 @@ impl<'w, 'a> Walk<'w, 'a> {
         };
         match (&self.item_of(item).kind, rest) {
             (ast::ItemKind::Struct(_), []) => Some((item, None)),
-            (ast::ItemKind::Enum(decl), [case]) => decl.cases.iter().position(|c| c.name.name == case.name && c.braces).map(|k| (item, Some(k))),
+            (ast::ItemKind::Enum(decl), [case]) => self.members_of(item).cases.of(&case.name).iter().copied().find(|&k| decl.cases[k].braces).map(|k| (item, Some(k))),
             _ => None,
         }
     }

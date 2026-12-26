@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The service parts the SDK's headers declare, read by the rules that make them a script's: each call checked, written
 //! as C and compiled against the SDK's own headers (`LUMA_SDK`). What stays unreachable is draw.native alone.
+
+mod common;
 
 use luma_validate::names::Types;
 use lumascript::check::{self, ModFacts, Source};
@@ -12,7 +16,7 @@ const GAME: &str = r#"{"types": [{"kind": "alias", "name": "s32", "of": "int", "
 
 /// Every service of the SDK's headers, or None when LUMA_SDK is not set.
 fn services() -> Option<(std::path::PathBuf, Services)> {
-    let Some(sdk) = std::env::var_os("LUMA_SDK") else {
+    let Some(sdk) = common::sdk() else {
         eprintln!("skipped: LUMA_SDK is not set (the SDK's headers)");
         return None;
     };
@@ -25,7 +29,7 @@ fn services() -> Option<(std::path::PathBuf, Services)> {
     }
     let (services, errors) = Services::of_sdk(&headers);
     assert!(errors.is_empty(), "{errors:?}");
-    Some((sdk.into(), services))
+    Some((sdk, services))
 }
 
 /// The program's files, the checker saying nothing, each C file compiled against the SDK.

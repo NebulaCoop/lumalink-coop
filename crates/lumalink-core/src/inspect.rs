@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Looking inside the game and inside files: what a modder needs to know the names of.
 
 use crate::say;
@@ -283,6 +285,20 @@ pub fn list_models(store: &Path, filter: Option<&str>) -> Result<Vec<ModelListin
     Ok(found)
 }
 
+/// The lines `lumalink list models` prints for a model: its path and how many animations are beside it; with `detail`
+/// (a narrowed listing) what a mod reaches by name too: the joints (a camera's eye, an attached model, a character's
+/// look), the materials, the textures and the animations.
+pub fn model_lines(m: &ModelListing, detail: bool) -> Vec<String> {
+    let mut lines = vec![say!("LumaLink.List.Model", path = m.path, count = m.animations.len())];
+    if detail {
+        lines.push(format!("  {}", say!("LumaLink.List.ModelJoints", names = m.names.joints.join(", "))));
+        lines.push(format!("  {}", say!("LumaLink.List.ModelMaterials", names = m.names.materials.join(", "))));
+        lines.push(format!("  {}", say!("LumaLink.List.ModelTextures", names = m.names.textures.join(", "))));
+        lines.push(format!("  {}", say!("LumaLink.List.ModelAnimations", names = m.animations.join(", "))));
+    }
+    lines
+}
+
 /// A language's messages of an imported game (`UsEnglish`, `EuFrench`...): (id, text with the game's tags in brackets,
 /// whether that text reads back as the game's own units).
 pub fn list_messages(store: &Path, language: &str) -> Result<Vec<(String, String, bool)>> {
@@ -293,8 +309,10 @@ pub fn list_messages(store: &Path, language: &str) -> Result<Vec<(String, String
     let (Some(message_file), Some(id_table)) = (find("message.bmg"), find("messageid.tbl")) else {
         bail!(say!("LumaLink.Store.NoMessages", folder = folder));
     };
+    // The game's file starts with an entry of no id and no words (MODQA-050): nothing a mod can name, so no row.
     Ok(crate::messages::read(message_file, id_table)?
         .into_iter()
+        .filter(|(id, units)| !(id.is_empty() && units.is_empty()))
         .map(|(id, units)| {
             let text = crate::messages::decode(&units);
             let same = crate::messages::encode(&text) == units;
@@ -331,12 +349,12 @@ pub fn extract(store: &Path, path: &str, output: &Path, names: &ColumnNames) -> 
     use nebula_import::cook::store as game_store;
     let path = path.trim_matches('/');
     let items = match game_store::read_folder(store, path) {
-        Ok(items) if !items.is_empty() => items.into_iter().map(|(p, b)| (format!("{path}/{p}"), b)).collect(),
+        Ok(items) if !items.is_empty() => items.into_iter().map(|(p, b)| (place_in(path, &p), b)).collect(),
         _ => vec![(path.to_string(), game_store::read_file(store, path)?)],
     };
     let mut written = 0;
     for (place, bytes) in items {
-        let target = output.join(&place);
+        let target = output.join(extract_place(&place)?);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| say!("LumaLink.CannotMake", path = parent.display()))?;
         }
@@ -364,6 +382,21 @@ pub fn extract(store: &Path, path: &str, output: &Path, names: &ColumnNames) -> 
     Ok(written)
 }
 
+/// A file's place in the game: `item` of what reading `folder` found, where the whole game (an empty folder) adds no
+/// leading `/`.
+fn place_in(folder: &str, item: &str) -> String {
+    if folder.is_empty() {
+        item.to_string()
+    } else {
+        format!("{folder}/{item}")
+    }
+}
+
+/// Where a file of the game goes under the folder it is extracted into: always inside it (N-4042).
+fn extract_place(place: &str) -> Result<std::path::PathBuf> {
+    crate::source::safe_relative(place).ok_or_else(|| anyhow::anyhow!(say!("LumaLink.Source.LeavesFolder", path = place)))
+}
+
 /// The game's particles (ParticleData/Effect.arc/Particles.jpc) as a mod's `layers/<layer>/assets/effects.json` writes
 /// them (docs/modding/content/effects.md, section 7): each under `replace` by its name from ParticleNames beside it, every value and its
 /// textures by role. Copied into a mod and changed, the changed particles replace the game's; one copied under
@@ -376,75 +409,47 @@ fn particles_to_json(store: &Path, place: &str, bytes: &[u8]) -> Result<serde_js
     Ok(effects::extract(&ir, &names, &|_| true))
 }
 
-/// The game's rules among its tunables (`luma.json` "tunables", by "<file stem>.<name>"), what each does and the game's
-/// own value. Every tunable, thousands, is listed by the game itself: GALAXY_DUMP_TUNABLES=<file>.
-pub const SETTINGS: &[(&str, &str, &str)] = &[
-    ("GameRules.cPlayerHealth", "3", "The health a player starts with, and the most before a Life Up"),
-    ("MarioActor.cDarkCometOneHealth", "true", "Daredevil comets leave the player one health"),
-    ("MarioActor.cHitTakesAll", "false", "A hit takes all the player's health"),
-    ("GameRules.cLifeUpHealth", "6", "The most health a Life Up gives. 0: none"),
-    ("MarioEffect.cLowHealthWarning", "true", "The warning sound at low health or air"),
-    ("EventUtil.cDarkCometRules", "true", "Daredevil comets keep their rules; false: a comet like any other"),
-    ("GameDataPlayerStatus.cMaxPlayerLeft", "99", "The most lives"),
-    ("GameDataPlayerStatus.cStartingPlayerLeft", "4", "The lives a file starts and loads with"),
-    ("GameRules.cMaxStarBits", "9999", "The most star bits kept in the save"),
-    ("GameDataTemporaryInGalaxy.cMaxCarriedStarPieceNum", "999", "The most star bits carried in a stage"),
-    ("GameRules.cMaxCoins", "999", "The most coins in a stage"),
-    ("ScenePlayingResult.cCoinStepNum", "50", "Coins for a 1-up. 0: none"),
-    ("ScenePlayingResult.cStarPieceStepNum", "50", "Star bits for a 1-up. 0: none"),
-    ("ScenePlayingResult.cPurpleCoinPowerStarAppearNum", "100", "Purple coins that bring the star"),
-    ("MarioActor.cWaterAir", "8", "The air the player has under water"),
-    ("SequenceUtil.cMissStarPieceNum", "0", "Star bits added after a miss, negative to take. -999: all lost"),
-    ("FlipPanel.cPanelGroupSize", "32", "How many flip panels a group holds"),
-    ("FlipPanel.cObserverGroupSize", "32", "The same for their observers"),
-    ("WaterBazooka.cShotInvalidSpinKill", "false", "A spin doesn't break the water bazooka's shots"),
-    ("BossKameckBarrier.cOffsetY", "0", "Added to Kamek's barrier's height"),
-    ("SkeletalFishBaby.cBreakAirBubble", "true", "A hit skeletal fish leaves an air bubble"),
-    ("GameRules.cDodoryuShellOnly", "false", "Dodoryu is hurt by shells alone"),
-    ("SceneUtil.cHiddenStarTable", "true", "Hidden stars take their mission from the game's table"),
-    ("SceneUtil.cSuddenDeathDodoryu", "true", "Dodoryu's one-hit run in CosmosGardenGalaxy's fourth mission"),
-    ("GameRules.cBegomanFireProof", "false", "Begomans survive fire ground"),
-    ("KinopioAstro.cMessangerAlwaysEx", "false", "The 1-up messenger always gives its larger supply"),
-    ("KinopioAstro.sMessangerOneUpExNum", "20", "How many 1-ups that is"),
-];
-
-/// The stage names the game's rules go by, and what playing as each brings.
-pub const STAGE_RULES: &[(&str, &str)] = &[
-    ("AstroGalaxy", "The hub: counters stay up, no 1-up from star bits, Mario walks the Observatory's way, shadows as the hub's, star bits from Lumas count for the dome"),
-    ("AstroDome", "A dome's inside: the map opens there, its pause menu"),
-    ("LibraryRoom", "The library: a hub location"),
-    ("PeachCastleGardenGalaxy", "The prologue's stage: its wipe, its pause menu, its shadows"),
-    ("PeachCastleFinalGalaxy", "The ending's castle: its Toads"),
-    ("EpilogueDemoStage", "The epilogue: no pause menu, no wipe"),
-    ("KoopaBattleVs1Galaxy", "A Bowser arena: the grand star's fall, demo and sequence"),
-    ("KoopaBattleVs2Galaxy", "A Bowser arena, and enemies that drop items as this one's do"),
-    ("KoopaBattleVs3Galaxy", "The last arena: the last grand star's long sequence"),
-    ("OceanRingGalaxy", "Swimming with a limit on how far the player can tilt; the ocean's water sound"),
-    ("OceanPhantomCaveGalaxy", "Water bazookas as here; Syati's and the music's rules"),
-    ("HeavensDoorGalaxy", "Planets from the start, its flip panels, its Butterflies, its pipes; fades in"),
-    ("HeavenlyBeachGalaxy", "Water as here"),
-    ("HellProminenceGalaxy", "Mission 5's sideways camera, the Tamakoro ball's rules"),
-    ("CannonFleetGalaxy", "Mogu and boss music as here"),
-    ("BattleShipGalaxy", "Boss music, and the player's fire as here"),
-    ("ReverseKingdomGalaxy", "Boss music as here"),
-    ("SandClockGalaxy", "The player's sand rules"),
-    ("TriLegLv1Galaxy", "Bowser Jr.'s entrance, the player's walking on the walker"),
-    ("CosmosGardenGalaxy", "Mission 4 is the sudden-death Dodoryu"),
-    ("FactoryGalaxy", "Onimasu's rules, the opening's rules"),
-    ("EggStarGalaxy", "The first opening, mission 2's star bit limit"),
-    ("HoneyBeeKingdomGalaxy", "Its opening"),
-    ("IceVolcanoGalaxy", "Music, wipe"),
-    ("SkullSharkGalaxy", "Water, its steam"),
-    ("TearDropGalaxy", "Water sphere as here"),
-    ("TeresaMario2DGalaxy", "Fans as here"),
-    ("FishTunnelGalaxy", "Toad as here"),
-    ("SurfingLv1Galaxy", "The surfing race's restart"),
-    ("SurfingLv2Galaxy", "The same, harder"),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N-4042: the whole game (`lumalink extract /`) is extracted inside the folder named, never at the root of the drive
+    /// or file system (fails before: each place began with `/`, and joined to the folder it replaced it).
+    #[test]
+    fn the_whole_game_is_extracted_inside_the_folder_named() {
+        let output = Path::new("out");
+        for (folder, item) in [("", "ObjectData/Kuribo.arc"), ("ObjectData", "Kuribo.arc")] {
+            let place = place_in(folder, item);
+            assert_eq!(place, "ObjectData/Kuribo.arc");
+            let target = output.join(extract_place(&place).unwrap());
+            assert!(target.starts_with(output), "{}", target.display());
+        }
+        for leaves in ["/ObjectData/Kuribo.arc", "../Kuribo.arc", "ObjectData/../../Kuribo.arc", "C:/Kuribo.arc"] {
+            assert!(extract_place(leaves).is_err(), "{leaves}");
+        }
+    }
+
+    #[test]
+    fn a_narrowed_model_listing_names_its_joints_materials_textures_and_animations() {
+        let m = ModelListing {
+            path: "ObjectData/Spikeroll.arc/Spikeroll.bdl".to_string(),
+            names: nebula_import::cook::model_write::ModelNames {
+                joints: vec!["Root".to_string(), "EyePosition".to_string()],
+                materials: vec!["Body_v".to_string()],
+                textures: vec!["SpikerollBody".to_string()],
+            },
+            animations: vec!["Roll.bck".to_string(), "Wait.bck".to_string()],
+        };
+        let short = model_lines(&m, false);
+        assert_eq!(short.len(), 1);
+        assert!(short[0].contains("Spikeroll.bdl") && short[0].contains('2'));
+        let long = model_lines(&m, true);
+        assert_eq!(long.len(), 5);
+        assert!(long[1].contains("Root, EyePosition"));
+        assert!(long[2].contains("Body_v"));
+        assert!(long[3].contains("SpikerollBody"));
+        assert!(long[4].contains("Roll.bck, Wait.bck"));
+    }
 
     #[test]
     fn column_names_come_from_the_self_description() {

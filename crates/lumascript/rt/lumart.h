@@ -1,3 +1,4 @@
+/* SPDX-FileCopyrightText: 2026 keepvaibin */
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* lumart: the run-time support a compiled LumaScript mod links (docs/modding/language/compiled-form.md, section 7). One C17 source
    set, compiled into each mod for each platform, freestanding: no C library, no system call, nothing imported. Its
@@ -54,6 +55,18 @@ typedef struct lumart_as {
 } lumart_as;
 extern lumart_as lumart_caller;
 
+/* An override's `base.f()` (docs/modding/language/classes.md): the class data of the object it runs for, linked on the
+   C stack. The class's `gone` marks the watch of an object the call destroyed, so the override reads none of the freed
+   data after it (M-133). lumart_cut drops the watches of frames it leaves. Game thread only. */
+typedef struct lumart_base_watch {
+    void* data;
+    uint8_t gone;
+    struct lumart_base_watch* prev;
+} lumart_base_watch;
+extern lumart_base_watch* lumart_base_top;
+/* From a class's `gone`: every watch of `data` marked. */
+void lumart_class_gone(void* data);
+
 /* Before a call to a service that needs a permission. A library mod uses such a service for the mod that called it: the
    player's answer for that mod counts, not one for the library. 0 when this mod runs its own code, or when the calling
    mod may use the service; else 1, and the game has said in the calling mod's log that the player has not given it the
@@ -108,6 +121,34 @@ static inline const char* lumart_sb_c(const lumart_sb* b) {
 }
 /* Every chunk back to the mod's memory (the mod stops). */
 void lumart_scratch_free_all(void);
+
+/* ---------------------------------------------------------------- calls in progress (docs/modding/concepts/when-a-mod-fails.md, "Code cut short")
+
+   Each export wrapper, task step and entry another mod called keeps, in its own frame, what it changes of the
+   runtime's per-call state (lumart_caller, the scratch's top) and links it to the one around it. A fault in another
+   mod's code can end such a call without its return (LumaModInfo.cut): lumart_cut then puts back, from each frame
+   left below the stack pointer the kernel gives, what it had changed, the innermost first. Game thread only. */
+typedef struct lumart_as_link {
+    lumart_as was;
+    uint64_t scratch;
+    struct lumart_as_link* prev;
+} lumart_as_link;
+extern lumart_as_link* lumart_as_top;
+static inline void lumart_as_enter(lumart_as_link* l, const LumaMod* mod, const char* file, uint32_t line) {
+    l->was = lumart_caller;
+    l->scratch = lumart_scratch_mark();
+    l->prev = lumart_as_top;
+    lumart_as_top = l;
+    lumart_caller.mod = mod;
+    lumart_caller.file = file;
+    lumart_caller.line = line;
+}
+static inline void lumart_as_leave(lumart_as_link* l) {
+    lumart_caller = l->was;
+    lumart_as_top = l->prev;
+}
+/* The runtime's part of a cut: every call in progress whose frame is below `stack` ended. */
+void lumart_cut(uintptr_t stack);
 /* In the mod's finish, after luma.h's: the runtime's tables (kept functions and texts, their UTF-16 copies, the
    handle table, the task lists) and every pool page given back. */
 void lumart_end(void);
@@ -173,12 +214,17 @@ static inline void lm_cp_lumart_text(lumart_text* d, lumart_text s) {
 /* A function value (docs/modding/language/language.md, section 5.4): a counted block; `code` is its C function, `int32_t f(lumart_fn self, P..., R*)`,
    called with the block itself first. A closure's block carries its captures after this head; `drop`, the maker's
    code, gives their counts back and frees the block (`size` bytes); a closure without captures and a mod function used as a value
-   are static blocks counted LUMART_FOREVER. */
+   are static blocks counted LUMART_FOREVER. `owner`: the maker's luma_rt_self's address (which mod made it); `entry`:
+   the maker's `uint64_t entry(self, argv, out, 0)` for its type, which another mod calls it by through
+   LumaCore.call_mod (lumart_call_other), so a fault in it turns the maker off and the caller goes on
+   (docs/modding/concepts/when-a-mod-fails.md). */
 typedef struct lumart_fn_block {
     uint32_t rc;
     uint32_t size;
     void (*drop)(struct lumart_fn_block* b);
     const void* code;
+    const void* owner;
+    uint64_t (*entry)(uint64_t self, uint64_t argv, uint64_t out, uint64_t unused);
 } lumart_fn_block;
 
 typedef lumart_fn_block* lumart_fn;
@@ -202,9 +248,34 @@ static inline void lm_cp_lumart_fn(lumart_fn* d, lumart_fn s) {
     lm_rel_lumart_fn(&old);
 }
 
-/* A function value given to a service that calls it back (draw.at's fn): its count taken once, kept until the mod
-   ends (the service may call it until replaced, and a call site cannot know when another replaced it). The same block
-   twice is kept once. 0, or 1 when no memory is left (S0911 at file:line). */
+/* A call of another mod's function value `f` (f->owner is not this mod's): its maker's entry through
+   LumaCore.call_mod, the arguments by `argv`'s pointers, the result written to `out` (unit: null). 0: it ran; else it
+   did not run to its end (its maker's code failed and the maker is off, or was off already; or its code ended in a
+   script error, said in its maker's log): `out` holds what it had, zero as the caller made it unless written. */
+int32_t lumart_call_other(lumart_fn f, void* const* argv, void* out);
+
+/* M-136: a function value another mod made that reaches a library (a parameter or a field of one, copied by the
+   export's lm_in_<n>) is held through a proxy: a block of the library's own whose entry calls the maker's value while
+   that mod runs. When the maker stops, the loader calls the library's dependent_gone, which gives each such value back
+   (lumart_fns_gone); the proxy then runs nothing, and its call reports "did not run" (as lumart_call_other's for a
+   maker that is off). The library may keep the proxy in any list: no call and no drop reaches the stopped mod's code or
+   memory. A mod with no exports (lumart_is_library 0) is no one's library and takes the value itself.
+   lumart_fn_in: `*d` = `s` held so (a value this mod made is taken as it is); 0, or 1 when no memory is left (S0911). */
+extern uint8_t lumart_is_library;
+int32_t lumart_fn_in(lumart_fn* d, lumart_fn s, const char* file, uint32_t line);
+void lumart_fns_gone(const LumaMod* maker);
+
+/* LumaScript's `can(F)`: LumaCore.can_call of each row slot (0 for a null slot, or a kernel without it). */
+uint8_t lumart_can_call(const LumaFunction* f);
+/* Whether the set `name` holds now (LumaCore.holds): 1, 0, or -1 for a kernel without it or no such set. The
+   handlers of a stage, the player and play run when it is not 0; `on stage ended` when it is 0. */
+int32_t lumart_holds(const char* name);
+
+/* A function value given to a service that calls it back more than once (draw.at's fn, a stream's): its count taken
+   once, kept until the mod ends (the service may call it until replaced, and a call site cannot know when another
+   replaced it). The same block twice is kept once. A request's closure is not kept here: it has a count of its own,
+   given back after its one event or when the request is refused (M-137). 0, or 1 when no memory is left (S0911 at
+   file:line). */
 int32_t lumart_fn_keep(lumart_fn f, const char* file, uint32_t line);
 
 /* A colour as the services take it (LumaColor, 0xRRGGBBAA): each part times 255, rounded, held to 0-255 (NaN: 0). */
@@ -408,21 +479,24 @@ static inline float lumart_cosf(float x) {
 static inline float lumart_atan2f(float y, float x) {
     return (float)lumart_atan2((double)y, (double)x);
 }
+/* `%` on floats: x - n*y with n = x/y rounded toward zero, exact, x's sign (as `%` on integers truncates); NaN for y 0,
+   x infinite or a NaN. The f32 form is exact through f64: a remainder of two floats is a float. */
+double lumart_fmod(double x, double y);
+static inline float lumart_fmodf(float x, float y) {
+    return (float)lumart_fmod((double)x, (double)y);
+}
 
 /* ---------------------------------------------------------------- handles (docs/modding/language/language.md, section 6.2; docs/modding/language/compiled-form.md, section 7.3) */
-/* A handle: a slot of the mod's table and the slot's generation then. {0, 0} is the empty handle. */
+/* A handle: the kernel's weak reference (LumaCore.weak), its slot and the slot's generation then. {0, 0} is the empty
+   handle. */
 typedef struct lumart_ref {
     uint32_t slot;
     uint32_t generation;
 } lumart_ref;
-/* ref(view): the object's slot, found or added, keyed by its NameObj subobject (as_class with `nameobj`, NameObj's
-   class number). While the table holds a slot, `before` hooks empty the slot of each object that goes (bumping its
-   generation): on lumacore::released, the objects of an arena going (a stage's objects die with their arena, no
-   destructor run: k3-dtor-diag), on NebulaArena::free (one deleted, its NameObj at the block's start), and on
-   NameObj::~NameObj (one destroyed through it), on whichever thread the game runs them (the table has a lock; only
-   the game thread takes the hooks out). The last slot emptied on the game thread takes the hooks out, so a mod
-   holding no handle costs nothing. A watch that cannot be hooked (a row missing, a hook refused) is S0920 naming
-   it, and no handle. S0911 when out of memory. */
+/* ref(view): the kernel's handle for the object's NameObj, the same for every mod while it lives; it reads null from
+   the moment the object goes (its destructor, NebulaArena::free of its block, or its arena's end, on whichever thread),
+   with no hook of the mod's. The empty handle for null or an object that is no NameObj (`nameobj`, NameObj's class
+   number, tells which). S0911 when the kernel has no memory for it. */
 int32_t lumart_ref_make(lumart_ref* out, const void* view, int32_t nameobj, const char* file, uint32_t line);
 /* Plain game records by value: the script's copy is a counted block of the record's size-row bytes, shared
    until written, as bytes are. `size` is the size row (LUMA_SIZE). */
@@ -433,11 +507,10 @@ int32_t lumart_record_copy(lumart_bytes* out, const void* at, int32_t size, cons
 /* The bytes of copy *b, at least `size` (a copy with none yet is made zeroed); `own`: made this variable's own first
    (a write). Null: out of memory (S0911 reported). */
 uint8_t* lumart_record_at(lumart_bytes* b, int32_t size, uint8_t own, const char* file, uint32_t line);
-/* The object as class `cls` (a view), or null when the handle is empty. Safe on the game thread only: the slot is
-   read under the lock, but another thread's free may follow it, as with any view a script holds. */
+/* The object as class `cls` (a view), or null when the handle is empty or the object went. Safe on the game thread
+   only: the kernel reads the slot under its lock, but another thread's free may follow, as with any view a script
+   holds. */
 void* lumart_ref_get(lumart_ref r, int32_t cls);
-/* The kernel's arena release (docs/modding/language/compiled-form.md): every handle to an object in [lo, hi) emptied. */
-void lumart_refs_release(const void* lo, const void* hi);
 static inline uint8_t lumart_ref_eq(lumart_ref a, lumart_ref b) {
     return (uint8_t)(a.slot == b.slot && a.generation == b.generation);
 }
@@ -624,6 +697,26 @@ const char* lumart_text_keep(lumart_text t, const char* file, uint32_t line, con
 /* The same text as UTF-16 the game may keep (a `const char16_t *` result): made once per distinct text, kept while the
    library is loaded; a byte that is no UTF-8 is U+FFFD. Null as lumart_text_keep. */
 const uint16_t* lumart_text_keep16(lumart_text t, const char* file, uint32_t line, const char* function, const char* param);
+/* The game's text in runs (TextRuns, Game/Util/TextRuns.hpp) as C lays it out: its runs, their count, and the arrays
+   their indices name. The kernel asserts the game's record has this layout (LumaText.cpp); a script never reads its
+   fields: the kernel makes and reads them (lumart_text_runs, lumart_text_from_runs). */
+typedef struct lumart_runs {
+    const void* runs;
+    uint32_t run_num;
+    const void* codes;
+    const void* tags;
+    const void* params;
+    const void* arg_runs;
+} lumart_runs;
+/* A text where the game takes runs (a TextRuns parameter, by value or const &, or a hooked function's TextRuns
+   result): its runs in *out, parsed and kept by the kernel while the mod runs, one per distinct text
+   (LumaCore.text_runs), so the game may hold them. The game's empty text (every field 0) off the game thread or with a
+   Nebula that has no text_runs. A NUL byte is S0918 naming `function` and `param`, no memory S0911: nonzero then. */
+int32_t lumart_text_runs(lumart_text t, lumart_runs* out, const char* file, uint32_t line, const char* function,
+                         const char* param);
+/* The game's runs (a TextRuns it gave: a result, a hooked parameter) as text, its tags in the bracket words of
+   luma_text_tags.h (LumaCore.runs_text); the empty text for none or with a Nebula that has no runs_text. */
+int32_t lumart_text_from_runs(lumart_text* out, const lumart_runs* runs, const char* file, uint32_t line);
 
 /* ---------------------------------------------------------------- the log (docs/modding/language/language.md, section 10) */
 
@@ -761,6 +854,52 @@ int32_t lumart_placed_at(lumart_text stage, lumart_text zone, lumart_text layer,
    (null: the kernel made none, said). 0. */
 int32_t lumart_make_gravity(const char* class_name, float range, int32_t priority, uint32_t types, uint8_t inverse,
                             int32_t class_number, void** out, const char* file, uint32_t line);
+
+/* ---------------------------------------------------------------- tests (docs/modding/reference/lumascript/tests.md)
+
+   Only a test build (lumalink test) defines these: its lumart.c starts with LUMART_TESTS. What a test says is facts,
+   log lines "fact KEY JSON": `expect` for each failed expect, `test` for each test's end ({"name", "result": "pass",
+   "fail", "error" (a script error ended it, reported as usual) or "stopped" (the mod stopped first), "failed": the
+   expects that failed}), `tests` once every test of the build's kind has run ({"count", "passed"}). */
+
+/* A test: its name as written and its function (a game test that waits: its task's start). */
+typedef struct LumartTest {
+    const char* name;
+    int32_t (*run)(void);
+} LumartTest;
+
+/* What the runner (LumaLink, in a process of its own) gives a test build's luma_tests for the plain tests. */
+typedef struct LumartTestHost {
+    uint32_t size;
+    /* A line the mod logs (a fact among them). */
+    void (*say)(const char* line);
+    /* A plain test reached the game (a function, a virtual call, a global left null), a service or another mod's
+       function, named: the runner ends the run here and names it. Never returns. */
+    void (*touched)(const char* what);
+    /* Memory: `align` a power of two; null when none is left. */
+    void* (*alloc)(uint64_t size, uint64_t align);
+    void (*free)(void* p);
+    /* The mod's option `key` as luma.json gives it by default, in the mods service's text (option's contract): its
+       bytes into buf when they fit with a NUL, the length without it; -1: no such option. */
+    int64_t (*option)(const char* key, char* buf, uint64_t size);
+} LumartTestHost;
+
+/* A failed expect, `rest` the fact's fields after the test's name ("\"file\": ..., \"line\": ..."). */
+void lumart_test_expect(const char* rest);
+/* A game test's end, from its way out: said, and the next one started unless `stopped` (the mod is stopping). */
+void lumart_test_end(int32_t status, int32_t stopped);
+/* The game tests, started from the mod's start after every `on start`: the first, and each one's end the next. */
+void lumart_tests_game(const LumartTest* tests, uint32_t count);
+/* A plain test's stand-in for a name of the game, a service or another mod's function: the run ends, naming it. */
+void lumart_test_touched(const char* what);
+/* A service's stand-in table: its base the newest version of `major`, every function `f`. */
+void lumart_test_table(void* table, uint64_t size, uint32_t major, void (*f)(void));
+/* The mods service's `option` in a plain test: the host's (luma.json's defaults). */
+int64_t lumart_test_option(const LumaMod* mod, const char* key, char* buf, uint64_t size);
+/* luma_tests' body: the core the mod is given, its slots bound (`bind`), its options and values made (`prepare`), each
+   plain test run in order, its facts said through the host. 0 when the run reached its end. */
+int32_t lumart_tests_run(const LumartTestHost* host, void (*begin)(const LumaCore*, const LumaMod*), void (*bind)(void),
+                         int32_t (*prepare)(void), const LumartTest* tests, uint32_t count);
 
 #ifdef __cplusplus
 }

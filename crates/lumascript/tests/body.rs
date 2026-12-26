@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The checker's part (c): bodies. One case per code 47 to 99 with its place, against a small game, and a sweep of the
 //! language's programs against a kernel build's real rows and types (ignored: it needs the build).
 
@@ -54,6 +56,7 @@ fn the_programs_check_against_a_kernel_build() {
                 let args: Vec<String> = d.args.iter().map(|(n, a)| match a {
                     Arg::Text(t) => format!("{n}={t}"),
                     Arg::Phrase(p) => format!("{n}=P:{p}"),
+                    Arg::Phrased(p, v) => format!("{n}=P:{p}{v:?}"),
                 }).collect();
                 let line = src.lines().nth(d.at.line as usize - 1).unwrap_or("").trim();
                 eprintln!("{name}:{}:{} {} {} | {line}", d.at.line, d.at.col, d.code, args.join(" "));
@@ -73,7 +76,9 @@ const GAME: &str = r#"{
       {"name": "mFlags.isDead", "type": "bool : 1", "offset": 80, "count": 1, "extents": null, "access": "public", "bits": {"width": 1, "offset": 640}},
       {"name": "mCount", "type": "const s32", "offset": 84, "count": 1, "extents": null, "access": "public", "bits": null},
       {"name": "mBox", "type": "Box", "offset": 104, "count": 1, "extents": null, "access": "public", "bits": null},
-      {"name": "mTable", "type": "s32", "offset": 88, "count": 4, "extents": null, "access": "public", "bits": null}]},
+      {"name": "mTable", "type": "s32", "offset": 88, "count": 4, "extents": null, "access": "public", "bits": null},
+      {"name": "mTarget", "type": "LiveActor *", "offset": 160, "count": 1, "extents": null, "access": "public", "bits": null},
+      {"name": "mNext", "type": "LiveActor *", "offset": 168, "count": 1, "extents": null, "access": "public", "bits": null, "nullable": true}]},
     {"kind": "class", "name": "Kuribo", "size": 300, "align": 8, "polymorphic": true, "abstract": false, "trivial_copy": false, "trivial_destroy": false, "no_copy": false, "bases": [{"name": "LiveActor", "offset": 0, "virtual": false}], "reachable": [], "fields": []},
     {"kind": "class", "name": "Thing", "size": 8, "align": 8, "polymorphic": true, "abstract": false, "trivial_copy": false, "trivial_destroy": false, "no_copy": false, "bases": [], "reachable": [], "fields": []},
     {"kind": "struct", "name": "Vec3<f32>", "size": 12, "align": 4, "polymorphic": false, "abstract": false, "trivial_copy": true, "trivial_destroy": true, "no_copy": false, "bases": [], "reachable": [], "fields": [
@@ -223,6 +228,7 @@ fn full_in(game: &Game, text: &str) -> Said {
             let args = d.args.iter().map(|(n, a)| (*n, match a {
                 Arg::Text(t) => t.clone(),
                 Arg::Phrase(p) => format!("P:{p}"),
+                Arg::Phrased(p, v) => format!("P:{p}{v:?}"),
             })).collect();
             (d.code, d.at.line, d.at.col, args)
         })
@@ -232,6 +238,34 @@ fn full_in(game: &Game, text: &str) -> Said {
 /// The codes said, without places.
 fn said(text: &str) -> Vec<u16> {
     codes(text).into_iter().map(|c| c.0).collect()
+}
+
+/// `task` and `pending<>` take no type, `pending` one at most: a wrong count is TYPE_ARG_COUNT; written right, they
+/// are what `start` and a call give.
+#[test]
+fn a_task_and_a_pending_are_written_types() {
+    assert_eq!(said("task f() {
+    wait 1 frames
+}
+var t: task? = none
+var p: pending<>? = none
+on start {
+    t = start f()
+    p = f()
+}
+"), Vec::<u16>::new());
+    assert_eq!(said("var t: task<int>? = none
+"), vec![code::TYPE_ARG_COUNT]);
+    assert_eq!(said("var p: pending<int, int>? = none
+"), vec![code::TYPE_ARG_COUNT]);
+    assert_eq!(said("task f() {
+    wait 1 frames
+}
+var p: pending<int>? = none
+on start {
+    p = f()
+}
+"), vec![code::TYPE_MISMATCH]);
 }
 
 #[test]
@@ -356,6 +390,29 @@ fn calls_and_arguments() {
     assert_eq!(said("fn t() { }\non start {\n    let h = start t()\n}\n"), vec![code::START_NOT_TASK]);
     assert_eq!(said("task t() { }\ntask u() {\n    let h = start t()\n    wait h\n    wait 2 frames\n    wait 0.5 seconds\n    h.stop()\n}\n"), vec![]);
     assert_eq!(said("task u() {\n    wait \"a\"\n}\n"), vec![code::WAIT_WHAT]);
+}
+
+#[test]
+fn a_field_the_game_reads_untested_takes_a_value() {
+    // M-123: mTarget has no LUMA_NULLABLE, so the game reads it without a test: a write gives a LiveActor, never
+    // `none` or a `LiveActor?` (S0163, which names the extern c fn form for clearing it on purpose).
+    let on = |body: &str| format!("on start {{
+    if let a = MR::maybe() {{
+        {body}
+    }}
+}}
+");
+    assert_eq!(said(&on("a.mTarget = a")), vec![]);
+    assert_eq!(said(&on("a.mTarget = none")), vec![code::FIELD_TAKES_SOME]);
+    assert_eq!(said(&on("a.mTarget = MR::maybe()")), vec![code::FIELD_TAKES_SOME]);
+    assert_eq!(said(&on("a.mTarget = a.mNext")), vec![code::FIELD_TAKES_SOME]);
+    assert_eq!(said(&on("if let n = a.mNext {
+            a.mTarget = n
+        }")), vec![]);
+    assert_eq!(said(&on("a.mTarget = a.mTarget ?? a")), vec![]);
+    // LUMA_NULLABLE on mNext: the game tests it, so `none` may go there.
+    assert_eq!(said(&on("a.mNext = none")), vec![]);
+    assert_eq!(said(&on("a.mNext = MR::maybe()")), vec![]);
 }
 
 #[test]
@@ -661,6 +718,11 @@ fn class_codes() {
     assert_eq!(said("class K : Kuribo {\n    override fn control() {\n        base.control()\n    }\n}\n"), vec![]);
     assert_eq!(heard("class K : LiveActor {\n    override fn control() {\n        base.appear()\n    }\n}\n"), vec![(code::BASE_CALL, 3, 14, args(&[("found", "appear"), ("name", "control")]))]);
     assert_eq!(said("class K : LiveActor {\n    override fn control() -> i32 {\n        return 1\n    }\n}\n"), vec![code::TYPE_MISMATCH, code::RETURN_NO_VALUE]);
+    // An override names the virtual's parameters, as many as it has.
+    assert_eq!(
+        heard("class K : LiveActor {\n    override fn control(a, b) {\n    }\n}\n"),
+        vec![(code::OVERRIDE_PARAMS, 2, 17, args(&[("name", "control"), ("found", "2"), ("expected", "0")]))]
+    );
     // Its own fields and the base's members, by name and on self.
     assert_eq!(said("class K : LiveActor {\n    var n = 0\n    override fn control() {\n        n += 1\n        self.n += 1\n        if isAlive() { base.control() }\n    }\n}\n"), vec![]);
     // `base` named by a local is that local.
@@ -1082,6 +1144,54 @@ on frame {
 "), vec![]);
 }
 
+/// Many classes of the mod, each made by its name: each name is found in time that does not grow with the mod's items
+/// (N-4046: each `make` with a literal name looked through every item of every module for a class of that name).
+#[test]
+fn make_by_a_class_name_stays_linear() {
+    let mut game = small_game();
+    game.factory = Some(vec![("Plain".into(), Some("LiveActor".into()))]);
+    let mut took = Vec::new();
+    for n in [2_000usize, 8_000] {
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!("class C{i} : LiveActor made by Plain {{\n}}\n"));
+        }
+        text.push_str("on frame {\n");
+        // The last classes, written last: a look through the items finds them at the end.
+        for i in 0..4 * n {
+            text.push_str(&format!("    make(\"c{}\", MakePlace {{ at: vec3(0.0, 0.0, 0.0) }})\n", n - 1 - i % 2));
+        }
+        text.push_str("}\n");
+        let start = std::time::Instant::now();
+        let said: Said = full_in(&game, &text).into_iter().filter(|d| d.0 != code::NOT_DESCRIBED).collect();
+        took.push(start.elapsed());
+        assert_eq!(said, vec![]);
+    }
+    eprintln!("2000: {:?}, 8000: {:?}", took[0], took[1]);
+    assert!(took[1] < took[0] * 8, "{took:?}");
+}
+
+/// Structs each holding the next one twice: whether one compares or is json data is found once per struct, not once
+/// per way down to it (N-4049: both walks looked into a struct again on each path to it, 2 to the depth times).
+#[test]
+fn structs_held_twice_are_judged_once() {
+    let mut took = Vec::new();
+    for n in [5usize, 20] {
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!("struct S{i} {{\n    a: S{}\n    b: S{}\n}}\n", i + 1, i + 1));
+        }
+        text.push_str(&format!("struct S{n} {{\n    x: int\n}}\n"));
+        text.push_str("fn f(s: S0) {\n    let same = s == s\n    let j = json.encode(s)\n}\n");
+        let start = std::time::Instant::now();
+        let said: Said = full_in(&small_game(), &text).into_iter().filter(|d| d.0 != code::NOT_DESCRIBED).collect();
+        took.push(start.elapsed());
+        assert_eq!(said, vec![]);
+    }
+    eprintln!("5: {:?}, 20: {:?}", took[0], took[1]);
+    assert!(took[1] < took[0] * 8, "{took:?}");
+}
+
 #[test]
 fn nullable_where_nothing_else_crosses_takes_none() {
     // A kept address, and a `void *`, marked nullable: the script leaves it out.
@@ -1166,4 +1276,34 @@ fn narrowing_and_fail() {
     assert_eq!(said("fn f() -> int {\n    fail \"never\"\n}\n"), none);
     // `fail` is a statement only before a text; what follows is one expression, which must be text.
     assert_eq!(said("fn f() {\n    fail \"a\" == \"b\"\n}\n"), vec![code::TYPE_MISMATCH]);
+}
+
+/// Each part of a postfix chain is at its own place (M-121): an error about a call names the call's name, and one
+/// about a part written on a later line of a chain names that line, not the chain's first word.
+#[test]
+fn an_error_in_a_chain_is_at_its_own_part() {
+    let said = codes("on start {
+    if let a = MR::maybe() {
+        a.appear(1)
+    }
+}
+");
+    assert_eq!(said.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), vec![(3, 11)], "{said:?}");
+    let said = codes("on start {
+    if let a = MR::maybe() {
+        let b = (MR::maybe() ?? a
+            .isAlive(2))
+    }
+}
+");
+    assert_eq!(said.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), vec![(4, 14)], "{said:?}");
+}
+
+/// S0161: a task runs on after its call returns, when the caller's variable may be gone, so it takes no `var`
+/// parameter. S0056 names the function called with an argument missing.
+#[test]
+fn a_task_takes_no_var_parameter_and_a_missing_argument_names_its_function() {
+    assert_eq!(said("task grow(var n: i32) {\n    n += 1\n}\n"), vec![code::TASK_VAR_PARAM]);
+    let s = full("fn f(a: i32, b: i32) -> i32 { return a + b }\non start {\n    log \"{f(1)}\"\n}\n");
+    assert!(s.iter().any(|(c, _, _, args)| *c == code::ARG_MISSING && args.iter().any(|(_, v)| v == "f")), "{s:?}");
 }

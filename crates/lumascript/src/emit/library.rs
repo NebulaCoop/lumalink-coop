@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! A mod's functions for other mods, and its calls of another mod's (docs/modding/language/compiled-form.md).
 //!
 //! Exported: every `pub fn` at a module's top level whose parameters and result cross (below), as
@@ -12,12 +14,16 @@
 //! What crosses (item 5): a bool, number, vector, colour, matrix, game enum, view of a game object or of the mod's
 //! class's object, and an option of one of these, as the value; `text`, as the caller's text, which the export copies
 //! into its own before the call (each mod's memory is its own); a struct of the library's own, as its size and its
-//! address; an enum of the library's own, as its case number and the address of its case's fields. Every other value
+//! address; an enum of the library's own, as its case number and the address of its case's fields. A struct's size is
+//! the end of its last field and a case's the end of its own (no padding after it), so a library newer than its caller
+//! knows which fields the caller has and gives the rest their declared defaults (M-138). Every other value
 //! made of these, text, bytes, handles, lists, maps, sets, options, tuples, the library's structs and enums and
 //! function values crosses deep: as its size and its address, copied by the side that receives it into its own memory
 //! with `lm_in_<n>` (a function value is shared: its count taken, its drop its maker's; a handle is made again in the
 //! receiver's table from its object, read with the sender's lumart_ref_get). A result crosses as a plain value into
-//! the caller's, or deep: the export copies it with the caller's own `lm_in_<n>`, which the caller passes. Tasks and
+//! the caller's, or deep: the export copies it with the caller's own `lm_in_<n>`, which the caller passes. A result
+//! other than a plain value comes with the size of the caller's value: the export writes no more than that, and a deep
+//! one of another size is refused (M-135). Tasks and
 //! game struct copies do not cross: such a function is not exported, its interface line says so, and a caller's call
 //! of it is S0800 at the call. Defaults a caller fills in are literals (a number, `true`, `false`, `none`, text, an
 //! empty list or map, vectors and colours of literals, the library's enum cases of literals).
@@ -210,7 +216,8 @@ impl Gen<'_> {
                 // A text row made before the game's messages exist stays a row (lumart_text_cross); JSON is copied.
                 Ty::Text => b.push_str("    return lumart_text_cross(d, *s, f, l);\n"),
                 Ty::Json => b.push_str("    return lumart_text_make(d, lumart_text_p(*s), lumart_text_n(*s), f, l);\n"),
-                Ty::Fn(..) => b.push_str("    *d = *s;\n    lm_ret_lumart_fn(d);\n    return 0;\n"),
+                // Shared, its count taken; in a library, held through a proxy its maker's stop revokes (M-136).
+                Ty::Fn(..) => b.push_str("    return lumart_fn_in(d, *s, f, l);\n"),
                 // Bytes (a waited request's data, a library's): a block of this mod's own, the bytes copied.
                 Ty::Bytes => b.push_str(
                     "    const uint64_t n = lumart_list_n(*s);\n    if (n == 0) return 0;\n    if (lumart_list_own(d, &lumart_u8, n, f, l) != 0) return 1;\n    __builtin_memcpy(lumart_bytes_p(*d), lumart_bytes_p(*s), n);\n    (*d)->len = n;\n    return 0;\n",
@@ -321,9 +328,93 @@ impl Gen<'_> {
             Cross::Plain(ct) => format!("{ct} {p}"),
             Cross::Text => format!("lumart_text {p}"),
             Cross::Struct(ct) => format!("uint32_t {p}_n, const {ct}* {p}"),
-            Cross::Enum(..) => format!("uint32_t {p}_case, const void* {p}"),
+            Cross::Enum(..) => format!("uint32_t {p}_case, uint32_t {p}_n, const void* {p}"),
             Cross::Deep(..) => format!("uint32_t {p}_n, const void* {p}"),
         }
+    }
+
+    /// The fields of struct `item`, or of case `case` of enum `item`: (declaration, C member path from the value, key of
+    /// its declared type).
+    fn fields_of(&self, item: ItemRef, case: Option<usize>) -> Vec<(ast::Field, String, String)> {
+        match (&self.item(item).kind, case) {
+            (ItemKind::Struct(st), None) => st.fields.iter().map(|f| (f.clone(), f.name.name.clone(), format!(".{}", f.name.name))).collect(),
+            (ItemKind::Enum(d), Some(k)) => match d.cases.get(k) {
+                Some(c) => c.fields.iter().map(|f| (f.clone(), format!("u.{}.{}", c.name.name, f.name.name), format!("{}.{}", c.name.name, f.name.name))).collect(),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// The end of member `path` of C type `ct`, from the struct's start, or from its case's (`u.<case>`) for a case's
+    /// field: a C expression of type uint32_t.
+    fn end_of(ct: &str, path: &str, case: Option<&str>) -> String {
+        let base = case.map_or_else(String::new, |c| format!(" - __builtin_offsetof({ct}, u.{c})"));
+        format!("(uint32_t)(__builtin_offsetof({ct}, {path}){base} + sizeof(((const {ct}*)0)->{path}))")
+    }
+
+    /// What a caller gives as the size of its struct `item` (C type `ct`), or of its case `case`: the end of the last
+    /// field, so no padding after it reads as a field the library has and the caller does not (M-138).
+    fn fields_end(&self, ct: &str, item: ItemRef, case: Option<usize>) -> String {
+        let case_name = case.and_then(|k| match &self.item(item).kind {
+            ItemKind::Enum(d) => d.cases.get(k).map(|c| c.name.name.clone()),
+            _ => None,
+        });
+        match self.fields_of(item, case).last() {
+            Some((_, path, _)) => Self::end_of(ct, path, case_name.as_deref()),
+            None => "0u".into(),
+        }
+    }
+
+    /// `lm_fill_<n>(v, have)`, written once into the exports: each field of this mod's struct `item` (or of its enum's
+    /// case `case`) that ends past `have`, the size the caller gave, set to its declared default; the caller, built with
+    /// an older version, does not have it (M-138: not zero). None when no such field has a default, or the type is
+    /// another mod's (its defaults are that mod's code).
+    fn fill_fn(&mut self, item: ItemRef, case: Option<usize>) -> Option<String> {
+        let key = format!("{item:?}/{case:?}");
+        if let Some(f) = self.fill_fns.get(&key) {
+            return f.clone();
+        }
+        self.fill_fns.insert(key.clone(), None);
+        if !matches!(item.owner, Owner::Mod) {
+            return None;
+        }
+        let fields = self.fields_of(item, case);
+        if fields.iter().all(|(f, _, _)| f.default.is_none()) {
+            return None;
+        }
+        let t = match &self.item(item).kind {
+            ItemKind::Struct(_) => Ty::Struct(item),
+            _ => Ty::Enum(item),
+        };
+        let ct = self.c_type(&t)?;
+        let case_name = case.and_then(|k| match &self.item(item).kind {
+            ItemKind::Enum(d) => d.cases.get(k).map(|c| c.name.name.clone()),
+            _ => None,
+        });
+        let file = format!("{}.lum", self.sources[item.module].path);
+        let mut fx = Fx::new(&file, item.module);
+        let mut at = None;
+        for (f, path, tkey) in &fields {
+            let Some(d) = &f.default else { continue };
+            at.get_or_insert(d.at);
+            let ft = self.declared_ty(item, tkey);
+            let fc = self.c_type(&ft)?;
+            fx.emit(format!("if (lm_have < {}) {{", Self::end_of(&ct, path, case_name.as_deref())));
+            fx.depth += 1;
+            let v = self.expr(&mut fx, d).ok()?;
+            let from = self.ty(item.module, d);
+            let v = self.coerce(&mut fx, &v, &from, &ft, d.at).ok()?;
+            fx.set(&format!("lm_v->{path}"), &v, &fc);
+            fx.depth -= 1;
+            fx.emit("}".into());
+        }
+        let name = format!("lm_fill_{}", self.fill_fns.len());
+        let head = format!("static int32_t {name}({ct}* lm_v, uint32_t lm_have)");
+        let text = fx.function(&head, at?);
+        self.export_code.push_str(&text);
+        self.fill_fns.insert(key, Some(name.clone()));
+        Some(name)
     }
 
     /// A type's full LumaScript name for a signature's text (item 3): a mod's own type is `<mod id>.<module>.<Name>`.
@@ -426,6 +517,9 @@ impl Gen<'_> {
                 },
             },
         };
+        // A result that is not a plain value (a struct, an enum, an option or tuple of them) has a layout of its own
+        // version: written through a value of this mod's, no more than the caller's size (M-135).
+        let sized = !task && out.is_some() && !matches!(self.cross(result), Some(Cross::Plain(_)));
         let path = self.sources[m].path.clone();
         let (name, text) = self.export_text(&path, fname, params, result);
         let sig = crate::lumi::signature(&text);
@@ -436,16 +530,30 @@ impl Gen<'_> {
             head.push(Self::cross_params(c, &format!("p{i}")));
         }
         if let Some(ct) = &out {
+            if sized {
+                head.push("uint32_t lm_out_n".into());
+            }
             head.push(format!("{ct}* lm_out"));
         }
         if deep_out.is_some() {
+            head.push("uint32_t lm_out_n".into());
             head.push("void* lm_out".into());
             head.push("int32_t (*lm_in)(void*, const void*, const char*, uint32_t, const void*)".into());
         }
         let mut body = String::new();
         let mut call = Vec::new();
         let mut after = String::new();
-        let _ = writeln!(body, "    lumart_as lm_was = lumart_caller;\n    int32_t lm_r = 1;");
+        // Its frame's link (lumart.h, calls in progress): what it changes of lumart_caller and the scratch, put back
+        // on its return, or by lumart_cut when a fault in another mod's code ends the call without one.
+        let _ = writeln!(body, "    lumart_as_link lm_link;\n    int32_t lm_r = 1;");
+        // A library's state is the game thread's (its lists, lumart_caller, the scratch): a call from another thread
+        // (a C mod's own thread) is the caller's script error, S0901, and runs nothing (M-022). A LumaScript caller is
+        // always on it: its hooks are skipped off the game thread.
+        let _ = writeln!(
+            body,
+            "    if (luma_rt_core != 0 && !luma_rt_core->game_thread()) {{\n        const char* lm_a[1] = {{{}}};\n        luma_rt_core->report(lm_caller != 0 ? lm_caller : luma_rt_self, lm_file, lm_line, 901, lm_a, 1);\n        return 2;\n    }}",
+            c_string(&format!("{}.{fname}", self.mod_id))
+        );
         for (i, c) in crossing.iter().enumerate() {
             match c {
                 Cross::Plain(_) => call.push(format!("p{i}")),
@@ -468,23 +576,41 @@ impl Gen<'_> {
                 }
             }
         }
+        if let (true, Some(ct)) = (sized, &out) {
+            let _ = writeln!(body, "    {ct} lm_val;\n    __builtin_memset(&lm_val, 0, sizeof lm_val);");
+        }
         if let Some(ct) = &deep_out {
             let _ = writeln!(body, "    {ct} lm_res;\n    __builtin_memset(&lm_res, 0, sizeof lm_res);");
             if counted(ct) {
                 let _ = writeln!(after, "    lm_rel_{ct}(&lm_res);");
             }
         }
-        let _ = writeln!(body, "    lumart_caller.mod = lm_caller;\n    lumart_caller.file = lm_file;\n    lumart_caller.line = lm_line;");
+        let _ = writeln!(body, "    lumart_as_enter(&lm_link, lm_caller, lm_file, lm_line);");
         let fn_name = format!("{}.{name}", self.mod_id);
+        // A deep result is copied by the caller's own function, which reads this mod's value as its own type: another
+        // version of it is refused before anything runs (M-135).
+        if deep_out.is_some() {
+            let _ = writeln!(
+                body,
+                "    if (lm_out_n != (uint32_t)sizeof lm_res) {{\n        (void)lumart_wrong_call(lm_file, lm_line, {}, \"result\", \"a value of another version of its type\", \"the version this mod was built with\");\n        goto lm_done;\n    }}",
+                c_string(&fn_name)
+            );
+        }
         for (i, c) in crossing.iter().enumerate() {
             match c {
                 Cross::Plain(_) => {}
                 Cross::Text => {
                     let _ = writeln!(body, "    if (lumart_text_cross(&a{i}, p{i}, lm_file, lm_line) != 0) goto lm_done;");
                 }
-                // Fields only ever added at the end (item 5): what the caller has, the rest left zero.
+                // Fields only ever added at the end (item 5): what the caller has (the end of its fields), the rest
+                // their declared defaults (M-138).
                 Cross::Struct(_) => {
                     let _ = writeln!(body, "    __builtin_memcpy(&a{i}, p{i}, p{i}_n < sizeof a{i} ? p{i}_n : sizeof a{i});");
+                    if let Ty::Struct(item) = &params[i] {
+                        if let Some(fill) = self.fill_fn(*item, None) {
+                            let _ = writeln!(body, "    if ({fill}(&a{i}, p{i}_n) != 0) goto lm_done;");
+                        }
+                    }
                 }
                 // The caller's value copied into this mod's memory; a type of another layout (another version of a
                 // struct) is refused.
@@ -509,11 +635,19 @@ impl Gen<'_> {
                         c_string(&pname),
                         c_string(&format!("a case of {ename}"))
                     );
-                    for (k, case) in decl.cases.iter().enumerate() {
-                        if !case.fields.is_empty() {
-                            let cn = &case.name.name;
-                            let _ = writeln!(body, "    if (p{i}_case == {k}u) __builtin_memcpy(&a{i}.u.{cn}, p{i}, sizeof a{i}.u.{cn});");
+                    // The case's fields as far as the caller's case has them (M-135: never past its value), the rest
+                    // their declared defaults (M-138).
+                    let cases: Vec<(usize, String, bool)> = decl.cases.iter().enumerate().map(|(k, c)| (k, c.name.name.clone(), !c.fields.is_empty())).collect();
+                    let e = *e;
+                    for (k, cn, has_fields) in cases {
+                        if !has_fields {
+                            continue;
                         }
+                        let _ = writeln!(body, "    if (p{i}_case == {k}u) {{\n        __builtin_memcpy(&a{i}.u.{cn}, p{i}, p{i}_n < sizeof a{i}.u.{cn} ? p{i}_n : sizeof a{i}.u.{cn});");
+                        if let Some(fill) = self.fill_fn(e, Some(k)) {
+                            let _ = writeln!(body, "        if ({fill}(&a{i}, p{i}_n) != 0) goto lm_done;");
+                        }
+                        body.push_str("    }\n");
                     }
                 }
             }
@@ -521,6 +655,8 @@ impl Gen<'_> {
         if task {
             body.push_str("    lumart_task lm_t = {0, 0};\n");
             call.push("&lm_t".into());
+        } else if sized {
+            call.push("&lm_val".into());
         } else if out.is_some() {
             call.push("lm_out".into());
         }
@@ -534,13 +670,17 @@ impl Gen<'_> {
             let watch = if *result == Ty::Pending(Box::new(Ty::Unit)) { "        lumart_task_watch(lm_t);\n" } else { "" };
             let _ = writeln!(body, "    if (lm_r == 0) {{\n{watch}        lm_out->t = lm_t;\n        lm_out->ops = &lumart_pending_own;\n    }}");
         }
+        // A sized result: no more than the caller's value holds.
+        if sized {
+            body.push_str("    if (lm_r == 0) __builtin_memcpy(lm_out, &lm_val, lm_out_n < sizeof lm_val ? lm_out_n : sizeof lm_val);\n");
+        }
         // A deep result: copied into the caller's memory by the caller's own copy function.
         if deep_out.is_some() {
             body.push_str("    if (lm_r == 0) lm_r = lm_in(lm_out, &lm_res, lm_file, lm_line, (const void*)lumart_ref_get);\n");
         }
         body.push_str("    goto lm_done;\nlm_done:\n");
         body.push_str(&after);
-        body.push_str("    lumart_caller = lm_was;\n    return lm_r != 0 ? 2 : 0;\n");
+        body.push_str("    lumart_as_leave(&lm_link);\n    return lm_r != 0 ? 2 : 0;\n");
         let head = format!("int32_t {wrapper}({})", head.join(", "));
         let _ = write!(self.export_code, "{head} {{\n{body}}}\n\n");
         self.protos.push(format!("{head};"));
@@ -607,7 +747,7 @@ impl Gen<'_> {
                 };
                 Ok(format!("(({ct})({n}))"))
             }
-            _ => self.not_yet(fx, e, "a call leaving out a parameter of another mod whose default is not a literal"),
+            _ => self.not_yet(fx, e, ny!("ModDefaultNotLiteral")),
         }
     }
 
@@ -620,13 +760,14 @@ impl Gen<'_> {
         let fields = decl.cases[tag].fields.clone();
         let mut given: Vec<Option<Expr>> = vec![None; fields.len()];
         let mut next = 0;
+        let mut by_name: Option<std::collections::HashMap<&str, usize>> = None;
         for a in args {
             let k = match &a.name {
                 None => {
                     next += 1;
                     next - 1
                 }
-                Some(n) => fields.iter().position(|f| f.name.name == n.name).ok_or_else(lost)?,
+                Some(n) => *by_name.get_or_insert_with(|| super::expr::field_places(&fields)).get(n.name.as_str()).ok_or_else(lost)?,
             };
             *given.get_mut(k).ok_or_else(lost)? = Some(a.value.clone());
         }
@@ -636,7 +777,7 @@ impl Gen<'_> {
         }
         fx.emit(format!("{r}.tag = {tag}u;"));
         for (f, g) in fields.iter().zip(given) {
-            let Some(x) = g.or_else(|| f.default.clone()) else { return self.not_yet(fx, e, "a value missing its field") };
+            let Some(x) = g.or_else(|| f.default.clone()) else { return self.not_yet(fx, e, ny!("ValueMissingField")) };
             let ft = self.declared_ty(item, &format!("{case}.{}", f.name.name));
             let v = self.library_default(fx, e, &x, &ft)?;
             let fc = self.field_c(item, &format!("{case}.{}", f.name.name))?;
@@ -650,7 +791,7 @@ impl Gen<'_> {
     /// `key` and `recv`: a library struct's function (`.<fn>`) and the value it is called on (its `self`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call_library(&mut self, fx: &mut Fx, e: &Expr, item: ItemRef, key: &str, recv: Option<&Expr>, f: &ast::FnDecl, args: &[ast::Arg], task: bool) -> Ex {
-        let Some((ptys, result)) = self.fn_types(item, key, f) else { return self.not_yet(fx, e, "a call of another mod's function with a `var` parameter") };
+        let Some((ptys, result)) = self.fn_types(item, key, f) else { return self.not_yet(fx, e, ny!("ModCallVar")) };
         let result = if task { Ty::Pending(Box::new(result)) } else { result };
         let fname = self.cross_name(item, key, f);
         self.call_library_as(fx, e, item, &fname, &ptys, &result, &f.params, recv, args)
@@ -675,11 +816,12 @@ impl Gen<'_> {
             match self.cross(t) {
                 Some(c) => crossing.push(c),
                 None => {
-                    let what = format!("a call of another mod's function with a parameter of type {}", self.ty_text(t));
-                    return self.not_yet(fx, e, &what);
+                    let what = ny!("ModCallParam", "type" => self.ty_text(t));
+                    return self.not_yet(fx, e, what);
                 }
             }
         }
+        let sized = !matches!(result, Ty::Pending(_) | Ty::Unit) && !matches!(self.cross(result), Some(Cross::Plain(_)));
         let mut deep_r = None;
         let rct = match result {
             Ty::Unit => None,
@@ -691,8 +833,8 @@ impl Gen<'_> {
                         None
                     }
                     None => {
-                        let what = format!("a call of another mod's function giving {}", self.ty_text(t));
-                        return self.not_yet(fx, e, &what);
+                        let what = ny!("ModCallGiving", "type" => self.ty_text(t));
+                        return self.not_yet(fx, e, what);
                     }
                 },
             },
@@ -712,13 +854,14 @@ impl Gen<'_> {
             given[0] = Some(recv.ok_or_else(lost)?);
             next = 1;
         }
+        let mut by_name: Option<std::collections::HashMap<&str, usize>> = None;
         for a in args {
             let k = match &a.name {
                 None => {
                     next += 1;
                     next - 1
                 }
-                Some(nm) => params.iter().position(|p| p.name.as_ref().is_some_and(|pn| pn.name == nm.name)).ok_or_else(lost)?,
+                Some(nm) => *by_name.get_or_insert_with(|| super::expr::param_places(params.iter().copied())).get(nm.name.as_str()).ok_or_else(lost)?,
             };
             *given.get_mut(k).ok_or_else(lost)? = Some(&a.value);
         }
@@ -743,7 +886,7 @@ impl Gen<'_> {
                 }
                 None => match &p.default {
                     Some(d) => self.library_default(fx, e, d, &pt)?,
-                    None => return self.not_yet(fx, e, "a call missing an argument"),
+                    None => return self.not_yet(fx, e, ny!("CallMissingArg")),
                 },
             };
             let t = fx.temp(&ct, &v);
@@ -762,7 +905,11 @@ impl Gen<'_> {
                 Cross::Struct(c) => {
                     types.push("uint32_t".into());
                     types.push(format!("const {c}*"));
-                    list.push(format!("(uint32_t)sizeof {t}"));
+                    let end = match &pt {
+                        Ty::Struct(item) => self.fields_end(c, *item, None),
+                        _ => format!("(uint32_t)sizeof {t}"),
+                    };
+                    list.push(end);
                     list.push(format!("&{t}"));
                 }
                 Cross::Deep(..) => {
@@ -774,9 +921,21 @@ impl Gen<'_> {
                 Cross::Enum(_, en) => {
                     let ItemKind::Enum(decl) = &self.item(*en).kind else { return Err(lost()) };
                     let has_fields = decl.cases.iter().any(|c| !c.fields.is_empty());
+                    let n = decl.cases.len();
+                    let en = *en;
+                    // The end of the case it holds: the library reads no more of it (M-135).
+                    let mut size = "0u".to_string();
+                    for k in (0..n).rev() {
+                        let end = self.fields_end(&ct, en, Some(k));
+                        if end != "0u" {
+                            size = format!("({t}.tag == {k}u ? {end} : {size})");
+                        }
+                    }
+                    types.push("uint32_t".into());
                     types.push("uint32_t".into());
                     types.push("const void*".into());
                     list.push(format!("{t}.tag"));
+                    list.push(size);
                     list.push(if has_fields { format!("(const void*)&{t}.u") } else { "(const void*)0".into() });
                 }
             }
@@ -784,6 +943,10 @@ impl Gen<'_> {
         let r = match (&rct, &deep_r) {
             (Some(ct), _) => {
                 let r = fx.fresh(ct);
+                if sized {
+                    types.push("uint32_t".into());
+                    list.push(format!("(uint32_t)sizeof {r}"));
+                }
                 types.push(format!("{ct}*"));
                 list.push(format!("&{r}"));
                 Some(r)
@@ -791,6 +954,8 @@ impl Gen<'_> {
             // Copied into this mod's memory by this mod's own copy function, which the export calls.
             (None, Some((ct, inf))) => {
                 let r = fx.fresh(ct);
+                types.push("uint32_t".into());
+                list.push(format!("(uint32_t)sizeof {r}"));
                 types.push("void*".into());
                 types.push("int32_t (*)(void*, const void*, const char*, uint32_t, const void*)".into());
                 list.push(format!("(void*)&{r}"));

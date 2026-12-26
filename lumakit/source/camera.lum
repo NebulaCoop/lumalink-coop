@@ -1,22 +1,41 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
+
 // kit.camera: the main camera taken for a time, camera rigs for views (follow, eye, side, above), mirror, field of
 // view, shake. A rig is a svc.draw.view Camera, so the same rig drives the main camera (take) or a mod's draw.view
 // (view.rig).
-// The main camera: after CameraDirector::calcPose each frame, the newest live control's eye replaces the game's pose
-// (its place, the point it looks at, its up), through walls, and the game's interpolation is cut while it holds; the
-// field of view replaces the camera man's while createViewMtx reads it. When the last control ends, the game's own camera
-// is back at once (its own pose was computed all along). The newest control holds; ending it gives the one before.
-// Every control, the mirror, the field of view and a shake are recorded under caller(); `on mods.stopped` takes a
-// stopped mod's away.
-// The main camera is also held through draw.view's main_eye (the same eye each frame, and at once on take, aim and
-// end), so it holds while the world is held (kit.cutscene's aim each frame of a hold).
+// The main camera: the newest live control's camera through draw.view, never the game camera's own pose (the game's
+// camera keeps working out its own from its own, so it is back at once when the last control ends). A rig on an actor
+// goes to main_rig (LumaCore places it on each frame's poses, so it never lags the actor); a fixed rig, a free camera,
+// a shake or a field of view over the game's camera go to main_eye. Either holds while the world is held (kit.cutscene's
+// aim each frame of a hold). The newest control holds; ending it gives the one before.
+// A rig on the game's player is on the player as he is each frame: after a death, an arrival or a scene change the game
+// makes his actor again, and the rig goes on with the new one. A rig on the player's joint (eye) hides the player's body
+// (his shadow stays) through player.set_drawn for as long as it is on top: whenever the game shows him whole again (a
+// new actor, or his actor set up again at an arrival), he is hidden again before the next frame is drawn; the rig's
+// near_z is the near plane while it holds.
+// Every control, the mirror, the field of view and a shake are recorded under caller() (kit.owned): the newest
+// request holds, and when it ends (its mod gives it back or stops) the earlier one holds again. `on mods.stopped`
+// takes a stopped mod's away.
 // Mirror: the stick's x flipped (MR::getPlayerStickX), and the 3-D picture flipped by LumaKit's post program kit_mirror
 // at draw.post's WORLD stage (the HUD stays readable).
-// `mirror`'s parameter is `enabled` (`on` is a keyword). The handle's functions are also module functions (`end`,
-// `alive`). The free camera turns with the stick, not the pointer:
-// scripts cannot read the game's pointer position (MR::getPointerPos).
+// `mirror`'s and `look`'s parameter is `enabled` (`on` is a keyword). The handle's functions are also module functions (`end`,
+// `alive`).
+// The free camera turns with the stick and with the player's look (input.look_mode while it is on top: the mouse held by
+// the window, the pointer stick, a gyro, a finger), so it can be flown with a mouse.
+// look(c) turns a rig's view the same way: the eye stays where the rig puts it and the player turns the view about the
+// actor's up (gravity's, on a planet's underside too), starting along the rig's own look. The game moves the player by
+// the stick along the main camera's view, so an eye rig with look() is a first person that can be played.
+// Cuts: the main camera's view jumps when another control comes on top or the game's pose shows again under a shake or
+// a field of view; the kit says so through draw.view's main_cut, so nothing blends across the jump (the picture between
+// two frames, the player's animation). Taking the main camera and giving it back are cuts already; a turn of the look
+// never is one. cut() says one for a mod's own jump (a cutscene's new shot).
 
 use svc.draw.view
 use svc.draw.post
+use svc.player
+use svc.input
+use ./owned
 
 pub struct Control {
     n: u64
@@ -33,33 +52,50 @@ var control_owners: list<u64> = []
 var control_rigs: list<view.Camera?> = []
 var control_speeds: list<f32> = []
 // Each rig's actor kept as a handle (a view is never kept past its frame): the rig is made again with it each frame,
-// and an empty handle (the actor gone) keeps the last eye.
+// and an empty handle (the actor gone) keeps the last eye. A rig on the game's player is on whichever actor is the
+// player now (control_on_player), so a new scene's player takes it over.
 var control_actors: list<ref<LiveActor>?> = []
+var control_on_player: list<bool> = []
+// Whether the player turns the control's view (look).
+var control_looks: list<bool> = []
 var next_control: u64 = 1
 // The last eye the main camera was given (a rig whose actor died keeps it); whether draw.view's main_eye holds one.
 var last_eye: view.Eye? = none
 var main_held: bool = false
+// The control whose camera the main camera shows (0: the game's pose under a shake or a field of view, or none).
+var shown_control: u64 = 0
 // The free camera: where it is and where it looks (yaw and pitch, degrees), set from the game's camera when it starts.
 var free_eye: vec3 = vec3(0.0, 0.0, 0.0)
 var free_yaw: f32 = 0.0
 var free_pitch: f32 = 0.0
 var free_started: bool = false
-// The near plane the game had before a first-person control took it (below 0: not taken), the player hidden by one.
-var near_before: f32 = -1.0
-var player_hidden: bool = false
-// The field of view (degrees; below 0: the game's) and who set it; the camera man's own while createViewMtx reads ours.
+// Whether the kit holds the player's look (input.look_mode) now: a free camera or a looking control on top.
+var free_looking: bool = false
+// The looking control's view (world axes, unit) and the control it is for; none until its first frame.
+var look_dir: vec3? = none
+var look_control: u64 = 0
+// The player actor whose body a first-person control hid (his shadow stays). The game makes a new actor for a new
+// scene, or sets his actor up again, drawn whole: keep_hidden() hides him again.
+var hidden_player: ref<MarioActor>? = none
+// The field of view of each mod that set one (degrees), by its claim; the newest holds. fov_degrees is the one that
+// holds (below 0: the game's or the rig's).
+var fov_claims = owned.OwnedStack {}
+var fov_values: map<u64, f32> = {}
 var fov_degrees: f32 = -1.0
-var fov_owner: u64 = 0
-var fov_kept: f32 = -1.0
-// Mirror: on, and who turned it on; LumaKit's post program for the picture while it is on.
+// Mirror: a claim for each mod that turned it on; on while any stands. LumaKit's post program for the picture while
+// it is on.
+var mirror_claims = owned.OwnedStack {}
 var mirrored: bool = false
-var mirror_owner: u64 = 0
 var mirror_program: post.Program? = none
-// A shake: its strength (game units), frames left, frames in all, who started it; the camera's frames for its wave.
-var shake_strength: f32 = 0.0
-var shake_left: u32 = 0
-var shake_frames: u32 = 0
-var shake_owner: u64 = 0
+// The shakes standing, by claim (one a mod): strength (game units), frames left, frames in all. The newest shows; all
+// fade together, and one that ends gives the one before. The camera's frames for its wave.
+struct Shake {
+    strength: f32
+    left: u32
+    frames: u32
+}
+var shake_claims = owned.OwnedStack {}
+var shakes: map<u64, Shake> = {}
 var frame: u64 = 0
 
 fn index_of(n: u64) -> int? {
@@ -76,11 +112,21 @@ fn unit(v: vec3) -> vec3 {
     return normal(v)
 }
 
-fn player() -> LiveActor? {
+fn the_player() -> LiveActor? {
     if let p = MarioAccess::getPlayerActor() {
         return p
     }
     return none
+}
+
+// The player's body shown again, when a first-person control hid it.
+fn show_player() {
+    if let h = hidden_player {
+        if let m = h.get() {
+            player.set_drawn(m, player.DRAWN_ALL)
+        }
+    }
+    hidden_player = none
 }
 
 // A rig of every field (a service struct has no defaults): what a kind does not read is zero.
@@ -96,50 +142,69 @@ fn rig_on(r: view.Camera, a: LiveActor) -> view.Camera {
                          joint: r.joint, near_z: r.near_z }
 }
 
-// A rig on the player's joint: the player hidden and the near plane set while it holds.
-fn first_person(i: int) -> bool {
-    guard let r = control_rigs[i] else { return false }
-    if r.rig != view.Rig.Joint {
-        return false
+// The actor of control i's rig this frame: the game's player as he is now for a rig on the player; none when the actor
+// is gone (or there is no player, during a load).
+fn actor_of(i: int) -> LiveActor? {
+    if control_on_player[i] {
+        return the_player()
     }
-    guard let h = control_actors[i] else { return false }
-    guard let a = h.get() else { return false }
-    guard let p = player() else { return false }
-    return same(a, p)
+    guard let h = control_actors[i] else { return none }
+    return h.get()
 }
 
-// The control on top changed: the player shown or hidden and the near plane set or given back to match it, and the main
-// camera at its rig's eye (or the game's again with none).
-fn settle() {
-    var wants_first = false
-    var near: f32 = 0.0
-    if controls.len() > 0 {
-        let top = controls.len() - 1
-        if first_person(top) {
-            wants_first = true
-            if let r = control_rigs[top] {
-                near = r.near_z
+// A rig on the player's joint: the player's body hidden while it holds.
+fn first_person(i: int) -> bool {
+    guard let r = control_rigs[i] else { return false }
+    return r.rig == view.Rig.Joint and control_on_player[i]
+}
+
+// While a first-person control is on top: the player actor of now hidden whenever his body is drawn. The game draws a
+// new actor whole (a death, a scene change) and sets his actor up again drawn whole (an arrival); either is hidden
+// again here, each frame before the picture is drawn.
+fn keep_hidden() {
+    if controls.len() == 0 or not first_person(controls.len() - 1) {
+        return
+    }
+    guard let m = MarioAccess::getPlayerActor() else { return }
+    if let h = hidden_player {
+        if let was = h.get() {
+            if same(was, m) and (m.mModHidden & 1) != 0 {
+                return
             }
         }
     }
+    player.set_drawn(m, player.DRAWN_SHADOW)
+    hidden_player = ref(m)
+}
+
+// The control on top changed: the player's body hidden or shown to match it, and the main camera on it at once (or the
+// game's again with none).
+fn settle() {
+    var wants_first = false
+    if controls.len() > 0 {
+        wants_first = first_person(controls.len() - 1)
+    }
     if wants_first {
-        if near_before < 0.0 {
-            near_before = MR::getNearZ()
-        }
-        MR::setNearZ(near)
-        if not player_hidden {
-            MR::hidePlayer()
-            player_hidden = true
-        }
+        keep_hidden()
     } else {
-        if near_before >= 0.0 {
-            MR::setNearZ(near_before)
-            near_before = -1.0
+        show_player()
+    }
+    var free_on_top = false
+    if controls.len() > 0 {
+        let top = controls.len() - 1
+        if let r = control_rigs[top] {
+            free_on_top = control_looks[top] and r.rig != view.Rig.Fixed
+        } else {
+            free_on_top = true
         }
-        if player_hidden {
-            MR::showPlayer()
-            player_hidden = false
-        }
+    }
+    if free_on_top and not free_looking {
+        input.look_mode(input.Pad.Main, 1, 1.0)
+        free_looking = true
+    }
+    if free_looking and not free_on_top {
+        input.look_mode(input.Pad.Main, 0, 1.0)
+        free_looking = false
     }
     if controls.len() == 0 {
         last_eye = none
@@ -147,14 +212,64 @@ fn settle() {
         if main_held {
             view.main_eye(none)
             main_held = false
+            shown_control = 0
         }
-    } else if control_rigs[controls.len() - 1] != none {
-        // The rig on top now, at once (the world may be held; a free camera starts at the next pose).
-        if let e = given_eye() {
-            last_eye = e
-            show(e)
+    } else if control_rigs[controls.len() - 1] != none and holds("stage") {
+        // The rig on top now, at once (the world may be held; a free camera starts at the next pose). With no stage
+        // there is no camera to place: the next stage's first pose places it.
+        place(vec3(0.0, 0.0, 0.0))
+    }
+}
+
+// The top control's camera as the main camera this frame, moved by `shaking`: an actor's rig through main_rig (on this
+// frame's poses) while still, else its eye through main_eye. The rig's last eye is kept (its actor may die).
+fn place(shaking: vec3) {
+    let top = controls.len() - 1
+    if let r = control_rigs[top] {
+        if r.rig != view.Rig.Fixed and length(shaking) == 0.0 {
+            if let a = actor_of(top) {
+                let rig = with_fov(rig_on(r, a))
+                if let e = view.eye_of(rig) {
+                    last_eye = e
+                    if control_looks[top] {
+                        let turned = turn_look(controls[top], a, e)
+                        last_eye = view.Eye { eye: e.eye, at: e.eye + turned * 100.0, up: up_of(a, e), fov_y: e.fov_y }
+                        shown(controls[top])
+                        view.main_rig(rig, view.Look { look: turned, up: up_of(a, e), ahead: 0.0 })
+                        main_held = true
+                        return
+                    }
+                }
+                shown(controls[top])
+                view.main_rig(rig, none)
+                main_held = true
+                return
+            }
         }
     }
+    if let e = given_eye() {
+        last_eye = e
+        shown(controls[top])
+        show(view.Eye { eye: e.eye + shaking, at: e.at + shaking, up: e.up, fov_y: e.fov_y })
+    }
+}
+
+// The main camera about to show control `n`'s camera (0: the game's pose): a cut when the kit holds it on another
+// (taking it is a cut already, said by draw.view itself).
+fn shown(n: u64) {
+    if main_held and shown_control != n {
+        view.main_cut()
+    }
+    shown_control = n
+}
+
+// The rig with fov()'s field of view, when one is set.
+fn with_fov(r: view.Camera) -> view.Camera {
+    if fov_degrees < 0.0 {
+        return r
+    }
+    return view.Camera { rig: r.rig, eye: r.eye, at: r.at, up: r.up, fov_y: fov_degrees, actor: r.actor,
+                         offset: r.offset, joint: r.joint, near_z: r.near_z }
 }
 
 // The main camera at `e` through draw.view (fov() over the eye's own), so it holds while the world is held.
@@ -167,13 +282,60 @@ fn show(e: view.Eye) {
     main_held = true
 }
 
+// The actor's up: against its gravity, else the rig's own up.
+fn up_of(a: LiveActor, e: view.Eye) -> vec3 {
+    let g = a.mGravity
+    if length(g) > 0.5 {
+        return normal(g * -1.0)
+    }
+    return normal(e.up)
+}
+
+// The looking control's view this frame: kept level with the actor's up as gravity turns, turned by the player's look
+// (right turns right, up looks up), its height held within 85 degrees of level. It starts along the rig's look.
+fn turn_look(n: u64, a: LiveActor, e: view.Eye) -> vec3 {
+    let up = up_of(a, e)
+    var dir = normal(e.at - e.eye)
+    if look_control == n {
+        if let d = look_dir {
+            dir = d
+        }
+    }
+    // Level and height against the up of now.
+    var level = dir - up * dot(dir, up)
+    if length(level) < 0.001 {
+        level = normal(e.at - e.eye) - up * dot(normal(e.at - e.eye), up)
+    }
+    if length(level) < 0.001 {
+        level = cross(up, vec3(1.0, 0.0, 0.0))
+    }
+    level = normal(level)
+    var height = atan2(dot(dir, up), length(dir - up * dot(dir, up)))
+    let turn = input.look(input.Pad.Main)
+    if turn.on != 0 {
+        // About the up: a positive angle turns toward the up's left (up x level), so right is the negative.
+        let side = cross(up, level)
+        let a_turn = -turn.yaw
+        level = normal(level * cos(a_turn) + side * sin(a_turn))
+        height = clamp(height + turn.pitch, -85.0 * to_radians, 85.0 * to_radians)
+    }
+    dir = normal(level * cos(height) + up * sin(height))
+    look_dir = dir
+    look_control = n
+    return dir
+}
+
 fn add_control(rig: view.Camera?, speed: f32) -> Control {
     let n = next_control
     next_control += 1
     var held: ref<LiveActor>? = none
+    var on_player = false
     if let r = rig {
         if r.rig != view.Rig.Fixed {
             held = ref(r.actor)
+            if let p = the_player() {
+                on_player = same(r.actor, p)
+            }
         }
     }
     controls.push(n)
@@ -181,6 +343,8 @@ fn add_control(rig: view.Camera?, speed: f32) -> Control {
     control_rigs.push(rig)
     control_speeds.push(speed)
     control_actors.push(held)
+    control_on_player.push(on_player)
+    control_looks.push(false)
     if rig == none {
         free_started = false
     }
@@ -194,6 +358,8 @@ fn remove_at(i: int) {
     control_rigs.remove(i)
     control_speeds.remove(i)
     control_actors.remove(i)
+    control_on_player.remove(i)
+    control_looks.remove(i)
 }
 
 // The main camera follows the rig until end(); the newest control holds.
@@ -211,7 +377,7 @@ pub fn free(speed: f32 = 40.0) -> Control {
 // the control holds, the world held or not (settle).
 pub fn aim(c: Control, e: view.Eye) {
     guard let i = index_of(c.n) else { return }
-    var filler = player()
+    var filler = the_player()
     if let r = control_rigs[i] {
         filler = r.actor
     }
@@ -219,6 +385,7 @@ pub fn aim(c: Control, e: view.Eye) {
     control_rigs[i] = view.Camera { rig: view.Rig.Fixed, eye: e.eye, at: e.at, up: e.up, fov_y: e.fov_y, actor: a,
                                     offset: vec3(0.0, 0.0, 0.0), joint: "", near_z: 0.0 }
     control_actors[i] = none
+    control_on_player[i] = false
     settle()
 }
 
@@ -226,6 +393,27 @@ pub fn end(c: Control) {
     if let i = index_of(c.n) {
         remove_at(i)
         settle()
+    }
+}
+
+// The player turns the control's view (`enabled`), or the rig's own look again (false): with the mouse held by the window, the
+// pointer stick, a gyro or a finger (input.look_mode while the control is on top). A free camera turns with the look
+// already; a fixed rig (aim) is not turned.
+pub fn look(c: Control, enabled: bool = true) {
+    guard let i = index_of(c.n) else { return }
+    control_looks[i] = enabled
+    if look_control == c.n {
+        look_dir = none
+    }
+    settle()
+}
+
+// The main camera's next view is a cut: nothing blends into it, neither the picture between two frames nor the
+// player's animation (a cutscene's new shot). Taking the main camera, ending a control and another control on top are
+// cuts already; a turn of the look never is one. Nothing while no control or shake holds the main camera.
+pub fn cut() {
+    if main_held {
+        view.main_cut()
     }
 }
 
@@ -238,20 +426,22 @@ pub fn follow(target: LiveActor, distance: f32, height: f32 = 300.0) -> view.Cam
     return rig_of(view.Rig.Follow, 45.0, target, vec3(0.0, height, -distance), "", 0.0)
 }
 
-// First person: the eye at the actor's joint, looking along its front, the near plane `near` (the player's own model
-// hidden while the main camera holds it).
+// First person: the eye at the actor's joint, looking along its front, the near plane `near`. On the game's player, his
+// body is hidden (his shadow stays) while this rig is the main camera's, and the rig stays on the player through a death,
+// an arrival or a scene change, with the new actor's body hidden too.
 pub fn eye(of: LiveActor, joint: text = "Head", near: f32 = 5.0) -> view.Camera {
     return rig_of(view.Rig.Joint, 60.0, of, vec3(0.0, 0.0, 0.0), joint, near)
 }
 
-// A side camera for 2D sections: `distance` from the player along `normal` (world axes), looking at the player. Called
-// while a scene has a player (a rig's actor cannot be empty: a service struct's field cannot be none).
-pub fn side(normal: vec3, distance: f32) -> view.Camera {
+// A side camera for 2D sections: `distance` from the player along `normal` (world axes), looking at the player. none
+// while there is no player (the boot, the title, a load): a rig's actor cannot be empty.
+pub fn side(normal: vec3, distance: f32) -> view.Camera? {
     var n = normal
     if length(n) < 0.001 {
         n = vec3(0.0, 0.0, 1.0)
     }
-    return rig_of(view.Rig.World, 45.0, player()!, unit(n) * distance, "", 0.0)
+    guard let p = the_player() else { return none }
+    return rig_of(view.Rig.World, 45.0, p, unit(n) * distance, "", 0.0)
 }
 
 // Two rigs `eye_distance` apart across the rig's look (left, right), for a pair of views (VR). A fixed rig moves its eye
@@ -280,11 +470,24 @@ pub fn stereo(rig: view.Camera, eye_distance: f32) -> (view.Camera, view.Camera)
     return (left, right)
 }
 
-// The picture and the stick's x flipped, or not.
+// The picture and the stick's x flipped (`enabled`), or this mod's mirror given back (false): the picture stays
+// flipped while another mod's mirror stands.
 pub fn mirror(enabled: bool) {
-    mirrored = enabled
-    mirror_owner = caller()
-    set_mirror_picture(enabled)
+    if enabled {
+        mirror_claims.set(caller())
+    } else {
+        mirror_claims.end_owner(caller())
+    }
+    settle_mirror()
+}
+
+// The picture flipped while any mod's mirror stands.
+fn settle_mirror() {
+    let flipped = mirror_claims.len() > 0
+    if flipped != mirrored {
+        mirrored = flipped
+        set_mirror_picture(flipped)
+    }
 }
 
 // LumaKit's program in its WORLD slot while the mirror is on; freed (the slot empty) when it goes off.
@@ -302,22 +505,51 @@ fn set_mirror_picture(enabled: bool) {
     }
 }
 
-// The main camera's vertical field of view in degrees (1 to 179); none: the game's own (or a control's rig's).
+// The main camera's vertical field of view in degrees (1 to 179); none: this mod's given back, so the field of view of
+// the mod that set one before holds again, else the game's own (or a control's rig's).
 pub fn fov(degrees: f32?) {
     if let d = degrees {
-        fov_degrees = clamp(d, 1.5, 178.5)
-        fov_owner = caller()
+        let id = fov_claims.set(caller())
+        fov_values[id] = clamp(d, 1.5, 178.5)
     } else {
-        fov_degrees = -1.0
+        for id in fov_claims.end_owner(caller()) {
+            fov_values.remove(id)
+        }
     }
+    settle_fov()
 }
 
-// The main camera shaken `strength` game units, fading out over `frames`.
+// fov_degrees from the newest claim.
+fn settle_fov() {
+    fov_degrees = fov_values.get(fov_claims.top()) ?? -1.0
+}
+
+// The main camera shaken `strength` game units, fading out over `frames` (0: this mod's shake ended). A mod's newer
+// shake replaces its own; another mod's newer shake shows over it, and when that one ends this one shows again for
+// what is left of it.
 pub fn shake(strength: f32, frames: u32) {
-    shake_strength = strength
-    shake_left = frames
-    shake_frames = frames
-    shake_owner = caller()
+    if frames == 0 {
+        for id in shake_claims.end_owner(caller()) {
+            shakes.remove(id)
+        }
+        return
+    }
+    let id = shake_claims.set(caller())
+    shakes[id] = Shake { strength: strength, left: frames, frames: frames }
+}
+
+// Every shake one frame on; one that faded out ends.
+fn shakes_step() {
+    for id in shake_claims.all() {
+        if let s = shakes.get(id) {
+            if s.left <= 1 {
+                shake_claims.end(id)
+                shakes.remove(id)
+            } else {
+                shakes[id] = Shake { strength: s.strength, left: s.left - 1, frames: s.frames }
+            }
+        }
+    }
 }
 
 // Where the main camera is this frame.
@@ -333,6 +565,10 @@ pub fn now() -> view.Eye {
 
 // The free camera's eye this frame, moved by the stick.
 fn free_step(speed: f32) -> view.Eye {
+    if not free_looking {
+        input.look_mode(input.Pad.Main, 1, 1.0)
+        free_looking = true
+    }
     if not free_started {
         let e = MR::getCamPos()
         let look = MR::getCameraWatchPos() - e
@@ -344,7 +580,13 @@ fn free_step(speed: f32) -> view.Eye {
     let across = MR::getMoveStickX(0)
     let ahead = MR::getMoveStickY(0)
     if abs(across) > 0.1 {
-        free_yaw -= across * 2.5  // degrees a frame at a full stick
+        free_yaw -= across * 2.5  // degrees a game frame at a full stick
+    }
+    // The player's look: right turns right, up looks up (radians this frame).
+    let turn = input.look(input.Pad.Main)
+    if turn.on != 0 {
+        free_yaw -= turn.yaw * to_degrees
+        free_pitch = clamp(free_pitch + turn.pitch * to_degrees, -85.0, 85.0)
     }
     let yaw = free_yaw * to_radians
     let pitch = free_pitch * to_radians
@@ -361,13 +603,14 @@ fn free_step(speed: f32) -> view.Eye {
     return view.Eye { eye: free_eye, at: free_eye + front * 100.0, up: vec3(0.0, 1.0, 0.0), fov_y: 45.0 }
 }
 
-// The shake's offset this frame (a fading wave on three axes), zero with none.
+// The newest shake's offset this frame (a fading wave on three axes), zero with none.
 fn shake_now() -> vec3 {
-    if shake_left == 0 or shake_frames == 0 {
+    guard let sh = shakes.get(shake_claims.top()) else { return vec3(0.0, 0.0, 0.0) }
+    if sh.left == 0 or sh.frames == 0 {
         return vec3(0.0, 0.0, 0.0)
     }
     let t = frame as f32
-    let s = shake_strength * (shake_left as f32 / shake_frames as f32)
+    let s = sh.strength * (sh.left as f32 / sh.frames as f32)
     return vec3(sin(t * 1.7) * s, cos(t * 2.3) * s, sin(t * 3.1) * s)
 }
 
@@ -381,62 +624,47 @@ fn given_eye() -> view.Eye? {
     if r.rig == view.Rig.Fixed {
         return view.eye_of(r) ?? last_eye
     }
-    guard let h = control_actors[top] else { return last_eye }
-    guard let a = h.get() else { return last_eye }
-    return view.eye_of(rig_on(r, a)) ?? last_eye
+    guard let a = actor_of(top) else { return last_eye }
+    guard let e = view.eye_of(rig_on(r, a)) else { return last_eye }
+    if control_looks[top] and look_control == controls[top] {
+        if let d = look_dir {
+            return view.Eye { eye: e.eye, at: e.eye + d * 100.0, up: up_of(a, e), fov_y: e.fov_y }
+        }
+    }
+    return e
 }
 
-// After the game worked out its own pose (once a frame): the top control's in its place, and the shake on whichever
-// holds.
+// After the game worked out its own pose (once a frame): the top control's camera as the main camera, the shake on
+// whichever shows. The game's pose is only read (with no control, a shake or a field of view goes on it), never written,
+// so the game's camera works on from its own.
 hook after CameraDirector::calcPose() {
     frame += 1
     let shaking = shake_now()
-    if shake_left > 0 {
-        shake_left -= 1
+    shakes_step()
+    // While a stage is made or taken down the director poses with no stage around it: nothing is placed.
+    if not holds("stage") {
+        return
     }
-    let given = given_eye()
+    if controls.len() > 0 {
+        keep_hidden()
+        place(shaking)
+        return
+    }
+    if length(shaking) == 0.0 and fov_degrees < 0.0 {
+        if main_held {
+            view.main_eye(none)
+            main_held = false
+            shown_control = 0
+        }
+        return
+    }
     guard let pose = self.mPoseParam1 else { return }
-    if let e = given {
-        last_eye = e
-        show(view.Eye { eye: e.eye + shaking, at: e.at + shaking, up: e.up, fov_y: e.fov_y })
-        pose.mPos = e.eye + shaking
-        pose.mWatchPos = e.at + shaking
-        pose.mUpVec = e.up
-        if let vi = self.mViewInterpolator {
-            vi.mIsCollisionOff = true
-            vi.mIsForceCameraChange = true
-        }
-    } else if length(shaking) > 0.0 {
-        pose.mPos = pose.mPos + shaking
-        pose.mWatchPos = pose.mWatchPos + shaking
-    }
-}
-
-// The field of view: ours in the camera man's place while createViewMtx reads it, the man's own put back after. A
-// control's rig gives its own when no fov() is set.
-hook before CameraDirector::createViewMtx() {
-    var want = fov_degrees
-    if want < 0.0 and controls.len() > 0 {
-        if let r = control_rigs[controls.len() - 1] {
-            want = r.fov_y
-        }
-    }
-    if want < 0.0 {
-        return
-    }
-    guard let man = self.getCurrentCameraMan() else { return }
-    fov_kept = CameraLocalUtil::getFovy(man)
-    CameraLocalUtil::setFovy(man, want)
-}
-
-hook after CameraDirector::createViewMtx() {
-    if fov_kept < 0.0 {
-        return
-    }
+    var fy: f32 = 45.0
     if let man = self.getCurrentCameraMan() {
-        CameraLocalUtil::setFovy(man, fov_kept)
+        fy = CameraLocalUtil::getFovy(man)
     }
-    fov_kept = -1.0
+    shown(0)
+    show(view.Eye { eye: pose.mPos + shaking, at: pose.mWatchPos + shaking, up: pose.mUpVec, fov_y: fy })
 }
 
 // Mirror: the stick's x as the picture shows it.
@@ -447,7 +675,7 @@ hook after MR::getPlayerStickX() -> x {
 }
 
 // A mod that took the camera was taken out: its controls end (newest first), its mirror, field of view and
-// shake are undone; the others' stay.
+// shake are undone, and the earlier mods' hold again.
 on mods.stopped(gone) {
     var i = controls.len()
     while i > 0 {
@@ -457,14 +685,13 @@ on mods.stopped(gone) {
         }
     }
     settle()
-    if mirrored and mirror_owner == gone {
-        mirrored = false
-        set_mirror_picture(false)
+    mirror_claims.end_owner(gone)
+    settle_mirror()
+    for id in fov_claims.end_owner(gone) {
+        fov_values.remove(id)
     }
-    if fov_degrees >= 0.0 and fov_owner == gone {
-        fov_degrees = -1.0
-    }
-    if shake_left > 0 and shake_owner == gone {
-        shake_left = 0
+    settle_fov()
+    for id in shake_claims.end_owner(gone) {
+        shakes.remove(id)
     }
 }

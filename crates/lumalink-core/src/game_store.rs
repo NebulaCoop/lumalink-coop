@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The player's imported game (`game.pak`, Nebula's asset store): what paths exist, for a mod that names a file by name
 //! alone, and which game it is. Only read; nothing of it goes into a package.
 
@@ -35,6 +37,7 @@ fn is_archive_name(name: &str) -> bool {
 /// A store's header: the magic, then the version Nebula's importer writes (nebula_import::cook::store::VERSION, the
 /// game's store_version.inc). A store of another version holds its files in another form, or lacks some: the game
 /// refuses it, and so does LumaLink, by its version, rather than failing later on a file the old form does not have.
+/// The refusal names the Nebula release, never the store's number.
 pub fn header(pak: &mut impl Read, path: &Path) -> Result<[u8; 64]> {
     use nebula_import::cook::store::{MAGIC, VERSION};
     let mut header = [0u8; 64];
@@ -44,7 +47,7 @@ pub fn header(pak: &mut impl Read, path: &Path) -> Result<[u8; 64]> {
     }
     let found = u32::from_le_bytes(header[8..12].try_into().unwrap());
     if found != VERSION {
-        bail!(say!("LumaLink.Store.Version", path = path.display(), found = found, wanted = VERSION));
+        bail!(say!("LumaLink.Store.Version", path = path.display(), needed = crate::targets::RELEASE));
     }
     Ok(header)
 }

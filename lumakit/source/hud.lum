@@ -1,43 +1,61 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
+
 // kit.hud: text, counters, meters and timers in the screen's corners, and a popup, drawn by the game's own layout
-// drawer through svc.ui on LumaKit's layout LumaKitHud (layers/base: eight corners of six rows each and a popup).
-// Elements in one corner stack in the order made; a seventh in a full corner is not shown and its handle is empty
-// (slot 0), which every call takes and does nothing with. A meter is a bar scaled to its share (ui set_scale). The
-// screen ends with each scene (ui alive says so); the kit opens it again and puts every element back.
+// drawer through svc.ui on LumaKit's layout LumaKitHud (layers/base: eight corners and a popup).
+// Elements in one corner stack in the order made; one more in a full corner is not shown and its handle is empty
+// (slot 0), which every call takes and does nothing with. A corner holds the rows that fit beside the game's HUD: the
+// top and the bottom six each; on the left edge the top left, the left and the bottom left three each; on the right
+// edge, under the life meter and over the coins, the top right two, the right three and the bottom right two. A meter
+// is a bar scaled to its share (ui set_scale). The screen ends with each scene (ui alive says so); the kit opens it
+// again and puts every element back.
+// The corners keep clear of the game's own HUD: the top left starts below the star count, the top right below the
+// life meter, the bottom left above the lives, the bottom right above the coins and star bits.
+// An element belongs to the mod that made it, and its handle names it alone (its slot and its id, kit.owned): a
+// handle to an element that went (removed, timed out, or its mod stopped) changes nothing, though another element
+// took its place; another mod's handle changes nothing either.
 
 use svc.ui
 use svc.time
+use ./owned
 
 // Where an element stands (in one corner, in the order made: top first for the top corners, bottom first for the
 // bottom ones).
 pub enum Corner { TopLeft, Top, TopRight, Left, Right, BottomLeft, Bottom, BottomRight }
 
-// The handles: the element's slot, 0 when it was not shown. Their functions are also module functions
+// The handles: the element's slot, 0 when it was not shown, and its id. Their functions are also module functions
 // (`hud.set_text(t, s)`).
 pub struct Text {
     slot: u32
+    id: u64 = 0
     fn set(self, s: text) { set_text(self, s) }
     fn remove(self) { remove_text(self) }
 }
 pub struct Counter {
     slot: u32
+    id: u64 = 0
     fn set(self, value: i64) { set_counter(self, value) }
     fn remove(self) { remove_counter(self) }
 }
 pub struct Meter {
     slot: u32
     max: i32
+    id: u64 = 0
     fn set(self, value: i32) { set_meter(self, value) }
     fn remove(self) { remove_meter(self) }
 }
 pub struct Timer {
     slot: u32
+    id: u64 = 0
     fn set(self, frames: u64) { set_timer(self, frames) }
     fn run(self, counting: bool) { run_timer(self, counting) }
     fn remove(self) { remove_timer(self) }
 }
 
-let rows: u32 = 6
-let slots: u32 = 48
+// Each corner's rows (the order of Corner), and its first slot: the corners' slots one after another.
+let fit: list<u32> = [3, 6, 2, 3, 3, 3, 6, 2]
+let first: list<u32> = [0, 3, 9, 11, 14, 17, 20, 26]
+let slots: u32 = 28
 // The layout's pane names, by corner (the order of Corner).
 let codes: list<text> = ["TL", "T", "TR", "L", "R", "BL", "B", "BR"]
 
@@ -49,7 +67,7 @@ var fills: list<ui.Pane> = []
 var popup_pane: ui.Pane? = none
 var popup_title: ui.Pane? = none
 var popup_line: ui.Pane? = none
-// Each slot (corner * rows + row): in use, what it shows, the frame it ends at (0: kept), a timer's count and
+// Each slot (first[corner] + row): in use, what it shows, the frame it ends at (0: kept), a timer's count and
 // whether it runs.
 var used: list<bool> = []
 var shown: list<text> = []
@@ -58,8 +76,9 @@ var counts: list<u64> = []
 var running: list<bool> = []
 // A meter's share filled, 0 to 1; below 0 the slot is no meter.
 var levels: list<f32> = []
-// The mod each slot was made for (caller()), and the popup's.
-var owners: list<u64> = []
+// Each slot's element: its claim (kit.owned; the mod it was made for), 0 when free. The popup's mod.
+var element_claims = owned.OwnedStack {}
+var slot_ids: list<u64> = []
 var popup_owner: u64 = 0
 var frame: u64 = 0
 var popup_left: u32 = 0
@@ -86,7 +105,7 @@ fn empty() {
             until.push(0)
             counts.push(0)
             running.push(false)
-            owners.push(0)
+            slot_ids.push(0)
             levels.push(-1.0)
         }
     }
@@ -106,6 +125,11 @@ fn ready() -> bool {
     if st != time.State.Play and st != time.State.Menu {
         return false
     }
+    // The title and the file select are scenes with no HUD of the game's: the kit's corners wait for a stage (an
+    // element made in `on start` shows from the first stage).
+    if MR::isStageFileSelect() {
+        return false
+    }
     let s = ui.open("LumaKitHud", ui.Layer.Hud)
     if s == none {
         return false
@@ -115,7 +139,7 @@ fn ready() -> bool {
     var found_backs: list<ui.Pane> = []
     var found_fills: list<ui.Pane> = []
     for c in 0..8 {
-        for r in 0..rows {
+        for r in 0..fit[c] {
             let p = ui.pane(sc, "{codes[c]}{r}")
             let k = ui.pane(sc, "{codes[c]}{r}K")
             let f = ui.pane(sc, "{codes[c]}{r}F")
@@ -173,12 +197,12 @@ fn show_popup() {
     }
 }
 
-// The first free row of the corner, made `s`; 0 when the corner is full.
+// The first free row of the corner, made `s` for the calling mod; 0 when the corner is full. Its id: slot_ids.
 fn take(at: Corner, s: text) -> u32 {
     empty()
     let c = corner_of(at)
-    for r in 0..rows {
-        let i = c * rows + r
+    for r in 0..fit[c] {
+        let i = first[c] + r
         if not used[i] {
             used[i] = true
             shown[i] = s
@@ -186,9 +210,12 @@ fn take(at: Corner, s: text) -> u32 {
             running[i] = false
             counts[i] = 0
             levels[i] = -1.0
-            owners[i] = caller()
-            if ready() {
-                put(i)
+            slot_ids[i] = element_claims.add(caller())
+            // Shown now when the screen is open; else the next frame opens it (never from the mod's `on start`).
+            if let sc = screen {
+                if ui.alive(sc) {
+                    put(i)
+                }
             }
             return i + 1
         }
@@ -196,19 +223,47 @@ fn take(at: Corner, s: text) -> u32 {
     return 0
 }
 
-fn change(slot: u32, s: text) {
-    if slot == 0 or slot > slots or not used[slot - 1] {
-        return
-    }
-    shown[slot - 1] = s
-    put(slot - 1)
-}
-
-fn free(slot: u32) {
-    if slot == 0 or slot > slots or not used[slot - 1] {
-        return
+// The handle's element when it stands and is the calling mod's: its slot's index.
+fn mine(slot: u32, id: u64) -> u32? {
+    if slot == 0 or slot > slots or used.len() == 0 {
+        return none
     }
     let i = slot - 1
+    if not used[i] or slot_ids[i] != id or not element_claims.held_by(id, caller()) {
+        return none
+    }
+    return i
+}
+
+// The id a handle of the element in `slot` carries; 0 for no slot.
+fn id_in(slot: u32) -> u64 {
+    if slot == 0 {
+        return 0
+    }
+    return slot_ids[slot - 1]
+}
+
+fn change(slot: u32, id: u64, s: text) {
+    guard let i = mine(slot, id) else {
+        return
+    }
+    shown[i] = s
+    put(i)
+}
+
+fn free(slot: u32, id: u64) {
+    if let i = mine(slot, id) {
+        free_at(i)
+    }
+}
+
+// The element in slot index `i` gone, its slot free.
+fn free_at(i: u32) {
+    if not used[i] {
+        return
+    }
+    element_claims.end(slot_ids[i])
+    slot_ids[i] = 0
     used[i] = false
     running[i] = false
     shown[i] = ""
@@ -245,28 +300,29 @@ pub fn text(at: Corner, s: text, frames: u32? = none) -> Text {
             until[slot - 1] = frame + f as u64
         }
     }
-    return Text { slot: slot }
+    return Text { slot: slot, id: id_in(slot) }
 }
 
 pub fn set_text(t: Text, s: text) {
-    change(t.slot, s)
+    change(t.slot, t.id, s)
 }
 
 pub fn remove_text(t: Text) {
-    free(t.slot)
+    free(t.slot, t.id)
 }
 
 // A number in the corner.
 pub fn counter(at: Corner, value: i64) -> Counter {
-    return Counter { slot: take(at, "{value}") }
+    let slot = take(at, "{value}")
+    return Counter { slot: slot, id: id_in(slot) }
 }
 
 pub fn set_counter(c: Counter, value: i64) {
-    change(c.slot, "{value}")
+    change(c.slot, c.id, "{value}")
 }
 
 pub fn remove_counter(c: Counter) {
-    free(c.slot)
+    free(c.slot, c.id)
 }
 
 // A bar of 0 to `max` (less than 1 is taken as 1), empty at first.
@@ -280,7 +336,7 @@ pub fn meter(at: Corner, max: i32) -> Meter {
         levels[slot - 1] = 0.0
         put(slot - 1)
     }
-    return Meter { slot: slot, max: m }
+    return Meter { slot: slot, max: m, id: id_in(slot) }
 }
 
 // The meter's value, held between 0 and its max.
@@ -292,15 +348,15 @@ pub fn set_meter(m: Meter, value: i32) {
     if v > m.max {
         v = m.max
     }
-    if m.slot == 0 or m.slot > slots or not used[m.slot - 1] {
+    guard let i = mine(m.slot, m.id) else {
         return
     }
-    levels[m.slot - 1] = v as f32 / m.max as f32
-    put(m.slot - 1)
+    levels[i] = v as f32 / m.max as f32
+    put(i)
 }
 
 pub fn remove_meter(m: Meter) {
-    free(m.slot)
+    free(m.slot, m.id)
 }
 
 // A timer counting up from `frames`, one each frame, shown as minutes, seconds and hundredths.
@@ -310,28 +366,28 @@ pub fn timer(at: Corner, frames: u64 = 0) -> Timer {
         counts[slot - 1] = frames
         running[slot - 1] = true
     }
-    return Timer { slot: slot }
+    return Timer { slot: slot, id: id_in(slot) }
 }
 
 // The timer shows `frames` and counts on from there.
 pub fn set_timer(t: Timer, frames: u64) {
-    if t.slot == 0 or t.slot > slots or not used[t.slot - 1] {
+    guard let i = mine(t.slot, t.id) else {
         return
     }
-    counts[t.slot - 1] = frames
-    change(t.slot, clock(frames))
+    counts[i] = frames
+    change(t.slot, t.id, clock(frames))
 }
 
 // The timer held (`counting` false) or counting again.
 pub fn run_timer(t: Timer, counting: bool) {
-    if t.slot == 0 or t.slot > slots or not used[t.slot - 1] {
+    guard let i = mine(t.slot, t.id) else {
         return
     }
-    running[t.slot - 1] = counting
+    running[i] = counting
 }
 
 pub fn remove_timer(t: Timer) {
-    free(t.slot)
+    free(t.slot, t.id)
 }
 
 // The popup, over the middle of the screen for three seconds; a new one replaces the one shown.
@@ -347,8 +403,8 @@ pub fn popup(title: text, line: text) {
 // A mod that made elements was taken out: its elements go, the others stay where they are.
 on mods.stopped(gone) {
     for i in 0..used.len() as u32 {
-        if used[i] and owners[i] == gone {
-            free(i + 1)
+        if used[i] and element_claims.owner_of(slot_ids[i]) == gone {
+            free_at(i)
         }
     }
     if popup_left > 0 and popup_owner == gone {
@@ -374,7 +430,7 @@ on frame {
             continue
         }
         if until[i] != 0 and frame >= until[i] {
-            free(i + 1)
+            free_at(i)
             continue
         }
         if running[i] {

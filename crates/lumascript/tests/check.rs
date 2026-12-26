@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The checker's part (b): items, uses and declarations. One case per code, with its place, in the style of
 //! tests/parse.rs.
 
@@ -36,7 +38,7 @@ fn said(modules: &[Source], libraries: &[Library], needs: &[&str], options: &[Op
     let game = game();
     let needs: Vec<String> = needs.iter().map(|s| s.to_string()).collect();
     let c_headers: Vec<String> = c_headers.iter().map(|s| s.to_string()).collect();
-    let facts = ModFacts { needs: &needs, options, c_headers: &c_headers, game: &game, content: None };
+    let facts = ModFacts { needs: &needs, options, c_headers: &c_headers, game: &game, content: None, permissions: None };
     let checked = check::check(modules, libraries, facts);
     checked
         .diags
@@ -45,6 +47,7 @@ fn said(modules: &[Source], libraries: &[Library], needs: &[&str], options: &[Op
             let args = d.args.iter().map(|(n, a)| (*n, match a {
                 Arg::Text(t) => t.clone(),
                 Arg::Phrase(p) => format!("P:{p}"),
+                Arg::Phrased(p, v) => format!("P:{p}{v:?}"),
             })).collect();
             (m, d.code, d.at.line, d.at.col, args)
         })
@@ -89,7 +92,7 @@ fn uses_name_modules_that_exist_and_are_needed() {
 
 #[test]
 fn names_taken_from_a_library_are_its_pub_ones() {
-    let kit = Library { id: "lumakit".into(), modules: vec![source("hud", "pub struct Meter { max: int }\nstruct Inner { }\n")] };
+    let kit = Library { id: "lumakit".into(), modules: vec![source("hud", "pub struct Meter { max: int }\nstruct Inner { }\n")], ..Default::default() };
     let main = source("main", "use kit.hud.{Meter, Inner, Nothing}\nuse lumakit.gone\nlet m: Meter? = none\nlet h: hud.Meter? = none\n");
     let got = said(&[main], &[kit], &["lumakit"], &[], &[]);
     assert_eq!(
@@ -264,4 +267,13 @@ fn a_used_modules_enum_case_is_made_and_matched_by_its_module() {
     let codes: Vec<(u16, u32, u32)> = got.iter().map(|d| (d.1, d.2, d.3)).collect();
     // Only the case of a type the module keeps to itself is refused, once, at its name.
     assert_eq!(codes, vec![(code::NAME_NOT_PUB, 6, 20)], "{got:?}");
+}
+
+/// A `var self` function is called on `self` only where `self` may be written: in a `var self` function (passes), not
+/// in a plain `self` one (S0064, `self` a parameter), nor on a `let` (S0064).
+#[test]
+fn a_var_self_function_is_called_on_self_only_where_self_may_be_written() {
+    let text = "struct Bag {\n    n: i32\n    fn add(var self, k: i32) {\n        self.n = self.n + k\n    }\n    fn twice(var self, k: i32) {\n        self.add(k)\n    }\n    fn look(self) -> i32 {\n        self.add(1)\n        return self.n\n    }\n}\n\non start {\n    let b = Bag { n: 0 }\n    b.add(1)\n}\n";
+    let said: Vec<_> = one(text).into_iter().map(|(_, c, l, col, args)| (c, l, col, args)).collect();
+    assert_eq!(said, [(64, 10, 9, a(&[("why", "P:Script.Place.Param")])), (64, 17, 5, a(&[("why", "P:Script.Place.Let")]))]);
 }

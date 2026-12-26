@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The look LumaLink's windows share: the rounded font with the system's for Korean and Chinese, light colours and
 //! rounded controls, and the icon.
 
@@ -40,12 +42,12 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
-/// Gives `ctx` the fonts and look of LumaLink's windows.
 /// LumaLink's icon for a window's title bar and taskbar button (build.rs draws it from icon.rs).
 pub fn icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(), width: 256, height: 256 }
 }
 
+/// Gives `ctx` the fonts and look of LumaLink's windows.
 pub fn setup(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_visuals(egui::Visuals::light());
@@ -55,16 +57,16 @@ pub fn setup(ctx: &egui::Context) {
     style.visuals.window_fill = Color32::WHITE;
     style.visuals.window_corner_radius = egui::CornerRadius::same(14);
     style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.5, Color32::from_rgb(196, 202, 209));
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.5_f32, Color32::from_rgb(196, 202, 209));
     style.visuals.widgets.hovered.weak_bg_fill = Color32::WHITE;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(2.0, sky::BLUE);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(2.0_f32, sky::BLUE);
     style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(232, 246, 253);
-    style.visuals.widgets.active.bg_stroke = Stroke::new(2.0, sky::BLUE);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, sky::BLUE);
     style.visuals.widgets.open.weak_bg_fill = Color32::WHITE;
-    style.visuals.widgets.open.bg_stroke = Stroke::new(2.0, sky::BLUE);
+    style.visuals.widgets.open.bg_stroke = Stroke::new(2.0_f32, sky::BLUE);
     style.visuals.extreme_bg_color = Color32::from_rgb(246, 248, 250);
     style.visuals.selection.bg_fill = Color32::from_rgb(200, 236, 250);
-    style.visuals.selection.stroke = Stroke::new(1.5, sky::BLUE_INK);
+    style.visuals.selection.stroke = Stroke::new(1.5_f32, sky::BLUE_INK);
     style.visuals.hyperlink_color = sky::BLUE_INK;
     style.visuals.menu_corner_radius = egui::CornerRadius::same(12);
     for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {

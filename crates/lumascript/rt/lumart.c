@@ -1,3 +1,4 @@
+/* SPDX-FileCopyrightText: 2026 keepvaibin */
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* lumart: see lumart.h. Freestanding C17; the compiler's memcpy/memset come from luma.h's LUMA_MEMORY in the mod. */
 #include "lumart.h"
@@ -99,6 +100,132 @@ static char* digits_u64(char* end, uint64_t v) {
 /* ---------------------------------------------------------------- script errors */
 
 lumart_as lumart_caller;
+lumart_as_link* lumart_as_top;
+lumart_base_watch* lumart_base_top;
+
+void lumart_class_gone(void* data) {
+    for (lumart_base_watch* w = lumart_base_top; w != 0; w = w->prev) {
+        if (w->data == data) w->gone = 1;
+    }
+}
+
+void lumart_cut(uintptr_t stack) {
+    while (lumart_base_top != 0 && (uintptr_t)lumart_base_top < stack) lumart_base_top = lumart_base_top->prev;
+    lumart_as_link* l = lumart_as_top;
+    while (l != 0 && (uintptr_t)l < stack) {
+        lumart_caller = l->was;
+        lumart_scratch_release(l->scratch);
+        l = l->prev;
+    }
+    lumart_as_top = l;
+}
+
+int32_t lumart_call_other(lumart_fn f, void* const* argv, void* out) {
+    uint64_t status = 0;
+#if defined(LUMA_CALL_MOD)
+    if (luma_rt_core != 0 && luma_rt_core->size >= offsetof(LumaCore, call_mod) + sizeof(luma_rt_core->call_mod) &&
+        luma_rt_core->call_mod != 0) {
+        const int32_t r = luma_rt_core->call_mod(luma_rt_self, (const void*)f->entry, (uint64_t)(uintptr_t)f,
+                                                 (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)out, 0, &status);
+        return r != 0 ? r : (int32_t)status;
+    }
+#endif
+    status = f->entry((uint64_t)(uintptr_t)f, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)out, 0);
+    return (int32_t)status;
+}
+
+/* ---------------------------------------------------------------- another mod's function values in a library (M-136) */
+
+uint8_t lumart_is_library;
+
+typedef struct lumart_fn_proxy {
+    lumart_fn_block h;
+    lumart_fn target;        /* the maker's value, its count taken; 0 once the maker stopped */
+    const LumaMod* maker;    /* the mod whose code `target` runs */
+    struct lumart_fn_proxy* prev;
+    struct lumart_fn_proxy* next;
+} lumart_fn_proxy;
+
+static lumart_fn_proxy* fn_proxies;
+/* A proxy's `owner`: this mod, read by any mod that holds the proxy as the maker of what it calls (never
+   &luma_rt_self, so this mod's own calls of it go through its entry too). */
+static const LumaMod* fn_proxy_owner;
+
+static uint64_t fn_proxy_entry(uint64_t self, uint64_t argv, uint64_t out, uint64_t unused) {
+    (void)unused;
+    lumart_fn_proxy* p = (lumart_fn_proxy*)(uintptr_t)self;
+    if (p->target == 0) return 1;
+    return (uint64_t)(uint32_t)lumart_call_other(p->target, (void* const*)(uintptr_t)argv, (void*)(uintptr_t)out);
+}
+
+static void fn_proxy_drop(lumart_fn_block* b) {
+    lumart_fn_proxy* p = (lumart_fn_proxy*)b;
+    if (p->prev != 0) p->prev->next = p->next; else fn_proxies = p->next;
+    if (p->next != 0) p->next->prev = p->prev;
+    lm_rel_lumart_fn(&p->target);
+    lumart_free(p, sizeof(lumart_fn_proxy));
+}
+
+int32_t lumart_fn_in(lumart_fn* d, lumart_fn s, const char* file, uint32_t line) {
+    if (s == 0 || !lumart_is_library || s->owner == (const void*)&luma_rt_self || s->drop == fn_proxy_drop) {
+        *d = s;
+        lm_ret_lumart_fn(d);
+        return 0;
+    }
+    lumart_fn_proxy* p = (lumart_fn_proxy*)lumart_alloc(sizeof(lumart_fn_proxy));
+    if (p == 0) {
+        *d = 0;
+        return lumart_out_of_memory(file, line, sizeof(lumart_fn_proxy));
+    }
+    fn_proxy_owner = luma_rt_self;
+    p->h.rc = 1;
+    p->h.size = (uint32_t)sizeof(lumart_fn_proxy);
+    p->h.drop = fn_proxy_drop;
+    p->h.code = 0;
+    p->h.owner = (const void*)&fn_proxy_owner;
+    p->h.entry = fn_proxy_entry;
+    p->target = s;
+    lm_ret_lumart_fn(&p->target);
+    /* Every block's owner is the address of its maker's `const LumaMod*` (luma_rt_self, or a proxy's owner). */
+    p->maker = *(const LumaMod* const*)s->owner;
+    p->prev = 0;
+    p->next = fn_proxies;
+    if (fn_proxies != 0) fn_proxies->prev = p;
+    fn_proxies = p;
+    *d = &p->h;
+    return 0;
+}
+
+void lumart_fns_gone(const LumaMod* maker) {
+    for (lumart_fn_proxy* p = fn_proxies; p != 0; p = p->next) {
+        if (p->maker == maker && p->target != 0) {
+            lumart_fn t = p->target;
+            p->target = 0;
+            lm_rel_lumart_fn(&t);
+        }
+    }
+}
+
+uint8_t lumart_can_call(const LumaFunction* f) {
+#if defined(LUMA_CAN_CALL)
+    if (f != 0 && luma_rt_core != 0 && luma_rt_core->size >= offsetof(LumaCore, can_call) + sizeof(luma_rt_core->can_call) &&
+        luma_rt_core->can_call != 0) {
+        return (uint8_t)(luma_rt_core->can_call(f) == 1);
+    }
+#endif
+    (void)f;
+    return 0;
+}
+
+int32_t lumart_holds(const char* name) {
+#if defined(LUMA_CAN_CALL)
+    if (luma_rt_core != 0 && luma_rt_core->size >= offsetof(LumaCore, holds) + sizeof(luma_rt_core->holds) && luma_rt_core->holds != 0) {
+        return luma_rt_core->holds(name);
+    }
+#endif
+    (void)name;
+    return -1;
+}
 
 int32_t lumart_raise(const char* file, uint32_t line, uint32_t code, uint32_t argc, const char* const* args) {
     if (luma_rt_core == 0) return 1;
@@ -2233,274 +2360,28 @@ int32_t lumart_bytes_write(lumart_bytes* b, int64_t at, uint32_t n, uint8_t big,
 
 /* ---------------------------------------------------------------- handles */
 
-typedef struct ref_slot {
-    const void* object; /* its NameObj subobject; null: empty */
-    uint32_t generation;
-    uint32_t next_free;
-} ref_slot;
-
-static ref_slot* refs;          /* refs[0] is never handed out: the empty handle's */
-static uint32_t refs_cap;       /* slots allocated */
-static uint32_t refs_used;      /* slots handed out so far, 0 counted */
-static uint32_t refs_live;      /* slots holding an object */
-static uint32_t refs_free;      /* an emptied slot to hand out again, 0 for none */
-static uint32_t* refs_hash;     /* object -> slot, linear probing; 0 empty */
-static uint32_t refs_hash_cap;  /* a power of two, at least twice refs_live */
-static uint8_t refs_hooked;
-
-static uint32_t ptr_hash(const void* p) {
-    uint64_t x = (uint64_t)(uintptr_t)p;
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    return (uint32_t)x;
-}
-
-/* The cell holding `o`'s slot, or the empty cell where it would go. */
-static uint32_t* refs_cell(const void* o) {
-    const uint32_t mask = refs_hash_cap - 1;
-    uint32_t i = ptr_hash(o) & mask;
-    while (refs_hash[i] != 0 && refs[refs_hash[i]].object != o) i = (i + 1) & mask;
-    return &refs_hash[i];
-}
-
-static int32_t refs_hash_grow(const char* file, uint32_t line) {
-    const uint32_t cap = refs_hash_cap != 0 ? refs_hash_cap * 2 : 16;
-    uint32_t* h = (uint32_t*)lumart_alloc((uint64_t)cap * 4);
-    if (h == 0) return lumart_out_of_memory(file, line, (uint64_t)cap * 4);
-    __builtin_memset(h, 0, (uint64_t)cap * 4);
-    if (refs_hash != 0) lumart_free(refs_hash, (uint64_t)refs_hash_cap * 4);
-    refs_hash = h;
-    refs_hash_cap = cap;
-    for (uint32_t s = 1; s < refs_used; s++) {
-        if (refs[s].object != 0) *refs_cell(refs[s].object) = s;
-    }
-    return 0;
-}
-
-/* Takes cell `c` out, moving back the cells after it that probed past it. */
-static void refs_unlink(uint32_t* c) {
-    const uint32_t mask = refs_hash_cap - 1;
-    uint32_t i = (uint32_t)(c - refs_hash);
-    for (uint32_t j = (i + 1) & mask; refs_hash[j] != 0; j = (j + 1) & mask) {
-        const uint32_t k = ptr_hash(refs[refs_hash[j]].object) & mask;
-        /* j's home k is cyclically outside (i, j]: it may move to i */
-        if ((i <= j) ? (k <= i || k > j) : (k <= i && k > j)) {
-            refs_hash[i] = refs_hash[j];
-            i = j;
-        }
-    }
-    refs_hash[i] = 0;
-}
-
-static int32_t refs_gone(LumaCall* call, void* user);
-static int32_t refs_freed(LumaCall* call, void* user);
-static int32_t refs_released(LumaCall* call, void* user);
-
-/* What tells a handle its object went (lumart.h, lumart_ref_make). */
-typedef struct refs_watch {
-    const char* name;
-    const char* signature;
-    LumaHook hook;
-} refs_watch;
-static const refs_watch refs_watches[3] = {
-    {"lumacore::released", "void(const void *, const void *)", refs_released},
-    {"NebulaArena::free", "void(void *)", refs_freed},
-    {"NameObj::~NameObj", 0, refs_gone},
-};
-static const LumaFunction* refs_fn[3];
-
-static void refs_unhook(uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) (void)luma_rt_core->unhook(luma_rt_self, refs_fn[i], LUMA_BEFORE, refs_watches[i].hook, 0);
-}
-
-/* Every watch hooked: 0; else 1 + the index i of the row that could not be hooked, rows 0..i-1 still hooked (the
-   caller takes them out with refs_unhook(i) once it has given the lock back). The rows are
-   looked up each time (only when the first slot is made). */
-static uint32_t refs_hook(void) {
-    for (uint32_t i = 0; i < 3; i++) {
-        refs_fn[i] = luma_rt_core->function(refs_watches[i].name, refs_watches[i].signature);
-        if (refs_fn[i] == 0 || luma_rt_core->hook(luma_rt_self, refs_fn[i], LUMA_BEFORE, refs_watches[i].hook, 0) != 0) {
-            return i + 1;
-        }
-    }
-    return 0;
-}
-
-/* A spinning thread's pause: the core is told so (x86 PAUSE, arm64 YIELD). */
-static inline void refs_pause(void) {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield");
-#endif
-}
-
-/* The table's lock: 0 free, 1 held by the game thread, 2 by another thread. A free or a
-   release on another thread empties its slot under it, so a slot never outlives its object (k3-dtor-diag saw none
-   there, but nothing promises it). The game thread's nested calls (a free hook run by an allocation inside
-   lumart_ref_make) find it held by the game thread, the one game thread being this one, and go on without it.
-   Returns whether this call took it. */
-static uint32_t refs_lock;
-static int refs_take(int game) {
-    if (game && __atomic_load_n(&refs_lock, __ATOMIC_RELAXED) == 1u) return 0;
-    uint32_t expected = 0;
-    while (!__atomic_compare_exchange_n(&refs_lock, &expected, game ? 1u : 2u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        refs_pause();
-        expected = 0;
-    }
-    return 1;
-}
-static void refs_give(int taken) {
-    if (taken) __atomic_store_n(&refs_lock, 0u, __ATOMIC_RELEASE);
-}
-
-/* The hooks out once no slot is held: from the game thread's outermost calls only (the kernel's hook calls are the
-   game thread's; a nested call may run inside lumart_ref_make before its slot exists). Another thread leaves them
-   on: they find no slot and cost a lookup until the game thread next empties or makes one. */
-static void refs_unhook_if_empty(void) {
-    if (refs_live == 0 && refs_hooked) {
-        refs_unhook(3);
-        refs_hooked = 0;
-    }
-}
-
-static void refs_empty(uint32_t* c) {
-    const uint32_t s = *c;
-    refs_unlink(c);
-    refs[s].object = 0;
-    if (++refs[s].generation == 0) refs[s].generation = 1;
-    refs[s].next_free = refs_free;
-    refs_free = s;
-    refs_live--;
-}
-
-/* Every slot of an object in [lo, hi) emptied, the lock held. */
-static void refs_empty_range(const void* lo, const void* hi) {
-    for (uint32_t s = 1; s < refs_used; s++) {
-        const char* o = (const char*)refs[s].object;
-        if (o != 0 && o >= (const char*)lo && o < (const char*)hi) refs_empty(refs_cell(o));
-    }
-}
-
-/* The objects in [lo, hi) (one object: [o, o + 1)) go: their slots emptied, on whichever thread. */
-static void refs_forget(const void* lo, const void* hi) {
-    if (__atomic_load_n(&refs_live, __ATOMIC_RELAXED) == 0) return;
-    const int game = luma_rt_core->game_thread() != 0;
-    const int taken = refs_take(game);
-    if (refs_live != 0) {
-        if ((const char*)hi == (const char*)lo + 1) {
-            uint32_t* c = refs_cell(lo);
-            if (*c != 0) refs_empty(c);
-        } else {
-            refs_empty_range(lo, hi);
-        }
-    }
-    refs_give(taken);
-    if (game && taken) refs_unhook_if_empty();
-}
-
-/* NameObj::~NameObj: args[0] is the object going, as a NameObj. */
-static int32_t refs_gone(LumaCall* call, void* user) {
-    (void)user;
-    const char* o = (const char*)call->args[0];
-    refs_forget(o, o + 1);
-    return 0;
-}
-
-/* NebulaArena::free(void *pData), a method: args[0] the arena, args[1] where pData is. */
-static int32_t refs_freed(LumaCall* call, void* user) {
-    (void)user;
-    const char* o = *(const char* const*)call->args[1];
-    if (o != 0) refs_forget(o, o + 1);
-    return 0;
-}
-
-/* lumacore::released(const void *pStart, const void *pEnd): an arena's addresses, its objects about to go. A
-   parameter n is args[n] from 1 (args[0] is `this`, none for a free function), pointing at the value. */
-static int32_t refs_released(LumaCall* call, void* user) {
-    (void)user;
-    refs_forget(*(const void* const*)call->args[1], *(const void* const*)call->args[2]);
-    return 0;
-}
+/* A handle is the kernel's weak reference (LumaCore.weak and weak_get, N-4003): one table for every mod, emptied by
+   the game itself as objects go, so a mod holding handles adds no hook and keeps no table of its own (M-132). */
 
 int32_t lumart_ref_make(lumart_ref* out, const void* view, int32_t nameobj, const char* file, uint32_t line) {
     out->slot = 0;
     out->generation = 0;
-    const void* o = view != 0 ? luma_rt_core->as_class(luma_rt_self, view, nameobj) : 0;
-    if (o == 0) return 0;
-    const int game = luma_rt_core->game_thread() != 0;
-    const int taken = refs_take(game);
-    int32_t st = 0;
-    if (refs_hash_cap != 0) {
-        const uint32_t s = *refs_cell(o);
-        if (s != 0) {
-            out->slot = s;
-            out->generation = refs[s].generation;
-            refs_give(taken);
-            return 0;
-        }
+    if (view == 0) return 0;
+    const uint64_t h = luma_rt_core->weak(luma_rt_self, view);
+    if (h == 0) {
+        /* No handle for an object that is no NameObj: the empty one. For a NameObj, the kernel had no memory (it said
+           so in the log). */
+        return luma_rt_core->as_class(luma_rt_self, view, nameobj) != 0 ? lumart_out_of_memory(file, line, sizeof(lumart_ref)) : 0;
     }
-    if (!refs_hooked) {
-        const uint32_t bad = refs_hook();
-        if (bad != 0) {
-            /* No watch, no handle: one that could not be emptied would hand out freed memory. The rows hooked so
-               far come out after the lock is given back, as on every other path. */
-            refs_give(taken);
-            refs_unhook(bad - 1);
-            const char* args[1] = {refs_watches[bad - 1].name};
-            return lumart_raise(file, line, 920, 1, args);
-        }
-        refs_hooked = 1;
-    }
-    if ((refs_live + 1) * 2 > refs_hash_cap && refs_hash_grow(file, line)) {
-        st = 1;
-        goto done;
-    }
-    uint32_t s = refs_free;
-    if (s != 0) {
-        refs_free = refs[s].next_free;
-    } else {
-        if (refs_used == refs_cap) {
-            const uint32_t cap = refs_cap != 0 ? refs_cap * 2 : 16;
-            ref_slot* n = (ref_slot*)lumart_alloc((uint64_t)cap * sizeof(ref_slot));
-            if (n == 0) {
-                st = lumart_out_of_memory(file, line, (uint64_t)cap * sizeof(ref_slot));
-                goto done;
-            }
-            __builtin_memset(n, 0, (uint64_t)cap * sizeof(ref_slot));
-            if (refs != 0) {
-                __builtin_memcpy(n, refs, (uint64_t)refs_used * sizeof(ref_slot));
-                lumart_free(refs, (uint64_t)refs_cap * sizeof(ref_slot));
-            }
-            refs = n;
-            refs_cap = cap;
-            if (refs_used == 0) refs_used = 1;
-        }
-        s = refs_used++;
-    }
-    refs[s].object = o;
-    if (++refs[s].generation == 0) refs[s].generation = 1;
-    *refs_cell(o) = s;
-    refs_live++;
-    out->slot = s;
-    out->generation = refs[s].generation;
-done:
-    refs_give(taken);
-    if (game && taken) refs_unhook_if_empty();
-    return st;
+    out->slot = (uint32_t)h;
+    out->generation = (uint32_t)(h >> 32);
+    return 0;
 }
 
 void* lumart_ref_get(lumart_ref r, int32_t cls) {
     if (r.slot == 0) return 0;
-    const int taken = refs_take(luma_rt_core->game_thread() != 0);
-    const void* o = r.slot < refs_used && refs[r.slot].generation == r.generation ? refs[r.slot].object : 0;
-    refs_give(taken);
+    const void* o = luma_rt_core->weak_get(((uint64_t)r.generation << 32) | r.slot);
     return o != 0 ? (void*)luma_rt_core->as_class(luma_rt_self, o, cls) : 0;
-}
-
-void lumart_refs_release(const void* lo, const void* hi) {
-    refs_forget(lo, hi);
 }
 
 int32_t lumart_index_error(int64_t i, uint64_t len, const char* file, uint32_t line) {
@@ -2724,8 +2605,8 @@ int32_t lumart_text_from_game16(lumart_text* out, const uint16_t* s, const char*
 }
 
 /* `text "Key"` reads the game's messages (the mod's lines are cooked into them) through names bound at run time: the
-   message by its key, and the holder of the messages, whose game data is null until the game has read its message
-   files. A runtime test names one that cannot bind with -D. */
+   message by its key (the game's runs, read into text by LumaCore.runs_text), and the holder of the messages, whose
+   game data is null until the game has read its message files. A runtime test names one that cannot bind with -D. */
 #ifndef LUMART_MESSAGE_FUNCTION
 #define LUMART_MESSAGE_FUNCTION "MR::getGameMessageDirect"
 #endif
@@ -2755,12 +2636,15 @@ static int32_t message_bind(void) {
     if (message_bound != 0) return message_bound > 0;
     if (luma_rt_core == 0) return 0;
     const char* missing = 0;
-    message_fn = luma_rt_core->function(LUMART_MESSAGE_FUNCTION, "const char16_t *(const char *)");
+    message_fn = luma_rt_core->function(LUMART_MESSAGE_FUNCTION, "TextRuns(const char *)");
     message_holder_fn = luma_rt_core->function(LUMART_MESSAGE_HOLDER_FUNCTION, 0);
     message_holder_at = luma_rt_core->field("GameSystemObjHolder", LUMART_MESSAGE_HOLDER_FIELD, 0);
     message_data_at = luma_rt_core->field("MessageHolder", LUMART_MESSAGE_DATA_FIELD, 0);
     if (message_fn == 0) {
         missing = "function " LUMART_MESSAGE_FUNCTION;
+    } else if (luma_rt_core->size < offsetof(LumaCore, runs_text) + sizeof(luma_rt_core->runs_text) ||
+               luma_rt_core->runs_text == 0) {
+        missing = "LumaCore.runs_text";
     } else if (message_holder_fn == 0) {
         missing = "function " LUMART_MESSAGE_HOLDER_FUNCTION;
     } else if (message_holder_at < 0) {
@@ -2794,14 +2678,14 @@ static int32_t messages_exist(void) {
     return *(void**)(messages + message_data_at) != 0;
 }
 
-/* The game's message of the NUL-ended key, or null; only once messages_exist(). */
-static const uint16_t* message_of(const char* key) {
+/* The game's message of the NUL-ended key in *out; 0 when it has none (runs none). Only once messages_exist(). */
+static int32_t message_of(const char* key, lumart_runs* out) {
     void* argv[2];
-    const uint16_t* s = 0;
+    __builtin_memset(out, 0, sizeof(*out));
     argv[0] = 0;
     argv[1] = (void*)&key;
-    message_fn->invoke(argv, &s);
-    return s;
+    message_fn->invoke(argv, out);
+    return out->runs != 0;
 }
 
 lumart_text lumart_text_row(lumart_text t) {
@@ -2828,21 +2712,21 @@ lumart_text lumart_text_row(lumart_text t) {
         }
         return t;
     }
-    const uint16_t* s = message_of(t->b);
-    if (s == 0) {
+    lumart_runs s;
+    if (!message_of(t->b, &s)) {
         t->reserved = LUMART_TEXT_ROW_KEY;
         return t;
     }
     lumart_text m = 0;
-    if (lumart_text_from_game16(&m, s, r->file, r->line) != 0) return t;
+    if (lumart_text_from_runs(&m, &s, r->file, r->line) != 0) return t;
     r->read = m != 0 ? m : (lumart_text)(void*)&empty_message;
     return r->read;
 }
 
 int32_t lumart_text_message(lumart_text* out, const char* key, uint64_t key_n, const char* file, uint32_t line) {
     if (messages_exist()) {
-        const uint16_t* s = message_of(key);
-        if (s != 0) return lumart_text_from_game16(out, s, file, line);
+        lumart_runs s;
+        if (message_of(key, &s)) return lumart_text_from_runs(out, &s, file, line);
         return lumart_text_make(out, key, key_n, file, line);
     }
     if (message_bound < 0) return lumart_text_make(out, key, key_n, file, line);
@@ -3017,30 +2901,87 @@ const uint16_t* lumart_text_keep16(lumart_text t, const char* file, uint32_t lin
     return u;
 }
 
-/* Function values kept for services' callbacks (lumart_fn_keep). */
+/* Function values kept for services' callbacks (lumart_fn_keep): a set by address, open addressing, at most half
+   full, so a keep is a probe and not a scan of every earlier one (M-137). */
 static lumart_fn* fn_kept;
 static uint32_t fn_kept_n, fn_kept_cap;
 
+static uint32_t fn_kept_at(lumart_fn* table, uint32_t cap, lumart_fn f) {
+    uint64_t h = (uint64_t)(uintptr_t)f >> 4;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    uint32_t i = (uint32_t)h & (cap - 1u);
+    while (table[i] != 0 && table[i] != f) i = (i + 1u) & (cap - 1u);
+    return i;
+}
+
 int32_t lumart_fn_keep(lumart_fn f, const char* file, uint32_t line) {
     if (f == 0 || f->rc == LUMART_FOREVER) return 0;
-    for (uint32_t i = 0; i < fn_kept_n; i++) {
-        if (fn_kept[i] == f) return 0;
-    }
-    if (fn_kept_n == fn_kept_cap) {
-        const uint32_t cap = fn_kept_cap != 0 ? fn_kept_cap * 2 : 8;
+    if (fn_kept_cap != 0 && fn_kept[fn_kept_at(fn_kept, fn_kept_cap, f)] == f) return 0;
+    if ((fn_kept_n + 1u) * 2u > fn_kept_cap) {
+        const uint32_t cap = fn_kept_cap != 0 ? fn_kept_cap * 2u : 16u;
         lumart_fn* table = (lumart_fn*)lumart_alloc((uint64_t)cap * sizeof(lumart_fn));
         if (table == 0) {
             lumart_out_of_memory(file, line, (uint64_t)cap * sizeof(lumart_fn));
             return 1;
         }
-        for (uint32_t i = 0; i < fn_kept_n; i++) table[i] = fn_kept[i];
+        for (uint32_t i = 0; i < cap; i++) table[i] = 0;
+        for (uint32_t i = 0; i < fn_kept_cap; i++) {
+            if (fn_kept[i] != 0) table[fn_kept_at(table, cap, fn_kept[i])] = fn_kept[i];
+        }
         if (fn_kept != 0) lumart_free(fn_kept, (uint64_t)fn_kept_cap * sizeof(lumart_fn));
         fn_kept = table;
         fn_kept_cap = cap;
     }
     lm_ret_lumart_fn(&f);
-    fn_kept[fn_kept_n++] = f;
+    fn_kept[fn_kept_at(fn_kept, fn_kept_cap, f)] = f;
+    fn_kept_n++;
     return 0;
+}
+
+int32_t lumart_text_runs(lumart_text t, lumart_runs* out, const char* file, uint32_t line, const char* function,
+                         const char* param) {
+    const uint64_t n = lumart_text_n(t);
+    const char* p = lumart_text_p(t);
+    const lumart_runs none = {0, 0, 0, 0, 0, 0};
+    *out = none;
+    for (uint64_t i = 0; i < n; i++) {
+        if (p[i] == 0) {
+            const char* args[2] = {function, param};
+            return lumart_raise(file, line, 918, 2, args);
+        }
+    }
+    if (luma_rt_core == 0 || luma_rt_core->size < offsetof(LumaCore, text_runs) + sizeof(luma_rt_core->text_runs) ||
+        luma_rt_core->text_runs == 0) {
+        return 0;
+    }
+    if (luma_rt_core->text_runs(luma_rt_self, n != 0 ? p : "", n, out) == -6) {
+        *out = none;
+        return lumart_out_of_memory(file, line, n);
+    }
+    return 0;
+}
+
+int32_t lumart_text_from_runs(lumart_text* out, const lumart_runs* runs, const char* file, uint32_t line) {
+    char small[256];
+    if (runs == 0 || luma_rt_core == 0 ||
+        luma_rt_core->size < offsetof(LumaCore, runs_text) + sizeof(luma_rt_core->runs_text) || luma_rt_core->runs_text == 0) {
+        return lumart_text_make(out, 0, 0, file, line);
+    }
+    const uint64_t n = luma_rt_core->runs_text(runs, small, sizeof(small));
+    if (n < sizeof(small)) {
+        return lumart_text_make(out, small, n, file, line);
+    }
+    char* big = (char*)lumart_alloc(n + 1);
+    if (big == 0) {
+        *out = 0;
+        return lumart_out_of_memory(file, line, n + 1);
+    }
+    const uint64_t again = luma_rt_core->runs_text(runs, big, n + 1);
+    const int32_t made = lumart_text_make(out, big, again < n ? again : n, file, line);
+    lumart_free(big, n + 1);
+    return made;
 }
 
 const char* lumart_text_keep(lumart_text t, const char* file, uint32_t line, const char* function, const char* param) {
@@ -3451,6 +3392,47 @@ double lumart_atan2(double y, double x) {
     }
 }
 
+/* x - n*y with n = x/y rounded toward zero, exactly (the result is always representable): the significands' long
+   division one bit at a time, as `%` on integers truncates. The sign is x's; NaN for y 0, x infinite or a NaN. */
+double lumart_fmod(double x, double y) {
+    uint64_t ux = f64_bits(x), uy = f64_bits(y);
+    int ex = (int)((ux >> 52) & 0x7FF), ey = (int)((uy >> 52) & 0x7FF);
+    const uint64_t sign = ux & 0x8000000000000000ull;
+    if ((uy << 1) == 0 || y != y || ex == 0x7FF) return (x * y) / (x * y);
+    if ((ux << 1) <= (uy << 1)) return (ux << 1) == (uy << 1) ? 0.0 * x : x;
+    /* The significands as integers with their leading 1 at bit 52; a subnormal's shifted up, its exponent below 1. */
+    if (ex == 0) {
+        for (uint64_t i = ux << 12; (i >> 63) == 0; i <<= 1) ex--;
+        ux <<= 1 - ex;
+    } else {
+        ux = (ux & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull;
+    }
+    if (ey == 0) {
+        for (uint64_t i = uy << 12; (i >> 63) == 0; i <<= 1) ey--;
+        uy <<= 1 - ey;
+    } else {
+        uy = (uy & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull;
+    }
+    for (; ex > ey; ex--) {
+        if (ux >= uy) {
+            ux -= uy;
+            if (ux == 0) return 0.0 * x;
+        }
+        ux <<= 1;
+    }
+    if (ux >= uy) {
+        ux -= uy;
+        if (ux == 0) return 0.0 * x;
+    }
+    for (; (ux >> 52) == 0; ux <<= 1) ex--;
+    if (ex > 0) {
+        ux = (ux - 0x0010000000000000ull) | ((uint64_t)ex << 52);
+    } else {
+        ux >>= 1 - ex;
+    }
+    return f64_from(ux | sign);
+}
+
 /* ---------------------------------------------------------------- tasks */
 
 uint64_t lumart_now_frame;
@@ -3487,13 +3469,13 @@ static void task_end(lumart_task_head* h) {
 
 /* One run of the step function; a task stopped while it ran goes on to its way out now. */
 static int32_t task_resume(lumart_task_head* h) {
-    const lumart_as was = lumart_caller;
-    lumart_caller = h->as;
+    lumart_as_link link;
+    lumart_as_enter(&link, h->as.mod, h->as.file, h->as.line);
     h->running = 1;
     int32_t r = h->run(h);
     if (r == LUMART_PARKED && h->stop) r = h->run(h);
     h->running = 0;
-    lumart_caller = was;
+    lumart_as_leave(&link);
     if (r != LUMART_PARKED) task_end(h);
     return r;
 }
@@ -3742,8 +3724,10 @@ uint64_t lumart_wait_seconds(double n, const char* file, uint32_t line) {
 
 int32_t lumart_on_game_thread(const char* file, uint32_t line, const char* function) {
     if (luma_rt_core == 0 || luma_rt_core->game_thread()) return 1;
+    /* Off the game thread lumart_caller is the game thread's, which may be writing it (M-020): the report is this
+       mod's own, at the place that asked, without reading it. */
     const char* args[1] = {function};
-    lumart_raise(file, line, 901, 1, args);
+    luma_rt_core->report(luma_rt_self, file, line, 901, args, 1);
     return 0;
 }
 
@@ -3918,7 +3902,19 @@ int32_t lumart_make_gravity(const char* class_name, float range, int32_t priorit
 void lumart_end(void) {
     if (luma_rt_core == 0) return;
     if (task_order != 0 || task_slots != 0 || task_results != 0) lumart_tasks_stop_all();
-    for (uint32_t i = 0; i < fn_kept_n; i++) lm_rel_lumart_fn(&fn_kept[i]);
+    /* Values of mods still running, held through proxies: given back to their makers; the proxies' memory goes with
+       this mod's. */
+    for (lumart_fn_proxy* p = fn_proxies; p != 0; p = p->next) {
+        if (p->target != 0) {
+            lumart_fn t = p->target;
+            p->target = 0;
+            lm_rel_lumart_fn(&t);
+        }
+    }
+    fn_proxies = 0;
+    for (uint32_t i = 0; i < fn_kept_cap; i++) {
+        if (fn_kept[i] != 0) lm_rel_lumart_fn(&fn_kept[i]);
+    }
     if (fn_kept != 0) lumart_free(fn_kept, (uint64_t)fn_kept_cap * sizeof(lumart_fn));
     fn_kept = 0;
     fn_kept_n = fn_kept_cap = 0;
@@ -3940,13 +3936,6 @@ void lumart_end(void) {
     if (keep_table != 0) lumart_free(keep_table, keep_cap * sizeof(lumart_text));
     keep_table = 0;
     keep_used = keep_cap = 0;
-    /* The handle table: the kernel took its watch hooks out before the stop. */
-    if (refs != 0) lumart_free(refs, (uint64_t)refs_cap * sizeof(ref_slot));
-    if (refs_hash != 0) lumart_free(refs_hash, (uint64_t)refs_hash_cap * 4);
-    refs = 0;
-    refs_hash = 0;
-    refs_cap = refs_used = refs_live = refs_free = refs_hash_cap = 0;
-    refs_hooked = 0;
     lumart_scratch_free_all();
     while (pool_pages != 0) {
         char* before = *(char**)pool_pages;
@@ -3957,3 +3946,243 @@ void lumart_end(void) {
     pool_page = 0;
     pool_used = 0;
 }
+
+/* ---------------------------------------------------------------- tests (docs/modding/reference/lumascript/tests.md)
+
+   A test build's lumart.c starts with `#define LUMART_TESTS 1`; a mod's own build has none of this. */
+
+#ifdef LUMART_TESTS
+#include <luma_services.h>
+
+static const LumartTestHost* test_host;
+static const char* test_name = "";
+static uint32_t test_failed;
+static const LumartTest* test_game;
+static uint32_t test_game_count, test_game_at, test_game_passed;
+static int32_t test_game_said;
+
+static uint64_t test_len(const char* s) {
+    uint64_t n = 0;
+    if (s != 0) {
+        while (s[n] != 0) n++;
+    }
+    return n;
+}
+
+static void test_json(lumart_sb* b, const char* s) {
+    lumart_sb_json_str(b, s != 0 ? s : "", test_len(s));
+}
+
+/* The line made in `b`, said in the mod's log (a fact for the harness or the runner); `b` freed. */
+static void test_say(lumart_sb* b) {
+    if (b->ok && b->p != 0) lumart_log(b->p);
+    lumart_sb_free(b);
+}
+
+void lumart_test_expect(const char* rest) {
+    test_failed++;
+    lumart_sb b;
+    lumart_sb_init(&b);
+    lumart_sb_str(&b, "fact expect {\"test\": ");
+    test_json(&b, test_name);
+    lumart_sb_str(&b, ", ");
+    lumart_sb_str(&b, rest);
+    lumart_sb_str(&b, "}");
+    test_say(&b);
+}
+
+/* The running test's end said; 1 when it passed. */
+static int32_t test_said(int32_t status, int32_t stopped) {
+    const char* result = stopped ? "stopped" : status != 0 ? "error" : test_failed != 0 ? "fail" : "pass";
+    lumart_sb b;
+    lumart_sb_init(&b);
+    lumart_sb_str(&b, "fact test {\"name\": ");
+    test_json(&b, test_name);
+    lumart_sb_str(&b, ", \"result\": \"");
+    lumart_sb_str(&b, result);
+    lumart_sb_str(&b, "\", \"failed\": ");
+    lumart_sb_u64(&b, test_failed);
+    lumart_sb_str(&b, "}");
+    test_say(&b);
+    return !stopped && status == 0 && test_failed == 0;
+}
+
+static void test_all_said(const char* kind, uint32_t count, uint32_t passed) {
+    lumart_sb b;
+    lumart_sb_init(&b);
+    lumart_sb_str(&b, "fact tests {\"kind\": \"");
+    lumart_sb_str(&b, kind);
+    lumart_sb_str(&b, "\", \"count\": ");
+    lumart_sb_u64(&b, count);
+    lumart_sb_str(&b, ", \"passed\": ");
+    lumart_sb_u64(&b, passed);
+    lumart_sb_str(&b, "}");
+    test_say(&b);
+}
+
+/* The game tests from test_game_at on: each that ends at once (a function, or a task done in its first step) has
+   started the next from its end; a task that runs on starts it when it ends. */
+static void test_game_next(void) {
+    while (test_game_at < test_game_count) {
+        const uint32_t i = test_game_at;
+        test_name = test_game[i].name;
+        test_failed = 0;
+        const int32_t r = test_game[i].run();
+        if (test_game_at != i || r == 0) return;
+        /* It never ran (no memory for its task, reported): an error, then the next. */
+        (void)test_said(1, 0);
+        test_game_at++;
+    }
+    if (!test_game_said) {
+        test_game_said = 1;
+        test_all_said("game", test_game_count, test_game_passed);
+    }
+}
+
+void lumart_test_end(int32_t status, int32_t stopped) {
+    if (test_game == 0 || test_game_at >= test_game_count) return;
+    if (test_said(status, stopped)) test_game_passed++;
+    test_game_at++;
+    if (!stopped) test_game_next();
+}
+
+void lumart_tests_game(const LumartTest* tests, uint32_t count) {
+    test_game = tests;
+    test_game_count = count;
+    test_game_at = 0;
+    test_game_passed = 0;
+    test_game_said = 0;
+    test_game_next();
+}
+
+void lumart_test_touched(const char* what) {
+    if (test_host != 0) test_host->touched(what);
+}
+
+void lumart_test_table(void* table, uint64_t size, uint32_t major, void (*f)(void)) {
+    LumaServiceTable* base = (LumaServiceTable*)table;
+    void (**fp)(void) = (void (**)(void))(void*)((char*)table + sizeof(LumaServiceTable));
+    const uint64_t n = (size - sizeof(LumaServiceTable)) / sizeof(*fp);
+    for (uint64_t i = 0; i < n; i++) fp[i] = f;
+    base->size = (uint32_t)size;
+    base->major = (uint16_t)major;
+    base->minor = 0xFFFFu;
+}
+
+int64_t lumart_test_option(const LumaMod* mod, const char* key, char* buf, uint64_t size) {
+    (void)mod;
+    return test_host != 0 ? test_host->option(key, buf, size) : -1;
+}
+
+/* The core a plain test's mod is given: its log and reports to the runner, memory from the runner, no game. */
+static void test_core_log(const LumaMod* mod, const char* text) {
+    (void)mod;
+    test_host->say(text);
+}
+
+static void test_core_report(const LumaMod* mod, const char* file, uint32_t line, uint32_t code, const char* const* args,
+                             uint32_t arg_count) {
+    (void)mod;
+    lumart_sb b;
+    lumart_sb_init(&b);
+    lumart_sb_str(&b, "fact error {\"test\": ");
+    test_json(&b, test_name);
+    lumart_sb_str(&b, ", \"file\": ");
+    test_json(&b, file);
+    lumart_sb_str(&b, ", \"line\": ");
+    lumart_sb_u64(&b, line);
+    lumart_sb_str(&b, ", \"code\": ");
+    lumart_sb_u64(&b, code);
+    lumart_sb_str(&b, ", \"args\": [");
+    for (uint32_t i = 0; i < arg_count; i++) {
+        if (i > 0) lumart_sb_str(&b, ", ");
+        test_json(&b, args != 0 ? args[i] : 0);
+    }
+    lumart_sb_str(&b, "]}");
+    test_say(&b);
+}
+
+static void* test_core_alloc(const LumaMod* mod, uint64_t size, uint64_t align) {
+    (void)mod;
+    return test_host->alloc(size, align);
+}
+
+static void test_core_free(const LumaMod* mod, void* p) {
+    (void)mod;
+    if (p != 0) test_host->free(p);
+}
+
+static const LumaFunction* test_core_function(const char* name, const char* signature) {
+    (void)name;
+    (void)signature;
+    return 0;
+}
+
+static int32_t test_core_field(const char* class_name, const char* field, const char* type) {
+    (void)class_name;
+    (void)field;
+    (void)type;
+    return -1;
+}
+
+static int32_t test_core_named(const char* class_name) {
+    (void)class_name;
+    return -1;
+}
+
+static int32_t test_core_is_a(const void* object, int32_t class_number) {
+    (void)object;
+    (void)class_number;
+    return 0;
+}
+
+static const void* test_core_service(const LumaMod* mod, const char* name, uint32_t major, uint32_t minor) {
+    (void)mod;
+    (void)major;
+    (void)minor;
+    test_host->touched(name);
+    return 0;
+}
+
+static int32_t test_core_game_thread(void) {
+    return 1;
+}
+
+int32_t lumart_tests_run(const LumartTestHost* host, void (*begin)(const LumaCore*, const LumaMod*), void (*bind)(void),
+                         int32_t (*prepare)(void), const LumartTest* tests, uint32_t count) {
+    static LumaCore core;
+    if (host == 0 || host->size < sizeof(LumartTestHost)) return 2;
+    test_host = host;
+    __builtin_memset(&core, 0, sizeof core);
+    core.size = sizeof core;
+    core.api = LUMA_API;
+    core.log = test_core_log;
+    core.function = test_core_function;
+    core.field = test_core_field;
+    core.size_of = test_core_named;
+    core.class_of = test_core_named;
+    core.is_a = test_core_is_a;
+    core.service = test_core_service;
+    core.game_thread = test_core_game_thread;
+    core.alloc = test_core_alloc;
+    core.free = test_core_free;
+    core.report = test_core_report;
+    /* The mod's own pointer is never read by the runtime: the core's address stands for it. */
+    begin(&core, (const LumaMod*)(const void*)&core);
+    bind();
+    test_name = "";
+    if (prepare() != 0) {
+        test_all_said("plain", count, 0);
+        return 1;
+    }
+    uint32_t passed = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        test_name = tests[i].name;
+        test_failed = 0;
+        const int32_t status = tests[i].run();
+        if (test_said(status, 0)) passed++;
+    }
+    test_all_said("plain", count, passed);
+    return 0;
+}
+#endif

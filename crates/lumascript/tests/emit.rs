@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The back end on the programs of the corpus, against a kernel build's description:
 //! `LUMA_ROWS=<build>/luma LUMA_TYPES=<build>/luma_types/luma_types.json cargo test -p lumascript --test emit -- --ignored
 //! --nocapture`. Each program the checker passes is written as C; what the back end does not write yet (S0800) is
@@ -64,6 +66,7 @@ fn the_programs_emit_against_a_kernel_build() {
                     let what = d.args.iter().map(|(_, a)| match a {
                         Arg::Text(t) => t.clone(),
                         Arg::Phrase(p) => p.to_string(),
+                        Arg::Phrased(p, v) => format!("{p} {v:?}"),
                     });
                     *missing.entry(what.collect::<Vec<_>>().join(" ")).or_default() += 1;
                 }
@@ -73,7 +76,7 @@ fn the_programs_emit_against_a_kernel_build() {
     }
     eprintln!("written {written}, checker errors {not_checked}");
     let mut by: Vec<_> = missing.into_iter().collect();
-    by.sort_by(|a, b| b.1.cmp(&a.1));
+    by.sort_by_key(|b| std::cmp::Reverse(b.1));
     for (what, n) in by {
         eprintln!("{n:5} {what}");
     }

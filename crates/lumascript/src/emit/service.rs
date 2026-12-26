@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! Calls of a service's functions (docs/modding/language/language.md).
 //!
 //! Each service a mod calls is a kind 5 import (`LUMA_SERVICE(slot, "<name>", "<major>.<minor>")`, docs/modding/language/compiled-form.md
@@ -57,6 +59,8 @@ enum Form {
     LengthOut { narrow: bool, nul: bool },
     /// An array: the `uint32_t*` count after the capacity, with an `int32_t` status (`mods.needing`).
     Count,
+    /// A text of the room the comment gives, with its NUL (`mods.session_hash`): one call, the text up to its 0.
+    Room(u64),
 }
 
 /// Where an out buffer's arguments go in the argument list, filled when the call is written (twice: once to ask the
@@ -188,6 +192,25 @@ impl Gen<'_> {
                 "    if (ev->data == 0 || ev->data_size == 0) return;\n    if ({fill}) {{\n        r->status.some = 1;\n        r->status.value = LUMA_E_MEMORY;\n    }}{copy}\n"
             ));
         }
+        // A picture's take (system.clipboard's take_image): the value is `width << 32 | height`, the take a status
+        // that fills width x height x 4 bytes of RGBA. The sides are checked against the header's most before any
+        // memory is asked for, so a damaged value never sizes a block.
+        let picture = |c: &str| c.contains("value = width << 32 | height");
+        if let (Some(STy::Bytes), Some(take)) = (&data, &take) {
+            let (r, ps) = (&take.c.result, &take.c.params);
+            let said = face.events.get(kind).map(|(_, c)| c.clone()).unwrap_or_default();
+            if r.base == "int32_t" && r.ptrs == 0 && ps.len() == 4 && picture(&said) {
+                let buf = c_text(&ps[2].ty);
+                body.push_str(&format!(
+                    "    const uint64_t w = ev->value >> 32, h = ev->value & 0xffffffffull;\n    if (w == 0 || h == 0 || w > 8192u || h > 8192u) return;\n    const uint64_t want = w * h * 4u;\n    lumart_bytes b = 0;\n    int32_t got = LUMA_E_MEMORY;\n    if (lumart_list_own(&b, &lumart_u8, want, file, line) == 0) {{\n        got = {slot}->{}(luma_rt_self, ev->handle, ({buf})lumart_bytes_p(b), want);\n    }}\n    if (got == LUMA_OK) {{\n        b->len = want;\n        r->data = b;\n        return;\n    }}\n    r->status.some = 1;\n    r->status.value = got;\n    lm_rel_lumart_bytes(&b);\n",
+                    take.name
+                ));
+                self.protos.push(format!("{head};"));
+                self.closures.push_str(&format!("{head} {{\n{body}}}\n"));
+                self.svc_events.insert(key, name.clone());
+                return Some(name);
+            }
+        }
         if let (Some(data), Some(take)) = (data, take) {
             let (r, ps) = (&take.c.result, &take.c.params);
             if !(r.base == "int64_t" && r.ptrs == 0 && ps.len() == 4) {
@@ -214,20 +237,23 @@ impl Gen<'_> {
 
     /// A request's trampoline, `void lm_evt_<m>_<n>(void* user, const LumaEvent* ev)`: the record filled, then the
     /// closure `user` called with it as `callback_trampoline` calls (a script error in it ends that call only); the
-    /// record given back after. The closure is kept until the mod ends (lumart_fn_keep), past the request's end.
+    /// record given back after, then the closure's count the call took for this request: a request has one event
+    /// (luma_services.h: closed after its event), so a closure made for each request is not kept past it (M-137).
     fn event_trampoline(&mut self, m: usize, service: &str, kind: &str, slot: &str, file: &str, line: u32) -> Option<String> {
         let record = Ty::Service { service: service.to_string(), name: format!("{}Event", case_name(&kind.to_ascii_uppercase())) };
         let rc = self.c_type(&record)?;
         let fill = self.event_fill(service, kind, slot)?;
-        let cast = self.fn_cast(&[record], &Ty::Unit)?;
+        let cast = self.fn_cast(std::slice::from_ref(&record), &Ty::Unit)?;
         let n = self.closure_n;
         self.closure_n += 1;
         let name = format!("lm_evt_{m}_{n}");
         let head = format!("void {name}(void* user, const LumaEvent* ev)");
         let rel = if super::counted(&rc) { format!("\n    lm_rel_{rc}(&r);") } else { String::new() };
+        let call = self.fn_value_call("f", std::slice::from_ref(&record), &["r".to_string()], "0", &format!("(void)(({cast})(f->code))(f, r);"))?;
+        let call: String = call.iter().map(|l| format!("\n    {l}")).collect();
         self.protos.push(format!("{head};"));
         self.closures.push_str(&format!(
-            "{head} {{\n    lumart_fn f = (lumart_fn)user;\n    {rc} r = ({rc}){{0}};\n    {fill}(&r, ev, {}, {line}u);\n    (void)(({cast})(f->code))(f, r);{rel}\n}}\n",
+            "{head} {{\n    lumart_fn f = (lumart_fn)user;\n    {rc} r = ({rc}){{0}};\n    {fill}(&r, ev, {}, {line}u);{call}{rel}\n    lm_rel_lumart_fn(&f);\n}}\n",
             c_string(file)
         ));
         Some(name)
@@ -373,6 +399,81 @@ impl Gen<'_> {
                 }
                 continue;
             }
+            // Rows of a fixed count in the struct (`char stars[8][96]`, `float v[3][3]`): every row read, as text up to
+            // its first 0 or as a vector; written back row by row, no more rows than the struct has, a text with its
+            // 0 fitting its row (S0908).
+            if let STy::List(item) = t {
+                let ct = self.c_type(&service_sty(service, t))?;
+                let desc = self.desc(&service_sty(service, item))?;
+                members.push(format!("    {ct} {f};"));
+                parts.push((f.clone(), ct.clone()));
+                let rows = format!("(sizeof s->{f} / sizeof s->{f}[0])");
+                let rows_d = format!("(sizeof d->{f} / sizeof d->{f}[0])");
+                let (fname, len) = (c_string(&shown), c_string(&format!("{f}.len()")));
+                match &**item {
+                    STy::Text => {
+                        body.push_str(&format!(
+                            "    for (uint64_t i = 0; i < {rows}; i++) {{
+        lumart_text e = 0;
+        uint64_t n = 0;
+        while (n < sizeof s->{f}[i] && s->{f}[i][n] != 0) n++;
+        if (lumart_text_make(&e, s->{f}[i], n, file, line) != 0 || lumart_list_push(&d->{f}, {desc}, &e, file, line) != 0) {{ lm_rel_lumart_text(&e); return 1; }}
+        lm_rel_lumart_text(&e);
+    }}
+"
+                        ));
+                        let (param, whole) = (c_string(f), c_string(&format!("{shown}.{f}")));
+                        back.push_str(&format!(
+                            "    {{
+        const uint64_t rows = lumart_list_n(s->{f});
+        if (rows > {rows_d}) return lumart_wrong_length(file, line, {fname}, {len}, rows, {rows_d});
+        for (uint64_t i = 0; i < rows; i++) {{
+            const lumart_text one = *(const lumart_text*)lumart_list_at(s->{f}, i);
+            const char* t = lumart_text_cstr(one, file, line, {fname}, {param});
+            if (t == 0) return 1;
+            const uint64_t n = lumart_text_n(one);
+            if (n >= sizeof d->{f}[i]) {{
+                char room[32] = \"char[\";
+                uint64_t v = sizeof d->{f}[i], k = 5, w = 1;
+                while (w * 10 <= v) w *= 10;
+                for (; w > 0; w /= 10) room[k++] = (char)('0' + (v / w) % 10);
+                room[k] = ']';
+                const char* const a[2] = {{{whole}, room}};
+                return lumart_raise(file, line, 908, 2, a);
+            }}
+            __builtin_memcpy(d->{f}[i], t, n);
+        }}
+    }}
+"
+                        ));
+                    }
+                    STy::Vec(n) => {
+                        let parts_of: Vec<String> = (0..usize::from(*n)).map(|k| format!("s->{f}[i][{k}]")).collect();
+                        body.push_str(&format!(
+                            "    for (uint64_t i = 0; i < {rows}; i++) {{
+        lm_vec{n} e = {{{}}};
+        if (lumart_list_push(&d->{f}, {desc}, &e, file, line) != 0) return 1;
+    }}
+",
+                            parts_of.join(", ")
+                        ));
+                        let sets: String = (0..usize::from(*n)).map(|k| format!("            d->{f}[i][{k}] = e->{};
+", ["x", "y", "z", "w"][k])).collect();
+                        back.push_str(&format!(
+                            "    {{
+        const uint64_t rows = lumart_list_n(s->{f});
+        if (rows > {rows_d}) return lumart_wrong_length(file, line, {fname}, {len}, rows, {rows_d});
+        for (uint64_t i = 0; i < rows; i++) {{
+            const lm_vec{n}* e = (const lm_vec{n}*)lumart_list_at(s->{f}, i);
+{sets}        }}
+    }}
+"
+                        ));
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
             // An actor is kept as a handle (a view is not kept, language rule 3): read back as the view while the object
             // lives, S0903 once it has gone; given to the service as null then (the service refuses it, reported).
             let ct = if *t == STy::Actor { "lumart_ref".to_string() } else { self.c_type(&service_sty(service, t))? };
@@ -458,9 +559,10 @@ impl Gen<'_> {
     pub(super) fn text_struct_fields(&self, service: &str, name: &str) -> Option<Vec<(String, STy)>> {
         let fields = self.game.services.faces.get(service)?.structs.get(name)?;
         // A list field's items are this face's structs, plain or text structs themselves (svc::FieldPtr::List).
+        // Rows of a fixed count in the struct itself (`char stars[8][96]`, `float v[3][3]`): texts or vectors.
         let item_ok = |t: &STy| match t {
             STy::Struct(n) => self.service_struct(service, n).is_some() || self.text_struct_fields(service, n).is_some(),
-            STy::Number(_) => true,
+            STy::Number(_) | STy::Text | STy::Vec(_) => true,
             _ => false,
         };
         let plain = fields.iter().all(|(_, t)| match t {
@@ -616,7 +718,7 @@ impl Gen<'_> {
         let record = Ty::Service { service: service.to_string(), name: "Event".into() };
         let rc = self.c_type(&record)?;
         let fill = self.stream_fill(service, slot)?;
-        let cast = self.fn_cast(&[record], &Ty::Unit)?;
+        let cast = self.fn_cast(std::slice::from_ref(&record), &Ty::Unit)?;
         let n = self.closure_n;
         self.closure_n += 1;
         let name = format!("lm_evs_{m}_{n}");
@@ -626,9 +728,11 @@ impl Gen<'_> {
         // own record; a round whose fill fails (nothing left to take, no memory) ends them.
         let each: Vec<String> = self.game.services.faces.get(service)?.stream.values().filter(|k| k.each).map(|k| format!("ev->kind == {}u", k.number)).collect();
         let rounds = if each.is_empty() { "1".to_string() } else { format!("(({}) && ev->value > 1) ? ev->value : 1", each.join(" || ")) };
+        let call = self.fn_value_call("f", std::slice::from_ref(&record), &["r".to_string()], "0", &format!("(void)(({cast})(f->code))(f, r);"))?;
+        let call: String = call.iter().map(|l| format!("\n            {l}")).collect();
         self.protos.push(format!("{head};"));
         self.closures.push_str(&format!(
-            "{head} {{\n    lumart_fn f = (lumart_fn)user;\n    const uint64_t n = {rounds};\n    for (uint64_t i = 0; i < n; i++) {{\n        {rc} r = ({rc}){{0}};\n        const uint8_t ok = {fill}(&r, ev, {}, {line}u);\n        if (ok) (void)(({cast})(f->code))(f, r);{rel}\n        if (!ok) break;\n    }}\n}}\n",
+            "{head} {{\n    lumart_fn f = (lumart_fn)user;\n    const uint64_t n = {rounds};\n    for (uint64_t i = 0; i < n; i++) {{\n        {rc} r = ({rc}){{0}};\n        const uint8_t ok = {fill}(&r, ev, {}, {line}u);\n        if (ok) {{{call}\n        }}{rel}\n        if (!ok) break;\n    }}\n}}\n",
             c_string(file)
         ));
         Some(name)
@@ -705,7 +809,7 @@ impl Gen<'_> {
         if self.service_struct(service, name).is_none() && self.text_struct_fields(service, name).is_some() {
             return self.text_struct_lit(fx, e, args, service, name);
         }
-        let Some((c, fields)) = self.service_struct(service, name) else { return self.not_yet(fx, e, "a literal of this service struct") };
+        let Some((c, fields)) = self.service_struct(service, name) else { return self.not_yet(fx, e, ny!("ServiceStructLiteral")) };
         let mut sets = Vec::new();
         for (ident, value) in args {
             let fty = fields.iter().find(|(n, _)| *n == ident.name).map(|f| f.1.clone()).ok_or_else(lost)?;
@@ -796,8 +900,11 @@ impl Gen<'_> {
             });
         }
         let head = format!("void {name}({})", head.join(", "));
+        let plain = format!("(void)(({cast})(f->code))({});", pass.join(", "));
+        let call = self.fn_value_call("f", &tys, &pass[1..], "0", &plain)?;
+        let call: String = call.iter().map(|l| format!("\n    {l}")).collect();
         self.protos.push(format!("{head};"));
-        self.closures.push_str(&format!("{head} {{\n    lumart_fn f = (lumart_fn)user;\n    (void)(({cast})(f->code))({});\n}}\n", pass.join(", ")));
+        self.closures.push_str(&format!("{head} {{\n    lumart_fn f = (lumart_fn)user;{call}\n}}\n"));
         Some(name)
     }
 
@@ -813,8 +920,19 @@ impl Gen<'_> {
         let slot = format!("lm_svc_{}", self.svc_slots.len());
         self.svc_slots.insert(
             service.to_string(),
-            SvcSlot { slot: slot.clone(), table: format!("Luma{}Service", camel(service)), header: face.header.clone(), version: face.version.clone() },
+            SvcSlot { slot: slot.clone(), table: format!("Luma{}Service", camel(service)), header: face.header.clone(), major: face.major().to_string(), minor: 0 },
         );
+        Some(slot)
+    }
+
+    /// The table slot of a service whose function `function` the mod calls: the import asks the service at the minor
+    /// that added it at least, so the mod loads on every game that has what it calls (M-116).
+    pub(super) fn service_for(&mut self, service: &str, function: &str) -> Option<String> {
+        let slot = self.service_slot(service)?;
+        let since = self.game.services.faces.get(service).map_or(0, |f| f.since(function));
+        if let Some(s) = self.svc_slots.get_mut(service) {
+            s.minor = s.minor.max(since);
+        }
         Some(slot)
     }
 
@@ -905,6 +1023,12 @@ impl Gen<'_> {
                 Gives::Request { handle, .. } | Gives::Stream { handle: Some(handle) } => Ok(handle.clone()),
                 _ => Err(lost()),
             };
+            if let Some(room) = buffer.then(|| crate::svc::fixed_text_room(&f.comment, ps, i, &f.c.result)).flatten() {
+                let ty = out_ty(&passes)?;
+                passes.push(Pass::Buffer { ty, form: Form::Room(room) });
+                i += 2;
+                continue;
+            }
             if buffer {
                 // The twin of make_fn's buffer: a `uint64_t* length` after the size is the buffer's, no out.
                 let length = length_out(ps, i);
@@ -967,7 +1091,7 @@ impl Gen<'_> {
         }
         // Every type a pass names must be written.
         if passes.iter().filter(|p| matches!(p, Pass::Buffer { .. })).count() > 1 {
-            return self.not_yet(fx, e, "a service function giving two out buffers");
+            return self.not_yet(fx, e, ny!("ServiceTwoOut"));
         }
         for p in &passes {
             let tys = match p {
@@ -984,17 +1108,16 @@ impl Gen<'_> {
                     _ => false,
                 };
                 if !self.service_ty_written(service, ty) || (in_callback && text_struct) {
-                    let what = format!("a service function taking or giving {}", sty_text(ty));
-                    return self.not_yet(fx, e, &what);
+                    let what = ny!("ServiceTakingGiving", "type" => sty_text(ty));
+                    return self.not_yet(fx, e, what);
                 }
             }
         }
-        let Some(slot) = self.service_slot(service) else { return self.not_yet(fx, e, "a service its header gives no version") };
+        let Some(slot) = self.service_for(service, name) else { return self.not_yet(fx, e, ny!("ServiceNoVersion")) };
         // A service that needs a permission, used by a library while it runs for another mod: the player's answer for
-        // that mod counts (lumart_for_caller).
+        // that mod counts (lumart_for_caller), at the version that has this function.
         if let Some(face) = self.game.services.faces.get(service).filter(|f| f.permission.is_some()) {
-            let (major, minor) = face.version.split_once('.').ok_or_else(lost)?;
-            fx.fail_if(&format!("lumart_for_caller({}, {major}u, {minor}u) != 0", c_string(service)));
+            fx.fail_if(&format!("lumart_for_caller({}, {}u, {}u) != 0", c_string(service), face.major(), face.since(name)));
         }
         // The arguments, positional then by name; a service's parameters have no defaults. A waited request is given no
         // closure (the checker took it out of the parameters).
@@ -1030,6 +1153,8 @@ impl Gen<'_> {
         // A waited request's box, frame type, step and task, set up just before the call (after every argument that
         // may end the statement).
         let mut wait_box: Option<(String, String, String, String, String)> = None;
+        // A request's closure, with the count its one event gives back.
+        let mut request_fn: Option<String> = None;
         let mut k = 0;
         for (pi, p) in passes.iter().enumerate() {
             match p {
@@ -1045,7 +1170,7 @@ impl Gen<'_> {
                     let from = self.ty(m, x);
                     let v = self.coerce(fx, &v, &from, &to, x.at)?;
                     let Some(tramp) = self.stream_trampoline(m, service, &slot, &fx.file.clone(), x.at.line) else {
-                        return self.not_yet(fx, e, "a stream whose events' fields or takes are not written yet");
+                        return self.not_yet(fx, e, ny!("StreamNotWritten"));
                     };
                     let (file, line) = (c_string(&fx.file), x.at.line);
                     let keep = |f: &str| format!("lumart_fn_keep({f}, {file}, {line}u) != 0");
@@ -1068,9 +1193,9 @@ impl Gen<'_> {
                     if waited {
                         let data = self.event_kind(service, &format!("{}Event", case_name(&kind.to_ascii_uppercase()))).ok_or_else(lost)?.1;
                         let r = data.map_or(Ty::Int(crate::game::Scalar::U64), |d| service_sty(service, &d));
-                        let Some((bt, ft, step)) = self.waited_parts(&Ty::Opt(Box::new(r))) else { return self.not_yet(fx, e, "a waited request of this value") };
+                        let Some((bt, ft, step)) = self.waited_parts(&Ty::Opt(Box::new(r))) else { return self.not_yet(fx, e, ny!("WaitedRequest")) };
                         let Some(tramp) = self.waited_trampoline(m, service, &kind, &slot, &bt, &fx.file.clone(), e.at.line) else {
-                            return self.not_yet(fx, e, "a request whose event's take its value does not size");
+                            return self.not_yet(fx, e, ny!("RequestTakeSize"));
                         };
                         let bx = fx.fresh("lumart_bytes");
                         let task = fx.fresh("lumart_task");
@@ -1088,10 +1213,11 @@ impl Gen<'_> {
                     let v = self.coerce(fx, &v, &from, &to, x.at)?;
                     let f = fx.temp("lumart_fn", &v);
                     let Some(tramp) = self.event_trampoline(m, service, &kind, &slot, &fx.file.clone(), x.at.line) else {
-                        return self.not_yet(fx, e, "a request whose event's take its value does not size");
+                        return self.not_yet(fx, e, ny!("RequestTakeSize"));
                     };
-                    let cond = format!("lumart_fn_keep({f}, {}, {}u) != 0", c_string(&fx.file), x.at.line);
-                    fx.fail_if(&cond);
+                    // A count for the request's event, given back by its trampoline (or below, when refused).
+                    fx.emit(format!("lm_ret_lumart_fn(&{f});"));
+                    request_fn = Some(f.clone());
                     list.push(format!("((LumaEventFn){tramp})"));
                     list.push(format!("(void*){f}"));
                 }
@@ -1116,7 +1242,7 @@ impl Gen<'_> {
                             (ArgForm::Ref, true) => format!("({t}.some ? &{cs} : 0)"),
                             (ArgForm::Ref, false) => format!("&{cs}"),
                             (ArgForm::Value, false) => cs,
-                            _ => return self.not_yet(fx, e, "a text struct passed this way"),
+                            _ => return self.not_yet(fx, e, ny!("TextStructPassed")),
                         });
                         continue;
                     }
@@ -1246,7 +1372,7 @@ impl Gen<'_> {
                                     list.push(format!("({t} != 0 ? (const void*)lumart_bytes_p({t}) : (const void*)0)"));
                                     list.push(format!("lumart_list_n({t})"));
                                 }
-                                _ => return self.not_yet(fx, e, "a service function taking bytes"),
+                                _ => return self.not_yet(fx, e, ny!("ServiceTakesBytes")),
                             }
                         }
                         // A compound literal: the array lives to the end of the block the call is in.
@@ -1354,6 +1480,13 @@ impl Gen<'_> {
             let (file, line) = (c_string(&fx.file), e.at.line);
             for (lp, ln, lb) in &lent {
                 fx.fail_if(&format!("{st} == LUMA_OK && lumart_bytes_from(&{lb}, {lp}, {ln}, {file}, {line}u) != 0"));
+            }
+        }
+        // A request refused (no event will come): its closure's count given back (M-137).
+        if let Some(f) = &request_fn {
+            match &st {
+                Some(st) => fx.emit(format!("if ({st} != LUMA_PENDING && {st} != LUMA_OK) {{ lumart_fn lm_k = {f}; lm_rel_lumart_fn(&lm_k); }}")),
+                None => return Err(lost()),
             }
         }
         // A request refused (no event will come): the box is done with nothing in it, the trampoline's count given back.
@@ -1537,10 +1670,23 @@ impl Gen<'_> {
             fx.emit("}".into());
             return Ok((st, l));
         }
+        if let Form::Room(room) = form {
+            if *ty != STy::Text || !(result.base == "int32_t" && result.ptrs == 0) {
+                return Err(lost());
+            }
+            let (b, n) = (fx.fresh("lumart_bytes"), fx.fresh("uint64_t"));
+            fx.fail_if(&format!("lumart_list_own(&{b}, &lumart_u8, {room}u, {file}, {line}u) != 0"));
+            let st = fx.temp("int32_t", &call(&format!("(char*)lumart_bytes_p({b}), {room}u")));
+            let p = format!("((const char*)lumart_bytes_p({b}))");
+            fx.emit(format!("if ({st} == LUMA_OK) {{ {n} = 0; while ({n} < {room}u && {p}[{n}] != 0) {n}++; }}"));
+            let t = fx.fresh("lumart_text");
+            fx.fail_if(&format!("{st} == LUMA_OK && lumart_text_make(&{t}, {p}, {n}, {file}, {line}u) != 0"));
+            return Ok((st, t));
+        }
         let (length, nul, narrow) = match form {
             Form::Result { nul } => (false, nul, false),
             Form::LengthOut { narrow, nul } => (true, nul, narrow),
-            Form::Count => return Err(lost()),
+            Form::Count | Form::Room(_) => return Err(lost()),
         };
         let b = fx.fresh("lumart_bytes");
         let width = if narrow { "uint32_t" } else { "uint64_t" };
@@ -1696,12 +1842,13 @@ impl Gen<'_> {
         for (name, s) in &self.svc_slots {
             h.push_str(&format!("#include \"{}\"\n", s.header));
             c.push_str(&format!("const {}* {};\n", s.table, s.slot));
+            let version = s.version();
             let row = if optional.contains(name) {
-                format!("{{LUMA_IMPORT_SERVICE, LUMA_OPTIONAL, {}, {}, &{}, 0, 0, 0}}", c_string(name), c_string(&s.version), s.slot)
+                format!("{{LUMA_IMPORT_SERVICE, LUMA_OPTIONAL, {}, {}, &{}, 0, 0, 0}}", c_string(name), c_string(&version), s.slot)
             } else {
-                format!("LUMA_SERVICE({}, {}, {})", s.slot, c_string(name), c_string(&s.version))
+                format!("LUMA_SERVICE({}, {}, {})", s.slot, c_string(name), c_string(&version))
             };
-            rows.push((name.clone(), s.version.clone(), 105, row));
+            rows.push((name.clone(), version, 105, row));
         }
         for s in self.svc_slots.values() {
             h.push_str(&format!("extern const {}* {}; /* the service's table */\n", s.table, s.slot));
@@ -1710,12 +1857,20 @@ impl Gen<'_> {
     }
 }
 
-/// A service called: its slot, table type, header and version.
+/// A service called: its slot, table type, header, and the version its import asks: the header's major, and the
+/// highest minor of the functions the mod calls (`service_for`).
 pub(super) struct SvcSlot {
     pub slot: String,
     pub table: String,
     pub header: String,
-    pub version: String,
+    pub major: String,
+    pub minor: u32,
+}
+
+impl SvcSlot {
+    pub fn version(&self) -> String {
+        format!("{}.{}", self.major, self.minor)
+    }
 }
 
 fn c_text(t: &CT) -> String {

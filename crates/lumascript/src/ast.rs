@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
+// SPDX-License-Identifier: GPL-3.0-only
 //! The syntax tree of one LumaScript file (language appendix G). It keeps every name, literal and place as written;
 //! what they mean (types, the game's names, content) is the checker's, which reads this tree.
 
@@ -194,6 +196,14 @@ pub enum OnEvent {
     Step(Option<Param>),
     Option(Ident),
     Stage(StrLit),
+    /// `on stage ready`: once a stage, the first frame the set `stage` holds and the scenario's opening is over.
+    StageReady,
+    /// `on stage ended`: once, the first frame a stage whose `on stage ready` ran no longer holds `stage`.
+    StageEnded,
+    /// `on player ready`: once a stage, the first frame after it is ready that the set `player` holds.
+    PlayerReady,
+    /// `on play`: every frame time says PLAY and the set `player` holds.
+    Play,
     Draw(Vec<Ident>),
     Layers(Type),
     /// `<module>.<event> [(names)]`; `ty` the type written on the first name (`on mods.stopped(e:
@@ -208,6 +218,15 @@ impl OnEvent {
         let OnEvent::Event { path, ty, .. } = self else { return false };
         let named = matches!(path.as_slice(), [a, b] if a.name == "mods" && b.name == "stopped");
         let plain = ty.as_ref().is_none_or(|t| t.optional == 0 && matches!(&t.kind, TypeKind::Named { parts, args, .. } if args.is_empty() && parts.len() == 1 && parts[0].name == "u64"));
+        named && plain
+    }
+
+    /// `on mods.cut(name)` (docs/modding/concepts/when-a-mod-fails.md, "Code cut short"): a fault in another mod's code
+    /// ended a call of this mod's code; `name: text` is the export it was in, or "".
+    pub fn is_kit_cut(&self) -> bool {
+        let OnEvent::Event { path, ty, .. } = self else { return false };
+        let named = matches!(path.as_slice(), [a, b] if a.name == "mods" && b.name == "cut");
+        let plain = ty.as_ref().is_none_or(|t| t.optional == 0 && matches!(&t.kind, TypeKind::Named { parts, args, .. } if args.is_empty() && parts.len() == 1 && parts[0].name == "text"));
         named && plain
     }
 }
@@ -287,7 +306,8 @@ pub enum StmtKind {
     Go(Vec<Ident>),
     Defer(Box<Stmt>),
     Log { fact: Option<Expr>, value: Expr },
-    Expect(Expr),
+    /// `expect <value>`: the value and its text as written (what a failed expect shows).
+    Expect { value: Expr, text: String },
     /// `fail <text>`: the function ends with a script error of the mod's own words (S0921).
     Fail(Expr),
     Guard { conds: Vec<Cond>, otherwise: Block },
@@ -386,6 +406,9 @@ pub enum ExprKind {
     Unwrap(Box<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
+    /// `optional <game call>`: the call when the game has the function (its row LUMA_OPTIONAL unless a plain call
+    /// of it needs it anyway); its result as an option, none when the game lacks it (true or false for no result).
+    Optional(Box<Expr>),
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
     /// `wait n [frames|seconds]`.
     Wait { amount: Box<Expr>, unit: Option<WaitUnit> },
