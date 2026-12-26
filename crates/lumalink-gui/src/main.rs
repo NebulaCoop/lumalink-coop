@@ -327,11 +327,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
         Job::Convert { folder, accept_losses } => {
             let given = lumalink_core::convert::Given { name: None, authors: vec![], accept_losses, base: None };
             match jobs::convert(path, &folder, &given, inputs)? {
-                Convert::Losses(losses) => {
-                    let mut lines: Vec<Line> = losses.0.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)).collect();
-                    lines.push(Line::words(losses.to_string(), RED));
-                    (lines, None)
-                }
+                Convert::Losses(losses) => (losses_lines(&losses), None),
                 Convert::NeedsGame(why) => (needs_game(&why), None),
                 Convert::Done { converted, report: r } => {
                     let mut lines: Vec<Line> = converted
@@ -343,7 +339,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
                             lumalink_core::plan::Level::Blocked => Line::words(format!("{}: {}", say!("LumaLink.Level.Error"), n.text), RED),
                         })
                         .collect();
-                    lines.extend(converted.left_out.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)));
+                    lines.extend(left_out(&converted.left_out));
                     lines.push(Line::words(lumalink_core::convert::done_line(&folder, &converted), GREEN));
                     lines.extend(report(&r, Some(&folder)));
                     (lines, Some(folder))
@@ -356,11 +352,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
             let folder = work.path().join(&stem);
             let given = lumalink_core::convert::Given { name: None, authors: vec![], accept_losses, base: None };
             match jobs::convert(path, &folder, &given, inputs)? {
-                Convert::Losses(losses) => {
-                    let mut lines: Vec<Line> = losses.0.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)).collect();
-                    lines.push(Line::words(say!("LumaLink.Window.Losses", switch = say!("LumaLink.Window.AcceptLosses")), RED));
-                    (lines, None)
-                }
+                Convert::Losses(losses) => (losses_lines(&losses), None),
                 Convert::NeedsGame(why) => (needs_game(&why), None),
                 Convert::Done { converted, .. } => {
                     let mut lines: Vec<Line> = converted
@@ -372,7 +364,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
                             _ => Line::words(format!("{}: {}", say!("LumaLink.Level.Error"), n.text), RED),
                         })
                         .collect();
-                    lines.extend(converted.left_out.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)));
+                    lines.extend(left_out(&converted.left_out));
                     let (r, outcome) = jobs::pack(&folder, Some(luma.clone()), inputs)?;
                     let (packed, made) = pack_lines(&r, outcome, None);
                     lines.extend(packed);
@@ -491,6 +483,18 @@ fn mod_id(name: &str) -> String {
 /// amber, not red: nothing is wrong with the mod.
 fn needs_game(why: &lumalink_core::convert::NeedsGame) -> Vec<Line> {
     vec![Line::words(why.to_string(), AMBER), Line::words(say!("LumaLink.Window.GiveGame"), AMBER)]
+}
+
+/// The files a conversion left out, or would, in groups by their reason.
+fn left_out(files: &[(String, String)]) -> Vec<Line> {
+    lumalink_core::convert::left_out_lines(files).into_iter().map(|line| Line::words(line, AMBER)).collect()
+}
+
+/// A conversion that waits for the maker to leave files out: which and why, and the window's switch that does it.
+fn losses_lines(losses: &lumalink_core::convert::Losses) -> Vec<Line> {
+    let mut lines = left_out(&losses.0);
+    lines.push(Line::words(say!("LumaLink.Window.Losses", switch = say!("LumaLink.Window.AcceptLosses")), RED));
+    lines
 }
 
 /// A mod folder's code built (`lumalink build`, every platform) with the target's names; its lines and whether it

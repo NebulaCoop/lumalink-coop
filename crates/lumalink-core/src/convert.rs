@@ -82,6 +82,35 @@ impl std::error::Error for Losses {}
 #[derive(Debug)]
 pub struct NeedsGame(pub String);
 
+/// The files of one reason said by name; the rest are counted.
+const LEFT_OUT_SAID: usize = 20;
+
+/// The lines that say which files are left out and why. Files left out for one reason are one group, the reason once
+/// and the files under it, so what a pack of thousands leaves out is read at a glance (the window and the command
+/// line say it with these; source/convert-report.md names every file).
+pub fn left_out_lines(left_out: &[(String, String)]) -> Vec<String> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (path, why) in left_out {
+        match groups.iter_mut().find(|(w, _)| w == why) {
+            Some((_, paths)) => paths.push(path),
+            None => groups.push((why, vec![path])),
+        }
+    }
+    let mut lines = Vec::new();
+    for (why, paths) in groups {
+        if let [path] = paths[..] {
+            lines.push(say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            continue;
+        }
+        lines.push(say!("LumaLink.Convert.LeftOutGroup", count = paths.len(), why = why));
+        lines.extend(paths.iter().take(LEFT_OUT_SAID).map(|path| format!("    {path}")));
+        if paths.len() > LEFT_OUT_SAID {
+            lines.push(format!("    {}", say!("LumaLink.Convert.LeftOutMore", count = paths.len() - LEFT_OUT_SAID)));
+        }
+    }
+    lines
+}
+
 /// The names of a list said in one line; the rest is "...".
 const NAMES_SAID: usize = 5;
 
@@ -663,6 +692,14 @@ pub fn convert(input: &Path, folder: &Path, store: Option<&GameStore>, given: &G
             }
             layout.pack = crate::texture_pack::scan_with(&root, &also);
         }
+        // A pack whose files all have the game's names has nothing else to be known by: a mod with a patch or files for
+        // the disc is that mod, and its pictures are its own.
+        if layout.pack.is_none() && layout.patches.is_empty() && layout.files_root.is_none() {
+            let names = store.map(|s| crate::texture_pack::store_names(&s.path)).unwrap_or_default();
+            if !names.is_empty() || !layout.loose.iter().any(|p| crate::layout::is_game_file(&p.to_string_lossy())) {
+                layout.pack = crate::texture_pack::scan_own(&root, &names);
+            }
+        }
         let plan = crate::plan::build(&layout, game_id, store)?;
         Ok((layout, plan))
     });
@@ -755,10 +792,26 @@ pub fn write(input: &Path, layout: &Layout, plan: &Plan, store: Option<&GameStor
             failed.push(loss);
         }
     }
+    let failed_paths: BTreeSet<String> = failed.iter().map(|(p, _)| p.clone()).collect();
+    // A texture pack: its textures under the game's names, in the base layer (decision 3).
+    let pack = layout.pack.as_ref();
+    let textures = match pack {
+        Some(pack) => {
+            let names = store.map(|s| crate::texture_pack::store_names(&s.path)).unwrap_or_default();
+            // A resource pack's textures before the loose ones, as when Dolphin installs the pack.
+            let mut roots: Vec<(std::path::PathBuf, String)> = pack.also.clone();
+            roots.push((pack.folder.clone(), String::new()));
+            let folders: Vec<std::path::PathBuf> = roots.iter().map(|(f, _)| f.clone()).collect();
+            let more = !layout.patches.is_empty() || layout.files_root.is_some() || plan.file_count() != 0;
+            crate::texture_pack::plan_pack(&roots, &names, more, move |p| texture_wanted(p, &folders))?
+        }
+        None => crate::texture_pack::Conversion::default(),
+    };
+    // All that would be left out is said at once, before anything is written.
+    failed.extend(textures.left_out.iter().cloned());
     if !failed.is_empty() && !given.accept_losses {
         return Err(Losses(failed).into());
     }
-    let failed_paths: BTreeSet<String> = failed.iter().map(|(p, _)| p.clone()).collect();
     out.left_out = failed;
     for (name, _, files, _) in &layers {
         let mut skip = failed_paths.clone();
@@ -773,25 +826,15 @@ pub fn write(input: &Path, layout: &Layout, plan: &Plan, store: Option<&GameStor
         }
     }
 
-    // A texture pack: its textures under the game's names, in the base layer (decision 3).
-    let pack = layout.pack.as_ref();
-    if let Some(pack) = pack {
-        let names = store.map(|s| crate::texture_pack::store_names(&s.path)).unwrap_or_default();
-        // A resource pack's textures before the loose ones, as when Dolphin installs the pack.
-        let mut roots: Vec<(std::path::PathBuf, String)> = pack.also.clone();
-        roots.push((pack.folder.clone(), String::new()));
-        let folders: Vec<std::path::PathBuf> = roots.iter().map(|(f, _)| f.clone()).collect();
-        let made = crate::texture_pack::convert_into(&roots, &names, &building.join("layers/base/textures"), move |p| texture_wanted(p, &folders))?;
-        if !made.left_out.is_empty() && !given.accept_losses {
-            return Err(Losses(made.left_out).into());
-        }
-        out.textures = made.written;
-        out.left_out.extend(made.left_out);
-        if !made.kept.is_empty() {
-            out.notes.push(Note { level: Level::Info, text: say!("LumaLink.Convert.TexturesKept", count = made.kept.len()) });
-        }
-        if !made.shadowed.is_empty() {
-            out.notes.push(Note { level: Level::Info, text: say!("LumaLink.Convert.TexturesShadowed", count = made.shadowed.len()) });
+    textures.write(&building.join("layers/base/textures"))?;
+    out.textures = textures.written;
+    for (count, id) in [
+        (textures.kept.len(), "LumaLink.Convert.TexturesKept"),
+        (textures.shadowed.len(), "LumaLink.Convert.TexturesShadowed"),
+        (textures.pictures, "LumaLink.Convert.Pictures"),
+    ] {
+        if count != 0 {
+            out.notes.push(Note { level: Level::Info, text: crate::text::say(id, &[("count", &count)]) });
         }
     }
 
@@ -831,9 +874,9 @@ pub fn write(input: &Path, layout: &Layout, plan: &Plan, store: Option<&GameStor
         // Every file was left out: each is said with what left it out (a layer the cook could not write, say), not
         // only that nothing remains.
         let mut said = waits.as_ref().map_or_else(|| say!("LumaLink.Convert.Nothing", path = input.display()), |w| w.0.clone());
-        for (path, why) in &out.left_out {
+        for line in left_out_lines(&out.left_out) {
             said.push_str("\n  ");
-            said.push_str(&say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            said.push_str(&line);
         }
         if waits.is_some() {
             return Err(NeedsGame(said).into());
@@ -1192,6 +1235,107 @@ mod tests {
         let error = made_from(&source, &out, &layout, &plan, None, &given).map(|_| ()).unwrap_err();
         assert!(error.downcast_ref::<NeedsGame>().is_none(), "{error:#}");
         assert_eq!(error.to_string(), say!("LumaLink.Convert.Nothing", path = source.display()));
+    }
+
+    /// A game file of the texture names `rows` ((name, image hash)) alone.
+    fn game_with_textures(path: &Path, rows: &[(&str, u64)]) -> GameStore {
+        use nebula_import::cook::{store, texture};
+        use std::io::Write as _;
+        let mut table = String::from("name\timage\tpalette\twidth\theight\tformat\n");
+        for (name, image) in rows {
+            table.push_str(&format!("{name}\t{image:016x}\t{:016x}\t8\t8\t14\n", 0));
+        }
+        let mut pak = fs::File::create(path).unwrap();
+        pak.write_all(&[0; 4096]).unwrap();
+        pak.write_all(table.as_bytes()).unwrap();
+        let placed = store::Placed { path: texture::NAMES_PATH.into(), position: 4096, size: table.len() as u64, folder: false };
+        store::write_index(&mut pak, 4096 + table.len() as u64, &[placed], b"RMGE01\0\0").unwrap();
+        drop(pak);
+        assert_eq!(crate::texture_pack::store_names(path).len(), rows.len());
+        let mut game = GameStore::from_paths("RMGE01", &["ObjectData", "ObjectData/Kuribo.arc"]);
+        game.path = path.into();
+        game
+    }
+
+    /// A Dolphin pack as it is published, and the same pack as Nebula leaves it in its mods folder once it has converted
+    /// it: both become a mod whose check finds nothing, and what the game cannot use is said in groups, before anything
+    /// is written, by the rule the check has too. (1.0.1 gave the three SMG1 packs 18 errors each and refused the
+    /// converted folder.)
+    #[test]
+    fn a_texture_pack_converts_from_dolphins_names_and_from_nebulas_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_with_textures(&dir.path().join("game.pak"), &[("Kuribo/KuriboBody", 0xa), ("ForestHomePlanet/gras02_mip3", 0xb), ("MyTitleLogo", 0xc)]);
+        let shown = |n: usize| format!("RMG/Unconverted/RMGE01_{n:08x}_14.png");
+        let published = dir.path().join("HD Pack");
+        for (name, bytes) in [("tex1_8x8_000000000000000a_14.dds", b"body"), ("tex1_8x8_000000000000000b_14.dds", b"gras"), ("tex1_8x8_000000000000000c_14.png", b"logo"), ("tex1_8x8_00000000000000ff_14.png", b"none")] {
+            put(&published, &format!("RMG/{name}"), bytes);
+        }
+        (0..23).for_each(|n| put(&published, &shown(n), b"old"));
+        put(&published, "preview.png", b"shot");
+        let placed = dir.path().join("mods/hd-pack");
+        for (name, bytes) in [
+            ("Kuribo/KuriboBody.dds", &b"body"[..]),
+            ("ForestHomePlanet/gras02_mip3.dds", b"gras"),
+            ("MyTitleLogo.png", b"logo"),
+            ("preview.png", b"shot"),
+            (".dolphin/names", b"0123"),
+            (".dolphin/unmatched.txt", b"# none of the game's\ntex1_8x8_00000000000000ff_14.png\n"),
+            (".dolphin/tex1_8x8_00000000000000ff_14.png", b"none"),
+            (".dolphin/tex1_8x8_000000000000000a_14.dds", b"body"),
+        ] {
+            put(&placed, name, bytes);
+        }
+        let plain = dir.path().join("mods/no-notes");
+        put(&plain, "Kuribo/KuriboBody.dds", b"body");
+        put(&plain, "MyTitleLogo.dds", b"logo");
+        let given = |accept_losses| Given { authors: vec!["Someone".into()], accept_losses, ..Given::default() };
+
+        let out = dir.path().join("out");
+        let refused = convert(&published, &out, Some(&game), &given(false)).unwrap_err().downcast::<Losses>().unwrap();
+        assert_eq!(refused.0.len(), 23);
+        let lines = left_out_lines(&refused.0);
+        assert_eq!(lines[0], say!("LumaLink.Convert.LeftOutGroup", count = 23, why = say!("LumaLink.Texture.Unknown")));
+        assert_eq!((lines.len(), lines[1].trim()), (22, shown(0).as_str()));
+        assert_eq!(lines[21].trim(), say!("LumaLink.Convert.LeftOutMore", count = 3));
+        assert!(!out.exists(), "nothing written");
+
+        for (n, (source, textures, left)) in [(&published, 4, 23), (&placed, 4, 0), (&plain, 2, 0)].into_iter().enumerate() {
+            let out = dir.path().join(format!("out{n}"));
+            // What loses nothing needs no word of the maker's.
+            let done = convert(source, &out, Some(&game), &given(left != 0)).unwrap();
+            assert_eq!((done.textures, done.files, done.left_out.len()), (textures, 0, left), "{}", source.display());
+            assert_eq!(done.notes.iter().any(|note| note.text == say!("LumaLink.Convert.Pictures", count = 1)), n != 2, "{:?}", done.notes);
+            let at = out.join("layers/base/textures");
+            assert_eq!(fs::read(at.join("Kuribo/KuriboBody.dds")).unwrap(), b"body");
+            assert!(!at.join("preview.png").exists() && !at.join(".dolphin").exists());
+            if n != 2 {
+                assert_eq!(fs::read(at.join("ForestHomePlanet/gras02_mip3.dds")).unwrap(), b"gras");
+                assert_eq!(walkdir::WalkDir::new(&at).into_iter().filter(|e| e.as_ref().unwrap().file_name() == "tex1_8x8_00000000000000ff_14.png").count(), 1);
+            }
+            assert!(crate::files_check::findings(&out, Some(&game.path), Some("hd-pack")).unwrap().is_empty());
+        }
+        // No game: the folder in Nebula's form is still a pack.
+        assert_eq!(convert(&plain, &dir.path().join("out-no-game"), None, &given(false)).unwrap().textures, 2);
+    }
+
+    /// A mod for the disc that brings pictures: they are its own wherever they lie, and no loss.
+    #[test]
+    fn a_mod_with_files_for_the_disc_keeps_its_pictures_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_with_textures(&dir.path().join("game.pak"), &[("Kuribo/KuriboBody", 0xa)]);
+        let source = dir.path().join("Mixed");
+        put(&source, "StageData/note.txt.bin", b"hello");
+        put(&source, "cover.png", b"x");
+        put(&source, "Screenshots/one.dds", b"x");
+        let given = Given { authors: vec!["Someone".into()], ..Given::default() };
+        let done = convert(&source, &dir.path().join("out"), Some(&game), &given).unwrap();
+        assert_eq!((done.files, done.textures, done.left_out.len()), (1, 0, 0));
+        // With textures under Dolphin's names too, these are taken and the pictures still are not.
+        put(&source, "Load/Textures/RMGE01/tex1_8x8_000000000000000a_14.png", b"body");
+        let out = dir.path().join("both");
+        let done = convert(&source, &out, Some(&game), &given).unwrap();
+        assert_eq!((done.files, done.textures, done.left_out.len()), (1, 1, 0));
+        assert!(out.join("layers/base/textures/Kuribo/KuriboBody.png").is_file() && out.join("layers/base/files/StageData/note.txt.bin").is_file());
     }
 
     /// Loose files beside properly placed ones, with no game given: the placed ones are converted, and each loose one is

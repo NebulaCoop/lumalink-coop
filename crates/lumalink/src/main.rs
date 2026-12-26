@@ -1397,8 +1397,8 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
     let check = Inputs { names: None, platforms: vec![], game, no_installed: false, mods: None }.resolved();
     match jobs::convert(from, folder, &Given { name, authors, accept_losses, base }, &check)? {
         jobs::Convert::Losses(losses) => {
-            for (path, why) in &losses.0 {
-                println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            for line in lumalink_core::convert::left_out_lines(&losses.0) {
+                println!("  {line}");
             }
             println!("{losses}");
             Ok(ExitCode::from(1))
@@ -1414,8 +1414,8 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
                 };
                 println!("  {level}: {}", note.text);
             }
-            for (path, why) in &converted.left_out {
-                println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            for line in lumalink_core::convert::left_out_lines(&converted.left_out) {
+                println!("  {line}");
             }
             println!("{}", lumalink_core::convert::done_line(folder, &converted));
             let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
