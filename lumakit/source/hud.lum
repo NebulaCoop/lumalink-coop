@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // kit.hud: text, counters, meters and timers in the screen's corners, and a popup, drawn by the game's own layout
-// drawer through svc.ui on LumaKit's layout LumaKitHud (layers/base: eight corners and a popup).
+// drawer through svc.ui on LumaKit's layout LumaKitHud (layers/base: eight corners and a popup). Pictures in the
+// corners, text standing in the world and subtitles are drawn over the HUD by svc.draw; hide_game takes the game's own
+// HUD off.
 // Elements in one corner stack in the order made; one more in a full corner is not shown and its handle is empty
 // (slot 0), which every call takes and does nothing with. A corner holds the rows that fit beside the game's HUD: the
 // top and the bottom six each; on the left edge the top left, the left and the bottom left three each; on the right
@@ -15,6 +17,7 @@
 // handle to an element that went (removed, timed out, or its mod stopped) changes nothing, though another element
 // took its place; another mod's handle changes nothing either.
 
+use svc.draw
 use svc.ui
 use svc.time
 use ./owned
@@ -390,6 +393,218 @@ pub fn remove_timer(t: Timer) {
     free(t.slot, t.id)
 }
 
+// A picture's, a world text's handle: its number, 0 when none was made. Their functions are also module functions.
+pub struct Picture {
+    id: u64 = 0
+    fn set(self, tex: draw.Texture) { set_picture(self, tex) }
+    fn remove(self) { remove_picture(self) }
+}
+pub struct WorldText {
+    id: u64 = 0
+    fn set(self, s: text) { set_text3d(self, s) }
+    fn move(self, pos: vec3) { move_text3d(self, pos) }
+    fn remove(self) { remove_text3d(self) }
+}
+
+// Pictures a corner holds; world texts all mods have at once.
+let corner_pictures: int = 3
+let world_most: int = 64
+
+struct Drawn {
+    id: u64
+    owner: u64
+    at: u32          // a picture's corner
+    tex: draw.Texture?
+    size: vec2
+    pos: vec3        // a world text's place
+    s: text
+    until: u64       // the frame it ends at, 0 kept
+}
+var pictures: list<Drawn> = []
+var worlds: list<Drawn> = []
+var lines: list<Drawn> = []   // the subtitle: empty or one
+var next_drawn: u64 = 0
+var painting: bool = false
+// The mods that hide the game's own HUD (kit.owned), and whether the kit took it off.
+var hide_claims = owned.OwnedStack {}
+var hidden_by_kit: bool = false
+
+fn begin_painting() {
+    if not painting {
+        draw.at(draw.Point.HudAfter, paint)
+        painting = true
+    }
+}
+
+fn found(of: list<Drawn>, id: u64) -> i32 {
+    for i in 0..of.len() {
+        if of[i].id == id and of[i].owner == caller() {
+            return i
+        }
+    }
+    return -1
+}
+
+// `tex` in the corner, `size` layout units, stacked with the corner's other pictures from the edge inward. A corner holds
+// three; one more is not shown and its handle is empty (id 0), which every call takes and does nothing with.
+pub fn picture(at: Corner, tex: draw.Texture, size: vec2 = vec2(64.0, 64.0)) -> Picture {
+    let c = corner_of(at)
+    var n = 0
+    for p in pictures {
+        if p.at == c {
+            n += 1
+        }
+    }
+    if n >= corner_pictures {
+        return Picture {}
+    }
+    next_drawn += 1
+    pictures.push(Drawn { id: next_drawn, owner: caller(), at: c, tex: tex, size: size, pos: vec3(0.0, 0.0, 0.0), s: "",
+                          until: 0 })
+    begin_painting()
+    return Picture { id: next_drawn }
+}
+
+pub fn set_picture(p: Picture, tex: draw.Texture) {
+    let i = found(pictures, p.id)
+    if i >= 0 {
+        pictures[i].tex = tex
+    }
+}
+
+pub fn remove_picture(p: Picture) {
+    let i = found(pictures, p.id)
+    if i >= 0 {
+        pictures.remove(i)
+    }
+}
+
+// `s` standing at `pos` in the world: drawn over the picture where that place is seen, centred on it, the same size at
+// any distance, hidden while the place is behind the camera. With `frames`, it removes itself after that many.
+pub fn text3d(pos: vec3, s: text, frames: u32? = none) -> WorldText {
+    if worlds.len() >= world_most {
+        return WorldText {}
+    }
+    next_drawn += 1
+    var end: u64 = 0
+    if let f = frames {
+        end = frame + f as u64
+    }
+    worlds.push(Drawn { id: next_drawn, owner: caller(), at: 0, tex: none, size: vec2(0.0, 0.0), pos: pos, s: s, until: end })
+    begin_painting()
+    return WorldText { id: next_drawn }
+}
+
+pub fn set_text3d(t: WorldText, s: text) {
+    let i = found(worlds, t.id)
+    if i >= 0 {
+        worlds[i].s = s
+    }
+}
+
+pub fn move_text3d(t: WorldText, pos: vec3) {
+    let i = found(worlds, t.id)
+    if i >= 0 {
+        worlds[i].pos = pos
+    }
+}
+
+pub fn remove_text3d(t: WorldText) {
+    let i = found(worlds, t.id)
+    if i >= 0 {
+        worlds.remove(i)
+    }
+}
+
+// A subtitle low in the middle of the screen for `frames` (three seconds), in the game's font over a shadow; a new one
+// replaces the one shown, and an empty text takes it away.
+pub fn subtitle(s: text, frames: u32 = 180) {
+    if s == "" {
+        lines = []
+        return
+    }
+    next_drawn += 1
+    lines = [Drawn { id: next_drawn, owner: caller(), at: 0, tex: none, size: vec2(0.0, 0.0), pos: vec3(0.0, 0.0, 0.0),
+                     s: s, until: frame + frames as u64 }]
+    begin_painting()
+}
+
+// The game's own HUD (life meter, counters, star count) off while any mod asks, and back when the last one lets go or
+// stops. The kit's own elements stay.
+pub fn hide_game(enabled: bool = true) {
+    let owner = caller()
+    let u2 = hide_claims.end_owner(owner)
+    if enabled {
+        let u1 = hide_claims.add(owner)
+    }
+}
+
+fn settle_hidden() {
+    let st = time.now().state
+    if st != time.State.Play and st != time.State.Menu {
+        hidden_by_kit = false
+        return
+    }
+    if MR::isStageFileSelect() {
+        return
+    }
+    if hide_claims.top() != 0 {
+        if MR::isActiveDefaultGameLayout() {
+            MR::deactivateDefaultGameLayout()
+            hidden_by_kit = true
+        }
+    } else if hidden_by_kit and not MR::isDemoActive() {
+        MR::activateDefaultGameLayout()
+        hidden_by_kit = false
+    }
+}
+
+fn paint(s: draw.Screen) {
+    guard let f = draw.font("MessageFont26") else {
+        return
+    }
+    var stacked: list<int> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for p in pictures {
+        guard let tex = p.tex else {
+            continue
+        }
+        let c = p.at
+        let k = stacked[c] as f32
+        stacked[c] += 1
+        var x = s.safe_x + (s.safe_w - p.size.x) * 0.5
+        var y = s.safe_y + (s.safe_h - p.size.y) * 0.5
+        // Columns: corners 0, 3, 5 on the left, 2, 4, 7 on the right. Rows: 0 to 2 at the top, 5 to 7 at the bottom.
+        if c == 0 or c == 3 or c == 5 {
+            x = s.safe_x + 12.0 + k * (p.size.x + 8.0)
+        }
+        if c == 2 or c == 4 or c == 7 {
+            x = s.safe_x + s.safe_w - 12.0 - p.size.x - k * (p.size.x + 8.0)
+        }
+        if c == 1 or c == 6 {
+            x = s.safe_x + (s.safe_w - p.size.x) * 0.5 + k * (p.size.x + 8.0)
+        }
+        if c <= 2 {
+            y = s.safe_y + 72.0
+        }
+        if c >= 5 {
+            y = s.safe_y + s.safe_h - 72.0 - p.size.y
+        }
+        draw.image(tex, draw.Rect { x: x, y: y, w: p.size.x, h: p.size.y }, none, #FFFFFF)
+    }
+    for t in worlds {
+        if let at = draw.world_to_screen(draw.Vec3 { x: t.pos.x, y: t.pos.y, z: t.pos.z }) {
+            draw.text(f, t.s, at.x + 1.5, at.y - 11.5, 22.0, #000000C0, draw.Align.Centre, 0.0)
+            draw.text(f, t.s, at.x, at.y - 13.0, 22.0, #FFFFFF, draw.Align.Centre, 0.0)
+        }
+    }
+    for l in lines {
+        let x = s.safe_x + s.safe_w * 0.5
+        let y = s.safe_y + s.safe_h - 76.0
+        draw.text(f, l.s, x + 2.0, y + 2.0, 24.0, #000000C0, draw.Align.Centre, s.safe_w * 0.86)
+        draw.text(f, l.s, x, y, 24.0, #FFFFFF, draw.Align.Centre, s.safe_w * 0.86)
+    }
+}
+
 // The popup, over the middle of the screen for three seconds; a new one replaces the one shown.
 pub fn popup(title: text, line: text) {
     popup_text = [title, line]
@@ -401,7 +616,21 @@ pub fn popup(title: text, line: text) {
 }
 
 // A mod that made elements was taken out: its elements go, the others stay where they are.
+fn keep(of: list<Drawn>, gone: u64) -> list<Drawn> {
+    var out: list<Drawn> = []
+    for d in of {
+        if d.owner != gone and (d.until == 0 or frame < d.until) {
+            out.push(d)
+        }
+    }
+    return out
+}
+
 on mods.stopped(gone) {
+    pictures = keep(pictures, gone)
+    worlds = keep(worlds, gone)
+    lines = keep(lines, gone)
+    let u3 = hide_claims.end_owner(gone)
     for i in 0..used.len() as u32 {
         if used[i] and element_claims.owner_of(slot_ids[i]) == gone {
             free_at(i)
@@ -419,6 +648,17 @@ on mods.stopped(gone) {
 
 on frame {
     frame += 1
+    if worlds.len() > 0 {
+        worlds = keep(worlds, 0)
+    }
+    if lines.len() > 0 {
+        lines = keep(lines, 0)
+    }
+    if hide_claims.top() != 0 or hidden_by_kit {
+        if holds("player") {
+            settle_hidden()
+        }
+    }
     if used.len() == 0 and popup_left == 0 {
         return
     }

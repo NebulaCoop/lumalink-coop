@@ -1,0 +1,62 @@
+{
+  "harness": 1,
+  "name": "kit-ui-views",
+  "about": "LumaKit 1.4.0 kit.ui.kit with a graphics card that has no room for a third view: two model views show, the third widget keeps its frame, view.create's failure is in the mod log once and the mod goes on",
+  "proves": [
+    "script.build",
+    "script.library.call",
+    "kit.ui.kit"
+  ],
+  "mods": [
+    "../../mods/lumakit",
+    "../../mods/kit-ui-views"
+  ],
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "window": [
+    1280,
+    720
+  ],
+  "steps": [
+    {
+      "after": {
+        "fact": "mod.kit-ui-views.frames",
+        "at_least": 800
+      },
+      "timeout": 3600,
+      "picture": "shown"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-ui-views.frames",
+        "at_least": 900
+      },
+      "timeout": 3600,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "fact": "mod.kit-ui-views.open",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-ui-views.running",
+      "is": true
+    },
+    {
+      "log": "draw.view.create"
+    },
+    {
+      "no_log": "GUARD"
+    },
+    {
+      "no_log": "draw.image was given a handle"
+    }
+  ],
+  "settings": [
+    "GALAXY_TEST_VRAM_BUDGET_MB=64"
+  ]
+}

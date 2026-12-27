@@ -1,0 +1,24 @@
+// kit.ui.kit with more model views than the graphics card has room for: the third view.create fails, the mod's log
+// says so once, the panel stays up with that widget's frame alone, and the mod's frames go on.
+use kit.ui.kit as uk
+
+var frames: u32 = 0
+var panel = uk.Open { id: 0 }
+
+on frame {
+    guard holds("player") else {
+        return
+    }
+    frames += 1
+    if frames == 120 {
+        panel = uk.open(uk.Panel { title: "Views", widgets: [
+            uk.Widget.ModelView(model "Coin", vec2(96.0, 64.0)),
+            uk.Widget.ModelView(model "Coin", vec2(96.0, 64.0)),
+            uk.Widget.ModelView(model "Coin", vec2(96.0, 64.0))] })
+        log fact "open" uk.alive(panel)
+    }
+    if frames > 400 and frames % 100 == 0 {
+        log fact "running" uk.alive(panel)
+        log fact "frames" frames
+    }
+}

@@ -18,11 +18,15 @@
 // press. Everything belongs to the mod that opened it: its panels close when it stops, a callback it had waiting for
 // the next frame (a button's, a slider's, a toggle's, a colour's, a list's, a wheel's) is not called, and a text
 // field's keyboard opened for it gives its text to no one.
-// A ModelView shows its frame only (a model drawn into a panel needs a service the game does not have yet).
+// A ModelView shows its model alone, turning slowly, through a staged draw.view. The kit holds those views as its own, so
+// four show at once over all open panels; a further one, or a model the game does not have, shows its frame only.
+// view.create fails when the graphics card has no memory for a view; the mod's log says so, and the kit asks for no
+// further view until the next open.
 // touch_layout's buttons press their actions for the mod that gave them: it reads them with touch_down and
 // touch_pressed beside input.read.
 
 use svc.draw
+use svc.draw.view
 use svc.input
 use ./owned
 use svc.time
@@ -95,6 +99,87 @@ fn queue(owner: u64, f: fn()) {
     queued_owners.push(owner)
 }
 
+// The staged views of the panels' model views: the panel and widget each is for, what it shows and its degrees turned.
+struct Preview {
+    panel: u32
+    widget: i32
+    region: view.Region
+    name: text
+    size: vec2
+    turn: f32
+    used: bool
+}
+var previews: list<Preview> = []
+let previews_most: int = 4
+// A view.create the card had no room for: no further view is asked until the next open.
+var no_room = false
+// Texture pixels a layout unit of a model view, and the most a side.
+let preview_scale: f32 = 2.0
+let preview_side_most: f32 = 1024.0
+
+fn preview_side(units: f32) -> u32 {
+    return clamp(units * preview_scale, 1.0, preview_side_most) as u32
+}
+
+fn preview_of(panel: u32, widget: i32) -> i32 {
+    for k in 0..previews.len() {
+        if previews[k].panel == panel and previews[k].widget == widget {
+            return k
+        }
+    }
+    return -1
+}
+
+// Each open panel's model views given a view (while the kit has one free) and turned; the views of the closed, replaced
+// and stopped released.
+fn settle_previews() {
+    for k in 0..previews.len() {
+        previews[k].used = false
+    }
+    for i in 0..ids.len() {
+        for w in 0..panels[i].widgets.len() {
+            match panels[i].widgets[w] {
+                Widget.ModelView(look, size) => {
+                    var k = preview_of(ids[i], w)
+                    if k >= 0 and previews[k].size != size {
+                        view.release(previews[k].region)
+                        previews.remove(k)
+                        k = -1
+                    }
+                    if k < 0 and previews.len() < previews_most and not no_room {
+                        // A failed create gives an empty handle: its picture has no size.
+                        let region = view.create(preview_side(size.x), preview_side(size.y), #00000000)
+                        let (width, height) = draw.texture_size(view.texture(region))
+                        no_room = width == 0 or height == 0
+                        if not no_room {
+                            previews.push(Preview { panel: ids[i], widget: w, region: region, name: look.name(),
+                                                    size: size, turn: 0.0, used: true })
+                            k = previews.len() - 1
+                        }
+                    }
+                    if k >= 0 {
+                        previews[k].used = true
+                        previews[k].name = look.name()
+                        previews[k].turn = (previews[k].turn + 0.75) % 360.0
+                        let u1 = view.stage(previews[k].region, view.Stage {
+                            model: previews[k].name, turn: vec3(0.0, previews[k].turn, 0.0), zoom: 1.0, fov_y: 0.0,
+                            colour: #FFFFFF })
+                    }
+                }
+                else => {}
+            }
+        }
+    }
+    var k = previews.len()
+    while k > 0 {
+        k -= 1
+        if not previews[k].used {
+            view.release(previews[k].region)
+            previews.remove(k)
+        }
+    }
+}
+
 // A box of a panel's layout: where a widget (and its row, for a list) is drawn, and whether it is a stop.
 struct Box {
     x: f32
@@ -108,6 +193,7 @@ struct Box {
 
 pub fn open(p: Panel) -> Open {
     next_id += 1
+    no_room = false
     ids.push(next_id)
     owners.push(caller())
     panels.push(p)
@@ -336,6 +422,9 @@ task edit(id: u32, widget: i32, max_chars: u32) {
 
 // Each frame's start: the callbacks taken last frame, then the newest panel with a stop takes the controls.
 on frame {
+    if ids.len() > 0 or previews.len() > 0 {
+        settle_previews()
+    }
     let run = queued
     queued = []
     queued_owners = []
@@ -569,7 +658,10 @@ fn paint_box(f: draw.Font, w: Widget, b: Box, panel: i32) {
             draw.text(f, s, b.x + inset, ty, text_size, #FFFFFF, draw.Align.Left, b.w - inset)
         }
         Widget.ModelView(u19, u20) => {
-            // The frame only: the model is not drawn.
+            let k = preview_of(ids[panel], b.widget)
+            if k >= 0 {
+                draw.image(view.texture(previews[k].region), draw.Rect { x: b.x, y: b.y, w: b.w, h: b.h }, none, #FFFFFF)
+            }
             draw.rect_outline(draw.Rect { x: b.x, y: b.y, w: b.w, h: b.h }, 2.0, #FFFFFF80)
         }
     }

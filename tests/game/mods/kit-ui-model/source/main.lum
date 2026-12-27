@@ -1,0 +1,44 @@
+// kit.ui.kit's ModelView and Picture: a panel of a red picture of the mod's own (lumakit draws it) and two game
+// models. The test takes the mod out with it open.
+use kit.ui.kit as uk
+use svc.draw
+use svc.time
+
+var frames: u32 = 0
+var started = false
+var stood = 0
+var panel = uk.Open { id: 0 }
+
+on frame {
+    guard holds("player") else {
+        return
+    }
+    // The stage's start demo takes the HUD on and off: it must have stood 300 frames on end.
+    if MR::isActiveDefaultGameLayout() {
+        stood += 1
+    } else {
+        stood = 0
+    }
+    started = started or stood > 300
+    guard started else {
+        return
+    }
+    frames += 1
+    if frames == 300 {
+        var px: bytes = b"\xFF\x00\x00\xFF"
+        guard let red = draw.texture_from_pixels(1, 1, px, 1) else {
+            return
+        }
+        panel = uk.open(uk.Panel { title: "Models", widgets: [
+            uk.Widget.Picture(red, vec2(48.0, 48.0)),
+            uk.Widget.ModelView(model "Kuribo", vec2(160.0, 160.0)),
+            uk.Widget.ModelView(model "Coin", vec2(120.0, 80.0))] })
+        log fact "open" uk.alive(panel)
+    }
+    if frames == 600 {
+        log fact "shown" true
+    }
+    if frames == 1500 {
+        log fact "turned" true
+    }
+}
