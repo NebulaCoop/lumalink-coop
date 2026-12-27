@@ -42,6 +42,9 @@ pub struct Decl {
     pub inner: Option<u64>,
     /// The comment after it on its line (a field's), or before it (a table member's).
     pub comment: String,
+    /// A struct field a later minor added: it stands at or below a `/* 1.N...` comment of its struct (N above 0). A
+    /// script's literal may leave it out (it is 0), so a script written for the older struct still compiles.
+    pub added: bool,
 }
 
 /// A function pointer: a table's member, or a `typedef`.
@@ -633,6 +636,7 @@ impl Header {
         // A section's comment (`/* ---- 2-D (...) ---- ... */`) is every function's below it until the next section
         // (draw.rect_outline's statuses are its section's).
         let mut section = String::new();
+        let mut added = false;
         loop {
             let mut lead = Vec::new();
             while let Some(Tok::Comment(c)) = p.peek() {
@@ -644,6 +648,7 @@ impl Header {
                     lead.push(c);
                 }
             }
+            added |= lead.iter().any(|c| added_in(c));
             let lead = lead.join(" ");
             if p.is_punct('}') {
                 p.next_code();
@@ -694,7 +699,7 @@ impl Header {
             let trail = p.trailing(end);
             let comment = if trail.is_empty() { lead } else { trail };
             for (name, array, inner) in names {
-                members.push(Member::Field(Decl { ty: ty.clone(), name, array, inner, comment: comment.clone() }));
+                members.push(Member::Field(Decl { ty: ty.clone(), name, array, inner, comment: comment.clone(), added }));
             }
         }
     }
@@ -730,7 +735,7 @@ impl Header {
                         }
                     }
                     let base = format!("{}{} (*)()", if r.konst { "const " } else { "" }, r.base) + &"*".repeat(r.ptrs as usize);
-                    fn_param = Some(Decl { ty: CT { base, konst: false, ptrs: 0 }, name: pname, array: None, inner: None, comment: String::new() });
+                    fn_param = Some(Decl { ty: CT { base, konst: false, ptrs: 0 }, name: pname, array: None, inner: None, comment: String::new(), added: false });
                     words.clear();
                 }
                 Some(Tok::Punct(c @ (',' | ')'))) if fn_param.is_some() => {
@@ -755,7 +760,7 @@ impl Header {
                         }
                         let Some(Tok::Ident(pname)) = words.pop() else { return p.err(format!("{name}: a parameter with no name")) };
                         let Some(ty) = ct_of(&words) else { return p.err(format!("{name}: the type of {pname} is not in the form")) };
-                        params.push(Decl { ty, name: pname, array, inner: None, comment: String::new() });
+                        params.push(Decl { ty, name: pname, array, inner: None, comment: String::new(), added: false });
                     }
                     words.clear();
                     if c == ')' {
@@ -1166,6 +1171,8 @@ pub struct Face {
     /// A struct's fields that are pointers ('s parameter rules on a field): struct name -> field -> how it is
     /// held ([`FieldPtr`]). A field not here is held in the struct itself.
     pub field_ptrs: BTreeMap<String, BTreeMap<String, FieldPtr>>,
+    /// Struct name -> its fields a later minor added ([`Decl::added`]): a literal may leave them out.
+    pub added_fields: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// How a struct's pointer field is held (on fields): the script sees text, bytes or a list; the C struct holds a
@@ -1438,6 +1445,13 @@ const OPTIONAL_FN: [&str; 5] = ["`fn` null", "fn (null", "With `fn`", "a null fn
 const NOT_ANSWERS: [&str; 5] =["LUMA_E_ARGUMENT", "LUMA_E_THREAD", "LUMA_E_HANDLE", "LUMA_E_LIMIT", "LUMA_E_CANCELLED"];
 
 /// The statuses (`LUMA_OK`, `LUMA_PENDING`, `LUMA_E_*`) a comment names, in order, each once.
+/// A comment in a struct that starts the fields a later minor added: `1.6. ...` or `1.1, read when ...`.
+fn added_in(comment: &str) -> bool {
+    let Some(rest) = comment.trim_start().strip_prefix("1.") else { return false };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().is_ok_and(|minor| minor > 0) && rest[digits.len()..].starts_with(['.', ','])
+}
+
 /// The minor version a table member's comment starts with (`1.4. Game thread. ...` is 4); 0 with none.
 pub fn since_of(comment: &str) -> u32 {
     let rest = comment.trim_start();
@@ -1662,7 +1676,7 @@ impl Face {
         if !matches!(table.members.first(), Some(Member::Field(Decl { ty: CT { base, ptrs: 0, .. }, name, .. })) if base == "LumaServiceTable" && name == "base") {
             return Err(FaceError(format!("{table_name} does not start with LumaServiceTable base")));
         }
-        let mut face = Face { name: service.to_string(), functions: Vec::new(), structs: BTreeMap::new(), enums: BTreeMap::new(), handles: Vec::new(), events: BTreeMap::new(), stream: BTreeMap::new(), constants: BTreeMap::new(), unreadable: Vec::new(), shared: Vec::new(), shared_aliases: Vec::new(), shared_structs: BTreeMap::new(), header: String::new(), version: String::new(), permission: header.texts.get(&format!("LUMA_{}_PERMISSION", upper(service))).cloned(), struct_c: BTreeMap::new(), sized: Vec::new(), callbacks: BTreeMap::new(), foreign: foreign.clone(), foreign_structs: included.clone(), field_ptrs: BTreeMap::new() };
+        let mut face = Face { name: service.to_string(), functions: Vec::new(), structs: BTreeMap::new(), enums: BTreeMap::new(), handles: Vec::new(), events: BTreeMap::new(), stream: BTreeMap::new(), constants: BTreeMap::new(), unreadable: Vec::new(), shared: Vec::new(), shared_aliases: Vec::new(), shared_structs: BTreeMap::new(), header: String::new(), version: String::new(), permission: header.texts.get(&format!("LUMA_{}_PERMISSION", upper(service))).cloned(), struct_c: BTreeMap::new(), sized: Vec::new(), callbacks: BTreeMap::new(), foreign: foreign.clone(), foreign_structs: included.clone(), field_ptrs: BTreeMap::new(), added_fields: BTreeMap::new() };
         // The header's structs of the other services it declares (the one with the longest prefix owns each).
         let services: Vec<&str> = catalog.iter().copied().chain(header.texts.iter().filter(|(k, _)| k.ends_with("_NAME")).map(|(_, v)| v.as_str())).collect();
         for s in &header.structs {
@@ -1987,6 +2001,9 @@ impl Face {
             i += 1;
             if d.name == "size" || d.name.starts_with("reserved") {
                 continue;
+            }
+            if d.added {
+                self.added_fields.entry(name.to_string()).or_default().insert(d.name.clone());
             }
             if d.array.is_none() && d.ty.ptrs == 1 && d.ty.konst {
                 let next = decls.get(i).filter(|n| n.array.is_none() && n.ty.ptrs == 0).map(|n| (n.ty.base.as_str(), n.name.clone()));
