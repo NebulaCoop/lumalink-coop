@@ -287,6 +287,9 @@ fn option_spec(o: &serde_json::Value) -> Option<OptionSpec> {
         "text" => OptionKind::Text,
         "choice" => OptionKind::Choice,
         "key" => OptionKind::Key,
+        // Format 1.2: read as the text `mods.option` gives; a button has no value, only its `on option`.
+        "color" | "mii" => OptionKind::Text,
+        "button" => OptionKind::Key,
         _ => return None,
     };
     Some(OptionSpec { key, kind })
