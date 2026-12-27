@@ -16,17 +16,21 @@ runs:
   using: composite
   steps:
     - name: The cache
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
       with:
         path: ${{ runner.temp }}/llvm
         key: llvm-${{ inputs.version }}-${{ inputs.os }}-clang-lld-x86-aarch64
     - name: The build
       shell: bash
+      env:
+        # llvm-project-22.1.6.src.tar.xz, as LLVM's release page gives it: a new version comes with its own.
+        SOURCE_SHA256: 6e0b376a1f6d9873e7dfb09ae6e04b9c7024400f01733fa4c29be69d5c138bc2
       run: |
         llvm=${{ inputs.version }}
         if [ -x "$RUNNER_TEMP/llvm/bin/clang" ]; then exit 0; fi
         brew install ninja
         curl -fsSL -o "$RUNNER_TEMP/src.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvm/llvm-project-$llvm.src.tar.xz"
+        echo "$SOURCE_SHA256  $RUNNER_TEMP/src.tar.xz" | shasum -a 256 -c -
         mkdir "$RUNNER_TEMP/src"
         tar -xJf "$RUNNER_TEMP/src.tar.xz" -C "$RUNNER_TEMP/src" --strip-components=1
         cmake -S "$RUNNER_TEMP/src/llvm" -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \

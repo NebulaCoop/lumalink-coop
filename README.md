@@ -128,7 +128,8 @@ release workflow, which makes the release with those notes and adds each Setup a
 system finishes building it (`installer/build-setup.ps1` on Windows, `installer/build-setup.sh` on Linux and macOS).
 On the PC that holds the release key, `installer/sign-release.ps1 -Tag <tag>` signs the Setups the release has so
 far; run it again for any Setup added later.
-Run the LLVM workflow on main first when its cache is older than a week: the Setup for Intel Macs compiles LLVM
-itself, which takes over two hours.
+Before the tag, run the LLVM workflow on main when its cache is older than a week (the Setup for Intel Macs compiles LLVM
+itself, which takes over two hours), then the release workflow on main as a dry run: it builds every Setup, and it fills the
+caches the tag's run reads.
 
 GPL-3.0-only.
