@@ -65,8 +65,9 @@ def game_files_in(folder: Path) -> list:
 
 
 def read_manifest(folder: Path) -> dict:
-    """The target's id, name, min_nebula, store_version, luma_api and names_dir, from either form of target.json, as
-    targets.rs reads them."""
+    """The target's id, name, release, store_version, luma_api and names_dir, from either form of target.json, as
+    targets.rs reads them. release is the Nebula release the SDK was made from: bundled_nebula, which the first form
+    lacks (there it is min_nebula). min_nebula is the first release of the target, 2.0.0 for every 2.0.x."""
     try:
         manifest = json.loads((folder / "target.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -77,7 +78,7 @@ def read_manifest(folder: Path) -> dict:
     if set(manifest) != set(fields) or any(not isinstance(manifest[k], t) or isinstance(manifest[k], bool) for k, t in fields.items()):
         fail(f"{folder / 'target.json'} is not a target's: it holds {sorted(manifest)}")
     if fields is FIELDS:
-        return dict(manifest, names_dir="luma")
+        return dict(manifest, release=manifest["min_nebula"], names_dir="luma")
     if manifest["schema"] != 2:
         fail(f"{folder / 'target.json'} is schema {manifest['schema']}; this LumaLink reads 2")
     api = manifest["lumacore_api"].split(".")
@@ -87,7 +88,7 @@ def read_manifest(folder: Path) -> dict:
     names = Path(manifest["names_dir"])
     if names.is_absolute() or ".." in names.parts:
         fail(f"{folder / 'target.json'} names a folder outside it: {manifest['names_dir']}")
-    return {"id": manifest["id"], "name": manifest["display_name"], "min_nebula": manifest["min_nebula"],
+    return {"id": manifest["id"], "name": manifest["display_name"], "release": manifest["bundled_nebula"],
             "store_version": store["major"], "luma_api": int(api[0]), "names_dir": manifest["names_dir"]}
 
 
@@ -102,7 +103,7 @@ def of_the_tree(manifest: dict, nebula: Path):
             fail(f"{nebula / file} does not say it")
         return hit.group(1)
     tree = {
-        "min_nebula": found("CMakeLists.txt", r"project\(Nebula VERSION (\d+\.\d+\.\d+)"),
+        "release": found("CMakeLists.txt", r"project\(Nebula VERSION (\d+\.\d+\.\d+)"),
         "store_version": int(found("runtime/include/galaxy/store_version.inc", r"^\s*(\d+)u?\s*$")),
         "luma_api": int(found("native/include/luma.h", r"#define LUMA_API (\d+)u")),
     }
