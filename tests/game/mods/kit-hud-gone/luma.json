@@ -1,0 +1,20 @@
+{
+  "format": "1.0",
+  "id": "kit-hud-gone",
+  "version": "1.0.0",
+  "name": "kit-hud-gone",
+  "summary": "A mod that hides the HUD and shows a picture and a subtitle, then is taken out.",
+  "authors": [
+    "keepvaibin"
+  ],
+  "game": {
+    "id": "RMG"
+  },
+  "nebula": ">=2.0.1",
+  "needs": [
+    {
+      "id": "lumakit",
+      "version": ">=1.4.0"
+    }
+  ]
+}

@@ -4,8 +4,9 @@
 //                     of its row's place and of where it stood, its up against its gravity, on the ground
 // lands               an on_ground kind spawned 300 units above the ground falls onto it and rests there, upright
 // floats              an on_ground false kind spawned in the air has not moved at all after 300 frames
-// skinned_shown       a kind whose look is the mod's own skinned glTF, spawned 300 units in front of the player, is in
-//                     the harness's picture and stays near where it was spawned
+// skinned_shown       a kind whose look is the mod's own skinned glTF, spawned 300 units in front of the player and
+//                     30 above the ground, is in the harness's picture, comes down onto it (20 to 45 units), moves at
+//                     most 10 along it and rests on it
 // placed_from_data    the mod's stage layer places "kit-actor/walker" (layers/base patches EggStarGalaxy's common
 //                     objinfo, 800 units from scenario 1's start; kit/actor/walker.json the kind): one stands
 // spawned             the same kind spawned mid-stage: two stand; all() holds both
@@ -134,7 +135,11 @@ task run() {
     }
     if let r = shown {
         if let a = r.get() {
-            log fact "skinned_moved" length(a.mPosition - shown_at)
+            // It comes down the 30 it was spawned above the ground and no way along it, and ends within 2 of the ground.
+            let off = a.mPosition - shown_at
+            log fact "skinned_moved_along" length(off - up * dot(off, up))
+            log fact "skinned_fell" dot(shown_at - a.mPosition, up)
+            log fact "skinned_on_ground" MR::isExistMapCollision(a.mPosition - a.mGravity * 2.0, a.mGravity * 4.0)
             log fact "skinned_alive" not MR::isDead(a)
             a.kill()
         }

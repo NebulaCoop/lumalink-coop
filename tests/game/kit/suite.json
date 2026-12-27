@@ -15,6 +15,7 @@
     "kit-extra",
     "kit-gravity",
     "kit-hud",
+    "kit-hud-more",
     "kit-item",
     "kit-kept-a",
     "kit-kept-b",
@@ -39,6 +40,8 @@
     "kit-stage-more",
     "kit-talk",
     "kit-ui-gone",
+    "kit-ui-model",
+    "kit-ui-views",
     "kit-ui.kit"
   ]
 }
