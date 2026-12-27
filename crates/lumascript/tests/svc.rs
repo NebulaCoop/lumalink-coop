@@ -421,9 +421,10 @@ fn every_sdk_header_reads() {
         assert!(matches!(&assets.function("cook").unwrap().shape, Shape::Callable { gives: Gives::Request { kind, .. }, .. } if kind == "cooked"), "{:?}", assets.function("cook").unwrap().shape);
     }
     assert!(errors.is_empty(), "{}", errors.iter().map(|e| e.0.clone()).collect::<Vec<_>>().join("\n"));
-    // 37 with player (luma_player.h), events (luma_events.h), inspect (luma_inspect.h), game (luma_game.h) and mii (luma_mii.h).
-    assert_eq!(s.faces.len(), 37, "{:?}", s.faces.keys().collect::<Vec<_>>());
-    assert!(["player", "events", "inspect", "game", "mii"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
+    // 38 with player (luma_player.h), events (luma_events.h), inspect (luma_inspect.h), game (luma_game.h), mii (luma_mii.h)
+    // and state (luma_state.h).
+    assert_eq!(s.faces.len(), 38, "{:?}", s.faces.keys().collect::<Vec<_>>());
+    assert!(["player", "events", "inspect", "game", "mii", "state"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
     // Each table grows only at its end, and each member names the minor that added it (`1.<minor>.`, none for 1.0):
     // a mod is imported at the minor of the newest function it calls (M-116), never above the header's own.
     for (name, face) in &s.faces {

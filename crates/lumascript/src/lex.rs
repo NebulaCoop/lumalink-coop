@@ -303,7 +303,9 @@ impl Lexer<'_> {
                     self.toks.push(Tok::new(Kind::Id, word, at));
                     continue;
                 }
-                let kind = if KEYWORDS.contains(&word.as_str()) { Kind::Kw } else { Kind::Id };
+                // `state.` is the state service's name (svc.state); `state Name { }` is a part of a `states` block.
+                let service = word == "state" && self.at(0) == Some('.');
+                let kind = if KEYWORDS.contains(&word.as_str()) && !service { Kind::Kw } else { Kind::Id };
                 self.toks.push(Tok::new(kind, word, at));
                 continue;
             }
