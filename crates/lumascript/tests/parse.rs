@@ -41,6 +41,8 @@ const CASES: &[(&str, &str, u16, u32)] = &[
     ("andand", "on start {\n    if x && y { log \"a\" }\n}\n", code::DOUBLED_OPERATOR, 2),
     ("bang", "on start {\n    if !x { log \"a\" }\n}\n", code::PREFIX_BANG, 2),
     ("bare", "draw.set_main_region(1)\n", code::UNEXPECTED, 1),
+    // `state` is a word of a `states` block, and before a `.` the state service's name (svc.state).
+    ("statesvc", "use svc.state\nvar saved: state.State? = none\non start {\n    saved = state.capture(0, none)\n}\n", 0, 0),
     ("chain", "on start {\n    let a = 1 == 2 == 3\n}\n", code::CHAINED_COMPARISON, 2),
     ("const", "const k = 1\n", code::UNEXPECTED, 1),
     ("wrapconv", "on start {\n    let s = wrap(n as u8)\n}\n", code::UNEXPECTED, 2),

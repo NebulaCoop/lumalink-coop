@@ -1695,6 +1695,67 @@ on start {
     .unwrap();
 }
 
+/// One stream whose kinds give `data` different types (mods.Event: STOPPED's text, TOPIC's bytes): one C record with a
+/// member for each, and both arms read their own.
+#[test]
+fn a_stream_with_two_types_of_data() {
+    let Some(sdk) = common::sdk() else { return };
+    let mut headers = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(&sdk).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("luma") && name.ends_with(".h") {
+            headers.insert(name, std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    let (services, errors) = lumascript::svc::Services::of_sdk(&headers);
+    assert!(errors.is_empty(), "{errors:?}");
+    if services.faces.get("mods").is_none_or(|f| f.function("watch_topic").is_none()) {
+        return;
+    }
+    let text = r#"use svc.mods
+
+var size: int = 0
+var last: text = ""
+
+on start {
+    mods.watch_mods(fn(e: mods.Event) {
+        match e {
+            mods.Event.Stopped(data) => { last = data }
+            else => return
+        }
+    })
+    mods.watch_topic("score", fn(e: mods.Event) {
+        match e {
+            mods.Event.Topic(data, value) => { size = data.len() }
+            else => return
+        }
+    })
+}
+"#;
+    let (module, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let sources = [Source { path: "main".into(), module }];
+    let mut game = game();
+    game.services = services;
+    lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+        assert!(errors.is_empty(), "the checker refuses: {errors:?}");
+        let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|d| panic!("{d:?}"));
+        let main = out.files.iter().find(|(p, _)| p == "lum/main.c").map(|(_, c)| c.clone()).unwrap();
+        for want in ["lumart_text_make(&r->data, ", "r->data2", "->watch_topic(luma_rt_self, "] {
+            assert!(main.contains(want), "{want} in\n{main}");
+        }
+        let mut files = out.files.clone();
+        for (name, text) in &headers {
+            files.push((format!("lum/{name}"), text.clone()));
+        }
+        compiles(&files);
+    })
+    .unwrap();
+}
+
 /// The streams and the picture the docs once listed as S0800 (services/mods.md, services/system.md), against the 2.0
 /// headers (data/svc/c8): watch_mods's FORGOTTEN gives the forgotten mod's id "as STOPPED's", so both kinds hold text
 /// and `mods.Event` has one C type; system.clipboard's take_image is a status that fills width x height x 4 bytes
