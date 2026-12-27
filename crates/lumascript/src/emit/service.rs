@@ -573,8 +573,25 @@ impl Gen<'_> {
         (plain && fields.iter().any(|(_, t)| matches!(t, STy::Text | STy::Actor | STy::Bytes | STy::List(_)))).then(|| fields.clone())
     }
 
-    /// `<service>.Event`: `lm_se_<service>`, the kind's number in `kind`, then a member per field any kind lists
-    /// (a field has one type in every kind, the reader's rule; a kind's members not its own stay zero).
+    /// The member of `lm_se_<service>` that holds `field` at type `t`: the field's own name for the first type a kind
+    /// gives it, `<field>2`, `<field>3` for another (mods.Event's `data` is text for STOPPED and bytes for TOPIC).
+    pub(super) fn stream_member(&self, service: &str, field: &str, t: &STy) -> String {
+        let mut seen: Vec<&STy> = Vec::new();
+        for k in self.game.services.faces.get(service).iter().flat_map(|f| f.stream.values()) {
+            for (n, ty) in &k.fields {
+                if n == field && !seen.contains(&ty) {
+                    seen.push(ty);
+                }
+            }
+        }
+        match seen.iter().position(|x| *x == t) {
+            Some(i) if i > 0 => format!("{field}{}", i + 1),
+            _ => field.to_string(),
+        }
+    }
+
+    /// `<service>.Event`: `lm_se_<service>`, the kind's number in `kind`, then a member per field any kind lists, one
+    /// for each type it has among them (stream_member); a kind's members not its own stay zero.
     fn stream_c_type(&mut self, service: &str) -> Option<String> {
         let key = format!("stream {service}");
         if let Some(n) = self.svc_events.get(&key) {
@@ -584,10 +601,9 @@ impl Gen<'_> {
         let mut fields: Vec<(String, STy)> = Vec::new();
         for k in face.stream.values() {
             for (n, t) in &k.fields {
-                match fields.iter().find(|(f, _)| f == n) {
-                    Some((_, old)) if old != t => return None,
-                    Some(_) => {}
-                    None => fields.push((n.clone(), t.clone())),
+                let member = self.stream_member(service, n, t);
+                if !fields.iter().any(|(f, _)| *f == member) {
+                    fields.push((member, t.clone()));
                 }
             }
         }
@@ -619,6 +635,7 @@ impl Gen<'_> {
         let name = format!("lm_esf_{}", super::module_c(service));
         let mut body = String::from("    r->kind = (int32_t)ev->kind;\n    switch (ev->kind) {\n");
         for k in face.stream.values() {
+            let case_at = body.len();
             body.push_str(&format!("    case {}u: {{\n", k.number));
             let has = |f: &str| k.fields.iter().any(|(n, _)| n == f);
             if has("socket") {
@@ -703,6 +720,11 @@ impl Gen<'_> {
                 (None, false) => {}
             }
             body.push_str("        return 1;\n    }\n");
+            if let Some((_, t)) = k.fields.iter().find(|(n, _)| n == "data") {
+                let member = format!("r->{}", self.stream_member(service, "data", t));
+                let case = body.split_off(case_at).replace("r->data", &member);
+                body.push_str(&case);
+            }
         }
         body.push_str("    default:\n        return 0;\n    }\n");
         let head = format!("uint8_t {name}({rc}* r, const LumaEvent* ev, const char* file, uint32_t line)");
