@@ -541,6 +541,36 @@ struct AddArgs {
     /// option text: the most characters.
     #[arg(long, value_name = "COUNT")]
     max_length: Option<u64>,
+    /// option (format 1.2): the heading it stands under in the mod's Settings.
+    #[arg(long, value_name = "TEXT")]
+    section: Option<String>,
+    /// option (format 1.2): a line that says what it does.
+    #[arg(long = "help-line", value_name = "TEXT")]
+    help_line: Option<String>,
+    /// option (format 1.2): usable only when this rule holds, as JSON.
+    #[arg(long, value_name = "TEXT")]
+    enabled_when: Option<String>,
+    /// option (format 1.2): shown only when this rule holds, as JSON.
+    #[arg(long, value_name = "TEXT")]
+    visible_when: Option<String>,
+    /// option (format 1.2): why it can't be used, shown when --enabled-when does not hold.
+    #[arg(long, value_name = "TEXT")]
+    disabled_reason: Option<String>,
+    /// option color: the value has opacity too (#RRGGBBAA).
+    #[arg(long)]
+    alpha: bool,
+    /// option number: slider.
+    #[arg(long, value_name = "MODE")]
+    display: Option<String>,
+    /// option number: what follows the number, as % or x.
+    #[arg(long, value_name = "TEXT")]
+    unit: Option<String>,
+    /// option choice: value=picture file, shown on the value's card (repeat for each).
+    #[arg(long = "value-image", value_name = "VALUE=FILE")]
+    value_images: Vec<String>,
+    /// option choice: the mii option whose face the cards show.
+    #[arg(long, value_name = "ID")]
+    preview_mii: Option<String>,
     /// layer: it applies when the option has the value (repeat; a key twice: any of its values).
     #[arg(long = "when-option", value_name = "SETTING")]
     when_options: Vec<String>,
@@ -988,12 +1018,13 @@ fn add(args: AddArgs) -> Result<ExitCode> {
     use lumalink_core::add::{self, Added, LayerPart, OptionPart, Part};
     let AddArgs {
         what, value, folder, replaces, as_asset, joints, version, why, hosts, roots, kind, default, name, summary, min, max, step, values,
-        max_length, when_options, when_regions, when_languages, when_platforms, when_code, at, layer, region, inputs,
+        max_length, section, help_line, enabled_when, visible_when, disabled_reason, alpha, display, unit, value_images, preview_mii,
+        when_options, when_regions, when_languages, when_platforms, when_code, at, layer, region, inputs,
     } = args;
     if !add::Part::WORDS.contains(&what.as_str()) {
         bail!(say!("LumaLink.Add.What", value = what, list = add::Part::WORDS.join(", ")));
     }
-    let given: [(&str, bool); 24] = [
+    let given: [(&str, bool); 34] = [
         ("--replaces", replaces.is_some()),
         ("--as", as_asset.is_some()),
         ("--joint", !joints.is_empty()),
@@ -1010,6 +1041,16 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         ("--step", step.is_some()),
         ("--value", !values.is_empty()),
         ("--max-length", max_length.is_some()),
+        ("--section", section.is_some()),
+        ("--help-line", help_line.is_some()),
+        ("--enabled-when", enabled_when.is_some()),
+        ("--visible-when", visible_when.is_some()),
+        ("--disabled-reason", disabled_reason.is_some()),
+        ("--alpha", alpha),
+        ("--display", display.is_some()),
+        ("--unit", unit.is_some()),
+        ("--value-image", !value_images.is_empty()),
+        ("--preview-mii", preview_mii.is_some()),
         ("--when-option", !when_options.is_empty()),
         ("--when-region", !when_regions.is_empty()),
         ("--when-language", !when_languages.is_empty()),
@@ -1026,7 +1067,11 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         "conflict" => (&["--why"], &["--why"]),
         "text" => (&["--name", "--summary"], &[]),
         "permission" => (&["--why", "--host", "--root"], &["--why"]),
-        "option" => (&["--kind", "--default", "--name", "--min", "--max", "--step", "--value", "--max-length"], &["--kind", "--default", "--name"]),
+        "option" => (
+            &["--kind", "--default", "--name", "--min", "--max", "--step", "--value", "--max-length", "--section", "--help-line", "--enabled-when", "--visible-when", "--disabled-reason", "--alpha", "--display", "--unit", "--value-image", "--preview-mii"],
+            // A button has no value and a Mii's default is no Mii: neither needs --default.
+            if matches!(kind.as_deref(), Some("button" | "mii")) { &["--kind", "--name"] } else { &["--kind", "--default", "--name"] },
+        ),
         "layer" => (&["--when-option", "--when-region", "--when-language", "--when-platform", "--when-code"], &[]),
         "file" => (&["--at", "--layer"], &["--at"]),
         "asset" | "texture" => (&["--at", "--layer"], &[]),
@@ -1073,7 +1118,7 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         "author" => Part::Author { name: value },
         "text" => Part::Text { language: value, name, summary },
         "permission" => Part::Permission { name: value, why: text(why), hosts, roots },
-        "option" => Part::Option(OptionPart { key: value, kind: text(kind), default: text(default), name: text(name), min, max, step, values, max_length }),
+        "option" => Part::Option(OptionPart { key: value, kind: text(kind), default: text(default), name: text(name), min, max, step, values, max_length, section, help: help_line, enabled_when, visible_when, disabled_reason, alpha, display, unit, value_images, preview_mii }),
         "layer" => Part::Layer(LayerPart { name: value, options: when_options, regions: when_regions, languages: when_languages, platforms: when_platforms, code: when_code }),
         "file" => Part::File { from, at: text(at), layer },
         "asset" => {

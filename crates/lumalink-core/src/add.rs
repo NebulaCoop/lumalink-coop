@@ -67,7 +67,7 @@ pub enum Part {
 #[derive(Clone, Debug, Default)]
 pub struct OptionPart {
     pub key: String,
-    /// `choice`, `number`, `toggle`, `text` or `key`.
+    /// `choice`, `number`, `toggle`, `text`, `key`, or of format 1.2 `color`, `mii` or `button`.
     pub kind: String,
     /// As typed: a number for `number`, true or false for `toggle`, else text.
     pub default: String,
@@ -78,6 +78,33 @@ pub struct OptionPart {
     /// A choice's values, in order, each optionally `value=Name shown`.
     pub values: Vec<String>,
     pub max_length: Option<u64>,
+    // Format 1.2; any of these, or a 1.2 kind, sets the manifest's `format` to "1.2".
+    pub section: Option<String>,
+    pub help: Option<String>,
+    /// A rule as luma.json has it, JSON text: `{"option": "who", "not_empty": true}`, `{"all": [...]}`.
+    pub enabled_when: Option<String>,
+    pub visible_when: Option<String>,
+    pub disabled_reason: Option<String>,
+    /// `color`: the value has opacity, #RRGGBBAA.
+    pub alpha: bool,
+    /// `number`: `slider`.
+    pub display: Option<String>,
+    pub unit: Option<String>,
+    /// `choice`: `value=picture file`, each picture copied into `media/`.
+    pub value_images: Vec<String>,
+    /// `choice`: the `mii` option whose face the value cards show.
+    pub preview_mii: Option<String>,
+}
+
+impl OptionPart {
+    fn uses_1_2(&self) -> bool {
+        matches!(self.kind.as_str(), "color" | "mii" | "button")
+            || [&self.section, &self.help, &self.enabled_when, &self.visible_when, &self.disabled_reason, &self.display, &self.unit, &self.preview_mii]
+                .iter()
+                .any(|x| x.is_some())
+            || self.alpha
+            || !self.value_images.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -442,10 +469,33 @@ fn apply(folder: &Path, part: &Part, c: &mut Change) -> Result<()> {
                     Ok(_) => bail!(say!("LumaLink.Add.BadDefault.Key", value = o.default)),
                     Err(e) => bail!(say!("LumaLink.Add.BadDefault.KeyJson", value = o.default, why = e)),
                 },
-                "choice" | "text" | "key" => json!(o.default),
+                "choice" | "text" | "key" | "color" | "mii" => json!(o.default),
+                "button" if o.default.is_empty() => Value::Null,
+                _ if o.kind == "button" => bail!(say!("LumaLink.Add.KindArgs", kind = o.kind)),
                 _ => bail!(say!("LumaLink.Add.BadKind", value = o.kind)),
             };
-            let mut entry = json!({ "key": o.key, "kind": o.kind, "default": default, "name": o.name });
+            let mut entry = json!({ "key": o.key, "kind": o.kind });
+            if !default.is_null() {
+                entry["default"] = default;
+            }
+            entry["name"] = json!(o.name);
+            for (k, v) in [("section", &o.section), ("help", &o.help)] {
+                if let Some(x) = v {
+                    entry[k] = json!(x);
+                }
+            }
+            for (k, v) in [("enabled_when", &o.enabled_when), ("visible_when", &o.visible_when)] {
+                if let Some(text) = v {
+                    entry[k] = match serde_json::from_str::<Value>(text) {
+                        Ok(rule @ Value::Object(_)) => rule,
+                        Ok(_) => bail!(say!("LumaLink.Add.BadRule", value = text, why = "{...}")),
+                        Err(e) => bail!(say!("LumaLink.Add.BadRule", value = text, why = e)),
+                    };
+                }
+            }
+            if let Some(x) = &o.disabled_reason {
+                entry["disabled_reason"] = json!(x);
+            }
             match o.kind.as_str() {
                 "number" => {
                     for (k, v) in [("min", o.min), ("max", o.max), ("step", o.step)] {
@@ -478,15 +528,48 @@ fn apply(folder: &Path, part: &Part, c: &mut Change) -> Result<()> {
                 }
                 _ => {}
             }
+            if o.alpha {
+                entry["alpha"] = json!(true);
+            }
+            for (k, v) in [("display", &o.display), ("unit", &o.unit)] {
+                if let Some(x) = v {
+                    entry[k] = json!(x);
+                }
+            }
+            let mut images = Map::new();
+            for pair in &o.value_images {
+                let Some((value, from)) = pair.split_once('=') else { bail!(say!("LumaLink.Add.BadValueImage", value = pair)) };
+                let from = Path::new(from);
+                let name = file_name(from)?;
+                inner_path(&name)?;
+                let target = folder.join("media").join(&name);
+                // A picture already in media/ is taken as it is; another is copied there.
+                if !std::fs::canonicalize(from).is_ok_and(|a| std::fs::canonicalize(&target).is_ok_and(|b| a == b)) {
+                    c.files.push((target, read(from)?));
+                }
+                images.insert(value.to_string(), format!("media/{name}").into());
+            }
+            if !images.is_empty() {
+                entry["value_images"] = Value::Object(images);
+            }
+            if let Some(mii) = &o.preview_mii {
+                entry["preview"] = json!({ "kind": "mii_body", "mii_option": mii });
+            }
             // Arguments of another kind are not quietly dropped.
             let stray = match o.kind.as_str() {
                 "number" => !o.values.is_empty() || o.max_length.is_some(),
                 "choice" => o.min.is_some() || o.max.is_some() || o.step.is_some() || o.max_length.is_some(),
                 "text" => !o.values.is_empty() || o.min.is_some() || o.max.is_some() || o.step.is_some(),
                 _ => !o.values.is_empty() || o.min.is_some() || o.max.is_some() || o.step.is_some() || o.max_length.is_some(),
-            };
+            } || (o.alpha && o.kind != "color")
+                || ((o.display.is_some() || o.unit.is_some()) && o.kind != "number")
+                || ((!o.value_images.is_empty() || o.preview_mii.is_some()) && o.kind != "choice");
             if stray {
                 bail!(say!("LumaLink.Add.KindArgs", kind = o.kind));
+            }
+            if o.uses_1_2() && c.manifest.get("format").and_then(Value::as_str) != Some("1.2") {
+                c.manifest.insert("format".into(), "1.2".into());
+                c.lines.push(say!("LumaLink.Add.Format12"));
             }
             put(list(&mut c.manifest, "options")?, "key", &o.key, entry, what, &mut c.lines);
         }
@@ -605,6 +688,35 @@ pub fn empty_patch(at: &str) -> (Map<String, Value>, String) {
 mod tests {
     use super::*;
 
+    /// Format 1.2's kinds and keys by command: the format is set, the mod checks, and a stray argument is refused.
+    #[test]
+    fn an_option_of_format_1_2() {
+        let (_d, folder) = new_mod();
+        let who = OptionPart { key: "who".into(), kind: "mii".into(), name: "Mii".into(), section: Some("Character".into()), help: Some("Whose face.".into()), ..Default::default() };
+        let lines = done(&folder, Part::Option(who));
+        assert_eq!(manifest(&folder)["format"], json!("1.2"), "{lines:?}");
+        let picture = folder.parent().unwrap().join("small.png");
+        std::fs::write(&picture, png()).unwrap();
+        let body = OptionPart { key: "body".into(), kind: "choice".into(), default: "small".into(), name: "Body".into(), values: vec!["small=Small".into()], value_images: vec![format!("small={}", picture.display())], preview_mii: Some("who".into()), ..Default::default() };
+        done(&folder, Part::Option(body));
+        let shirt = OptionPart { key: "shirt".into(), kind: "color".into(), default: "#3060C080".into(), name: "Shirt".into(), alpha: true, ..Default::default() };
+        done(&folder, Part::Option(shirt));
+        let rule = r#"{"option": "who", "not_empty": true}"#;
+        let press = OptionPart { key: "match".into(), kind: "button".into(), name: "Match".into(), enabled_when: Some(rule.into()), disabled_reason: Some("Choose a Mii.".into()), ..Default::default() };
+        done(&folder, Part::Option(press));
+        let size = OptionPart { key: "size".into(), kind: "number".into(), default: "1".into(), name: "Size".into(), min: Some(0.5), max: Some(2.0), step: Some(0.5), display: Some("slider".into()), unit: Some("x".into()), visible_when: Some(rule.into()), ..Default::default() };
+        done(&folder, Part::Option(size));
+        let m = manifest(&folder);
+        assert!(folder.join("media/small.png").is_file());
+        assert_eq!(m["options"][1]["value_images"], json!({ "small": "media/small.png" }));
+        assert_eq!(m["options"][1]["preview"], json!({ "kind": "mii_body", "mii_option": "who" }));
+        assert_eq!(m["options"][3], json!({ "key": "match", "kind": "button", "name": "Match", "enabled_when": { "option": "who", "not_empty": true }, "disabled_reason": "Choose a Mii." }));
+        let stray = OptionPart { key: "x".into(), kind: "toggle".into(), default: "true".into(), name: "X".into(), unit: Some("%".into()), ..Default::default() };
+        assert!(add(&folder, &Part::Option(stray), &Inputs::none()).is_err());
+        let bad = OptionPart { key: "y".into(), kind: "toggle".into(), default: "true".into(), name: "Y".into(), visible_when: Some("who".into()), ..Default::default() };
+        assert!(add(&folder, &Part::Option(bad), &Inputs::none()).is_err(), "a rule that is no JSON object");
+    }
+
     #[test]
     fn a_patch_is_added_with_the_tables_key() {
         let (_dir, folder) = new_mod();
@@ -622,6 +734,31 @@ mod tests {
         assert!(add(&folder, &Part::Patch { at: "StageData/ObjNameTable/objnametable.tbl".into(), layer: "base".into() }, &Inputs::none()).is_err());
         // A layer the mod lacks is refused.
         assert!(add(&folder, &Part::Patch { at: "StageData/ObjNameTable/objnametable.tbl".into(), layer: "night".into() }, &Inputs::none()).is_err());
+    }
+
+    /// A 64x64 grey PNG, its image data stored uncompressed.
+    fn png() -> Vec<u8> {
+        let rows: Vec<u8> = (0..64).flat_map(|_| std::iter::once(0u8).chain([96u8; 64])).collect();
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &rows {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let len = rows.len() as u16;
+        let mut data = vec![0x78, 0x01, 0x01];
+        data.extend(len.to_le_bytes());
+        data.extend((!len).to_le_bytes());
+        data.extend(&rows);
+        data.extend((b << 16 | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let header: [u8; 13] = [0, 0, 0, 64, 0, 0, 0, 64, 8, 0, 0, 0, 0];
+        for (kind, bytes) in [(b"IHDR", &header[..]), (b"IDAT", &data), (b"IEND", &[])] {
+            out.extend((bytes.len() as u32).to_be_bytes());
+            let body = [&kind[..], bytes].concat();
+            out.extend(&body);
+            out.extend(crc32fast::hash(&body).to_be_bytes());
+        }
+        out
     }
 
     fn new_mod() -> (tempfile::TempDir, PathBuf) {
