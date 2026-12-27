@@ -1280,6 +1280,16 @@ mod tests {
         ]);
     }
 
+    /// Every kind luma.json can have is one a script can name with `on option`: a kind new to the validator and unknown
+    /// here would make a script's `on option` say that luma.json has no such option.
+    #[test]
+    fn a_script_knows_every_kind_of_option() {
+        for kind in luma_validate::options::KINDS {
+            let spec = option_spec(&serde_json::json!({"key": "it", "kind": kind, "default": 1}));
+            assert_eq!(spec.map(|s| s.key).as_deref(), Some("it"), "{kind}");
+        }
+    }
+
     /// The SDK's LumaModInfo has the runtime layout field only when a field (not a comment) names it.
     #[test]
     fn the_sdk_record_field_is_read_from_luma_h() {
