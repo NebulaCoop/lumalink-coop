@@ -203,3 +203,34 @@ fn the_forms_of_2_0_0_still_hold() {
     assert!(counted == 271, "only {counted} forms read");
     assert!(broken.is_empty(), "{} of {counted} forms changed for scripts written before:\n{}", broken.len(), broken.join("\n"));
 }
+
+/// Every struct of a service in Nebula 2.0.0 (its fields as a script names them) still has those fields, and a field it
+/// has gained since may be left out of a literal: a script that writes the struct as it was then builds now.
+#[test]
+fn the_structs_of_2_0_0_still_hold() {
+    let Some(services) = services() else { return };
+    let mut broken = Vec::new();
+    let mut counted = 0;
+    for line in include_str!("data/structs-2.0.0.tsv").lines() {
+        let row: Vec<&str> = line.split('\t').collect();
+        let (service, name, was) = (row[0], row[1], row[2].split(' ').collect::<Vec<_>>());
+        counted += 1;
+        let Some((face, now)) = services.faces.get(service).and_then(|f| f.structs.get(name).map(|s| (f, s))) else {
+            broken.push(format!("gone: {service}.{name}"));
+            continue;
+        };
+        for field in &was {
+            if !now.iter().any(|(n, _)| n == field) {
+                broken.push(format!("{service}.{name} lost {field}"));
+            }
+        }
+        for (field, _) in now.iter().filter(|(n, _)| !was.contains(&n.as_str())) {
+            let may_be_left_out = face.added_fields.get(name).is_some_and(|a| a.contains(field)) || face.field_ptrs.get(name).is_some_and(|p| p.contains_key(field));
+            if !may_be_left_out {
+                broken.push(format!("{service}.{name} gained {field}, which a literal must give (write it under a `/* 1.N. ... */` comment)"));
+            }
+        }
+    }
+    assert!(counted == 56, "only {counted} structs read");
+    assert!(broken.is_empty(), "{} breaks in {counted} structs:\n{}", broken.len(), broken.join("\n"));
+}

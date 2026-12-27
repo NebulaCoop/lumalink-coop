@@ -1444,7 +1444,6 @@ const OPTIONAL_FN: [&str; 5] = ["`fn` null", "fn (null", "With `fn`", "a null fn
 
 const NOT_ANSWERS: [&str; 5] =["LUMA_E_ARGUMENT", "LUMA_E_THREAD", "LUMA_E_HANDLE", "LUMA_E_LIMIT", "LUMA_E_CANCELLED"];
 
-/// The statuses (`LUMA_OK`, `LUMA_PENDING`, `LUMA_E_*`) a comment names, in order, each once.
 /// A comment in a struct that starts the fields a later minor added: `1.6. ...` or `1.1, read when ...`.
 fn added_in(comment: &str) -> bool {
     let Some(rest) = comment.trim_start().strip_prefix("1.") else { return false };
@@ -1478,6 +1477,7 @@ impl Face {
     }
 }
 
+/// The statuses (`LUMA_OK`, `LUMA_PENDING`, `LUMA_E_*`) a comment names, in order, each once.
 fn statuses_in(comment: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in comment.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
