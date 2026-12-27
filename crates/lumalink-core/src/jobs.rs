@@ -370,7 +370,9 @@ pub fn new_from(folder: &Path, template: &str, id: &str, name: &str, summary: &s
     // In the order of docs/modding/reference/luma-json.md, so the file reads as the page shows it. The mod is for the
     // Nebula release this LumaLink is made for and those after it.
     let mut fields: Vec<(String, serde_json::Value)> = vec![
-        ("format".into(), format!("{}.{}", luma_validate::FORMAT.0, luma_validate::FORMAT.1).into()),
+        // Not the newest format: a new mod keeps working in older releases until it takes a key of a later one (`add`
+        // moves the format up then).
+        ("format".into(), "1.1".into()),
         ("id".into(), id.into()),
         ("version".into(), "0.1.0".into()),
         ("name".into(), name.into()),
