@@ -842,6 +842,9 @@ struct App {
 impl App {
     /// The window on a target with the installed game against it, the paths given added.
     fn with(session: Session, paths: impl Iterator<Item = PathBuf>) -> Self {
+        // A test's window finds no Nebula, whatever the computer it runs on has installed (look_again looks there).
+        #[cfg(test)]
+        lumalink_core::installed::Installed::choose(std::path::Path::new("no Nebula in a test"), None);
         let (sender, receiver) = channel();
         let mut app = App {
             items: vec![],
