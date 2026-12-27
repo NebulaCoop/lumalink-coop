@@ -1500,6 +1500,28 @@ fn ranges_in(comment: &str, params: &[Decl]) -> Vec<(String, i64, i64)> {
     out
 }
 
+/// `uint8_t* buf, uint32_t n` whose comment says `` the `n` asked for ``: the caller chooses how many bytes are
+/// filled.
+pub fn asked_bytes(comment: &str, ps: &[Decl], i: usize) -> bool {
+    let d = &ps[i];
+    !d.ty.konst && d.ty.base == "uint8_t" && d.ty.ptrs == 1 && d.array.is_none()
+        && ps.get(i + 1).is_some_and(|n| n.ty.base == "uint32_t" && n.ty.ptrs == 0 && comment.contains(&format!("the `{}` asked for", n.name)))
+}
+
+/// A handle parameter whose comment says `` `name` (0: ``, the header's way of giving none: `T?`.
+fn zero_is_none(comment: &str, name: &str, ty: STy) -> STy {
+    let lead = format!("`{name}` (");
+    let says = comment.match_indices(&lead).any(|(at, _)| {
+        let group = &comment[at + lead.len()..];
+        group.starts_with("0: ")
+    });
+    if says && matches!(ty, STy::Handle(_) | STy::HandleOf(..)) {
+        STy::Opt(Box::new(ty))
+    } else {
+        ty
+    }
+}
+
 /// A pointer parameter whose comment says `` `name` (null: ``: `T?`.
 fn nullable(comment: &str, name: &str, ty: STy) -> STy {
     // `name` (null: ...), or the parenthesis saying it among other things: `src` (texels; null: the whole).
@@ -2216,6 +2238,14 @@ impl Face {
                     i += 2;
                     continue;
                 }
+                // Bytes of the count the caller asks for: the script gives the count and gets them.
+                if asked_bytes(&f.comment, ps, i) {
+                    let n = &ps[i + 1];
+                    params.push(SParam::Value { name: n.name.clone(), ty: STy::Number(n.ty.base.clone()) });
+                    outs.push(STy::Bytes);
+                    i += 2;
+                    continue;
+                }
                 if buffer && fixed_text_room(&f.comment, ps, i, &f.result).is_some() {
                     outs.push(STy::Text);
                     i += 2;
@@ -2309,7 +2339,7 @@ impl Face {
                     continue;
                 }
                 let Some(ty) = self.value_ty(t, own) else { return unfit(&d.name, ParamWhy::Type, t.base.clone()) };
-                params.push(SParam::Value { name: d.name.clone(), ty });
+                params.push(SParam::Value { name: d.name.clone(), ty: zero_is_none(&f.comment, &d.name, ty) });
                 i += 1;
             }
             // a stream, whose `events:` line lists its kinds; LUMA_OK at once or LUMA_PENDING.
