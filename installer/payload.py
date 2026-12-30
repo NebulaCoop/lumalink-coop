@@ -14,7 +14,9 @@ game. LumaLink ships the target SDK and never the game.
 
 starts refuses a Windows program that a new PC cannot start: one that needs a DLL which Windows 10 does not bring, such
 as the Visual C++ runtime. Windows ends such a program before its first line, so it cannot say anything itself. check
-does the same with every program in the payload.
+does the same with every program in the payload, and refuses one of ours without its file details (company, product,
+version, description, file name), a program of ours with no manifest that runs it as the user who started it, or one
+that names a folder of the machine that built it.
 """
 
 import json
@@ -162,6 +164,25 @@ def starts(programs: list):
     print(f"{len(programs)} Windows programs start on a new Windows 10: " + ", ".join(p.name for p in programs))
 
 
+DETAILS = ("CompanyName", "FileDescription", "FileVersion", "OriginalFilename", "ProductName", "ProductVersion")
+AS_INVOKER = re.compile(rb"<requestedExecutionLevel\s[^>]*level\s*=\s*[\"']asInvoker[\"']")
+BUILT_AT = re.compile(rb"[A-Za-z]:[\\/][\x20-\x7e]{1,240}?\.(?:cpp|cxx|cc|c|h|hpp|inc|rs|asm|pdb)(?![A-Za-z0-9])")
+
+
+def described(programs: list):
+    """Refuses a program of ours (LLVM's, under toolchain/, are its own) that says too little or too much about itself."""
+    for program in programs:
+        data = program.read_bytes()
+        lacks = [d for d in DETAILS if d.encode("utf-16-le") + b"\0\0" not in data]
+        if lacks:
+            fail(f"{program.name}: its file details lack {', '.join(lacks)}")
+        if program.suffix.lower() == ".exe" and not AS_INVOKER.search(data):
+            fail(f"{program.name}: no manifest that runs it as the user who started it (asInvoker)")
+        built = BUILT_AT.search(data)
+        if built:
+            fail(f"{program.name} names a folder of the machine that built it: {built.group().decode('ascii')}")
+
+
 def check(payload: Path):
     targets = sorted(p for p in (payload / "targets").glob("*/target.json")) if (payload / "targets").is_dir() else []
     if not targets:
@@ -184,6 +205,7 @@ def check(payload: Path):
     programs = sorted(p for p in payload.rglob("*") if p.suffix.lower() in (".exe", ".dll"))
     if programs:
         starts(programs)
+        described([p for p in programs if p.relative_to(payload).parts[0] != "toolchain"])
     files = sum(1 for p in payload.rglob("*") if p.is_file())
     print(f"payload: {files} files, targets {', '.join(t.parent.name for t in targets)}, none of the game")
 
@@ -194,7 +216,9 @@ def main():
     elif len(sys.argv) == 3 and sys.argv[1] == "check":
         check(Path(sys.argv[2]).resolve())
     elif len(sys.argv) >= 3 and sys.argv[1] == "starts":
-        starts([Path(p).resolve() for p in sys.argv[2:]])
+        programs = [Path(p).resolve() for p in sys.argv[2:]]
+        starts(programs)
+        described(programs)
     else:
         sys.exit(__doc__.split("\n\n")[1])
 

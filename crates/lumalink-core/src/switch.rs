@@ -73,10 +73,12 @@ pub fn ffmpeg_hint() -> &'static str {
 /// The Switch cutscenes are BT.709 at video range and do not say so: tagged, not converted.
 const TAGS: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
 
+/// About twice the size of the Switch version's own video with no loss an eye finds (VMAF 98 of the ending, 6 s), and quick to
+/// decode on a phone.
 fn encode_args(from: &Path, to: &Path) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = ["-nostdin", "-v", "error", "-y", "-i"].iter().map(Into::into).collect();
     args.push(from.into());
-    args.extend(["-map", "0:v:0", "-vf", TAGS, "-c:v", "libsvtav1", "-crf", "22", "-preset", "8", "-g", "120", "-pix_fmt", "yuv420p", "-an", "-f", "webm"].iter().map(Into::into));
+    args.extend(["-map", "0:v:0", "-vf", TAGS, "-c:v", "libsvtav1", "-crf", "30", "-preset", "6", "-g", "120", "-svtav1-params", "tune=0:fast-decode=1", "-pix_fmt", "yuv420p", "-an", "-f", "webm"].iter().map(Into::into));
     args.push(to.into());
     args
 }
