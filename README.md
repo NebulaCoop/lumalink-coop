@@ -7,6 +7,11 @@ with the game's own validator, so a mod LumaLink packs is one the game accepts.
 
 Modding docs: [nebula.keepvaibin.com/modding/docs](https://nebula.keepvaibin.com/modding/docs/)
 
+> [!NOTE]
+> **AI-generated code.** This is NebulaCoop's fork of LumaLink. Its co-op additions were written by an AI coding agent
+> (Anthropic's Claude), directed, reviewed and tested by its maintainers, and much of upstream LumaLink's history names
+> Claude as a co-author too. See [AI disclosure](#ai-disclosure).
+
 ## Install
 
 LumaLink Setup installs the window, the command line, the compiler that builds mod code (clang and lld of LLVM
@@ -131,5 +136,19 @@ far; run it again for any Setup added later.
 Before the tag, run the LLVM workflow on main when its cache is older than a week (the Setup for Intel Macs compiles LLVM
 itself, which takes over two hours), then the release workflow on main as a dry run: it builds every Setup, and it fills the
 caches the tag's run reads.
+
+## AI disclosure
+
+This repository is largely AI-generated, and we'd rather you know that up front.
+
+- **NebulaCoop's additions** (the `coop.*` LumaScript calls and co-op events, the built-in co-op mods such as the
+  Personal Star Counter and Character Movesets, characters and palettes, the SDK syncs, CI and the issue templates)
+  were written by an AI coding agent, Anthropic's Claude, and reviewed and tested by NebulaCoop's maintainers.
+- **Upstream [LumaLink](https://github.com/keepvaibin/lumalink)**, by keepvaibin, is where everything else comes from.
+  Many of its commits name Claude as a co-author; see its own repository for how it is made.
+- **People** decide what gets made, review the changes and test them before they're merged.
+
+AI-written code can have mistakes a person would not make. If you find one in the co-op parts, please
+[open an issue](https://github.com/NebulaCoop/lumalink-coop/issues).
 
 GPL-3.0-only.
