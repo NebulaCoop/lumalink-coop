@@ -75,7 +75,7 @@ fn targets_are_listed_and_chosen() {
     // Nothing bundled or added: this LumaLink's own target, with no Nebula and no game files.
     let list = lumalink(dir.path(), &["target", "list"]);
     assert_eq!(list.code, 0, "{}{}", list.out, list.err);
-    assert!(list.out.contains("* Nebula 2.0 (nebula-2.0)"), "{}", list.out);
+    assert!(list.out.contains("* Nebula 2.1 (nebula-2.0)"), "{}", list.out);
     assert!(list.out.contains("Nebula 2.0.0 is not installed"), "{}", list.out);
     assert!(list.out.contains("Game files: none yet"), "{}", list.out);
 
@@ -130,7 +130,7 @@ fn an_import_changes_nothing_when_it_fails() {
 
     let removed = lumalink(dir.path(), &["import", "--remove"]);
     assert_eq!(removed.code, 0, "{}{}", removed.out, removed.err);
-    assert!(removed.out.contains("No game files are imported for Nebula 2.0"), "{}", removed.out);
+    assert!(removed.out.contains("No game files are imported for Nebula 2.1"), "{}", removed.out);
 }
 
 /// A mod of loose files converted before the game is there: it waits for the game, how to give it is said as the

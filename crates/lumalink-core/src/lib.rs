@@ -34,6 +34,7 @@ pub mod templates;
 pub mod messages;
 pub mod numbers_code;
 pub mod plan;
+pub mod switch;
 pub mod table_patch;
 pub mod targets;
 pub mod text;

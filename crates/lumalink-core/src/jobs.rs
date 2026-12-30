@@ -25,8 +25,8 @@ pub struct Inputs {
     pub game: Option<PathBuf>,
     /// Leave the installed game out: what `game` and `names` do not name is not given.
     pub no_installed: bool,
-    /// The Nebula release a mod's own `nebula` range is checked against (L803): the chosen target's first release;
-    /// this LumaLink's own when none is given.
+    /// The Nebula release a mod's own `nebula` range is checked against (L803): the one the chosen target's files come
+    /// from (its LumaKit can need a later release than the target's first); this LumaLink's own when none is given.
     pub nebula: Option<String>,
     /// LumaLink's mod folder: the mods (folders and .luma files) a mod's `needs` are found in (docs/modding/format/validator.md,
     /// "the other mods"). None: each need is looked for where its build finds it (`needed_mods`); one found nowhere is not checked, and the report says so.
@@ -44,7 +44,7 @@ impl Inputs {
     pub fn resolved(&self, session: &crate::targets::Session) -> Inputs {
         let mut out = self.clone();
         if out.nebula.is_none() {
-            out.nebula = Some(session.target.manifest.min_nebula.clone());
+            out.nebula = Some(session.release());
         }
         if self.no_installed || (self.game.is_some() && self.names.is_some()) {
             return out;
@@ -433,6 +433,11 @@ pub enum PackOutcome {
 /// A folder written as a .luma once the validator passes it with every rule checked, the written file checked again.
 /// `output` defaults to `<id>-<version>.luma` beside the folder. Returns the folder's report and what came of it.
 pub fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<(Report, PackOutcome)> {
+    pack_made(folder, output, inputs, luma_validate::NotChecked::needs_input)
+}
+
+/// [`pack`] for a folder LumaLink made itself: `refuses` says which rules left unchecked keep it from being written.
+pub(crate) fn pack_made(folder: &Path, output: Option<PathBuf>, inputs: &Inputs, refuses: fn(&luma_validate::NotChecked) -> bool) -> Result<(Report, PackOutcome)> {
     if !folder.is_dir() {
         bail!(say!("LumaLink.NotFolder", path = folder.display()));
     }
@@ -442,7 +447,7 @@ pub fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<(
     }
     // A rule only the player's game can check (a class a mod's code makes, the player's device) is said and packed;
     // one an input of LumaLink's would check refuses.
-    if report.not_checked.iter().any(luma_validate::NotChecked::needs_input) {
+    if report.not_checked.iter().any(refuses) {
         return Ok((report, PackOutcome::Unchecked));
     }
     let about = report.about.as_ref().with_context(|| say!("LumaLink.NoAbout"))?;
@@ -456,7 +461,7 @@ pub fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<(
     let summary = luma_file::write(&files, temporary.path())?;
     // The written file is checked again, whole: what is published is what passed.
     let again = validate_as(temporary.path(), folder, inputs)?;
-    if !again.passed() || again.not_checked.iter().any(luma_validate::NotChecked::needs_input) {
+    if !again.passed() || again.not_checked.iter().any(refuses) {
         return Ok((report, PackOutcome::WrittenFails(Box::new(again))));
     }
     temporary.finish(&output).with_context(|| say!("LumaLink.CannotWrite", path = output.display()))?;
@@ -2420,6 +2425,19 @@ out.mkdir(parents=True)
         let (report, outcome) = pack(&folder, None, &Inputs::none()).unwrap();
         assert!(matches!(outcome, PackOutcome::Errors), "{:?}", report.findings);
         assert!(report.findings.iter().any(|f| f.code == 803), "{:?}", report.findings);
+    }
+
+    /// A mod is checked against the release the target's files come from, not the first one the target is for: the
+    /// LumaKit beside them can need a later one, and a new mod with it was refused (L803).
+    #[test]
+    fn a_range_is_checked_against_the_release_the_target_comes_from() {
+        let mut target = crate::targets::Target::own();
+        target.manifest.min_nebula = "2.0.0".into();
+        target.manifest.bundled_nebula = Some("2.1.0".into());
+        let session = crate::targets::Session::of(target, None);
+        assert_eq!(Inputs::none().resolved(&session).nebula.as_deref(), Some("2.1.0"));
+        let given = Inputs { nebula: Some("2.0.1".into()), ..Inputs::none() };
+        assert_eq!(given.resolved(&session).nebula.as_deref(), Some("2.0.1"), "one named is kept");
     }
 
     #[test]

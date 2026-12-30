@@ -709,11 +709,16 @@ impl Gen<'_> {
                 (None, true) if matches!(k.fields.iter().find(|(n, _)| n == "data"), Some((_, STy::Struct(_)))) => {
                     let Some((_, STy::Struct(dn))) = k.fields.iter().find(|(n, _)| n == "data") else { return None };
                     let dc = face.struct_c.get(dn)?.clone();
-                    let (_, make, _) = self.text_struct(service, dn)?;
                     let sized = if self.service_sized(&dc) { format!(" && ((const {dc}*)ev->data)->size >= (uint32_t)sizeof({dc})") } else { String::new() };
-                    body.push_str(&format!(
-                        "        if (ev->data != 0{sized} && {make}(&r->data, (const {dc}*)ev->data, file, line) != 0) return 0;\n"
-                    ));
+                    if self.service_struct(service, dn).is_some() {
+                        // Of plain values only (display's TOUCH_DOWN): the C struct is the script's value.
+                        body.push_str(&format!("        if (ev->data != 0{sized}) r->data = *(const {dc}*)ev->data;\n"));
+                    } else {
+                        let (_, make, _) = self.text_struct(service, dn)?;
+                        body.push_str(&format!(
+                            "        if (ev->data != 0{sized} && {make}(&r->data, (const {dc}*)ev->data, file, line) != 0) return 0;\n"
+                        ));
+                    }
                 }
                 (None, true) => {
                     let g = give("ev->data", "ev->data_size", "return 0;");
