@@ -421,10 +421,11 @@ fn every_sdk_header_reads() {
         assert!(matches!(&assets.function("cook").unwrap().shape, Shape::Callable { gives: Gives::Request { kind, .. }, .. } if kind == "cooked"), "{:?}", assets.function("cook").unwrap().shape);
     }
     assert!(errors.is_empty(), "{}", errors.iter().map(|e| e.0.clone()).collect::<Vec<_>>().join("\n"));
-    // 43: with player, events, inspect, game and mii, and from Nebula 2.0.1 presence (luma_presence.h), save.session
-    // (luma_save.h), achievements (luma_achievements.h), state (luma_state.h), viewport (luma_viewport.h) and xr (luma_xr.h).
-    assert_eq!(s.faces.len(), 43, "{:?}", s.faces.keys().collect::<Vec<_>>());
-    assert!(["player", "events", "inspect", "game", "mii", "state", "viewport", "xr"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
+    // 44: with player, events, inspect, game and mii, and from Nebula 2.0.1 presence (luma_presence.h), save.session
+    // (luma_save.h), achievements (luma_achievements.h), state (luma_state.h), viewport (luma_viewport.h) and xr (luma_xr.h);
+    // from 2.1.0 display (luma_display.h).
+    assert_eq!(s.faces.len(), 44, "{:?}", s.faces.keys().collect::<Vec<_>>());
+    assert!(["player", "events", "inspect", "game", "mii", "state", "viewport", "xr", "display"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
     // Each table grows only at its end, and each member names the minor that added it (`1.<minor>.`, none for 1.0):
     // a mod is imported at the minor of the newest function it calls (M-116), never above the header's own.
     for (name, face) in &s.faces {
