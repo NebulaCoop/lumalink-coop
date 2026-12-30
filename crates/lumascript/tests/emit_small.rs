@@ -3123,11 +3123,16 @@ fn machines_and_module_writes_stay_linear() {
         assert!(parsed.is_empty(), "{parsed:?}");
         [Source { path: "main".into(), module }, lumascript::check::std_source()]
     };
-    // Each size's fastest of three, the two sizes in turn in each round: one build timed alone can be slowed several
-    // times over by the other tests running beside it, and load that comes later falls on both sizes, not the larger.
+    // Each size's fastest, the two sizes in turn in each round: one build timed alone can be slowed several times over by
+    // the other tests running beside it, and load that comes later falls on both sizes, not the larger. Three rounds, and
+    // up to twelve while the larger's is still over the limit: a busy machine slowed it in all of the first three
+    // (GitHub's Intel Mac, 12-30), and time that grows with the square is over it in every round.
     let sizes = [source(400), source(1_600)];
     let mut took = [std::time::Duration::MAX; 2];
-    for _ in 0..3 {
+    for round in 0..12 {
+        if round >= 3 && took[1] < took[0] * 8 {
+            break;
+        }
         for (k, sources) in sizes.iter().enumerate() {
             let start = std::time::Instant::now();
             let built = lumascript::on_compiler_stack(|| {
