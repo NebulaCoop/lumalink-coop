@@ -82,6 +82,7 @@ installed some other way (a package manager, a copy of the programs) is told abo
 | `lumalink run <folder or .luma>` | Imports the mod into the installed game and starts it |
 | `lumalink install <mod or modpack>` | Imports it into the installed game without starting it |
 | `lumalink test <folder>` | Builds the mod and runs its test blocks and each `tests/**/test.json` in the game, hidden and silent |
+| `lumalink switch <romfs folder>` | Makes one `.luma` of the HD textures and cutscenes of your own copy of the Switch version, for personal use |
 | `lumalink convert <mod> <folder>` | Converts a Riivolution pack, disc-layout folder, loose files, texture pack or Gecko list to a mod folder |
 | `lumalink format <paths>` | Formats `.lum` files; `--check` writes nothing |
 | `lumalink list <.luma>` | What is inside |

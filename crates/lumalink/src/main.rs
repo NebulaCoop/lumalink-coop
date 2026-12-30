@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
-//! The command line: `new`, `check`, `pack`, `list`, `extract`, `explain`, `verify`, `run`, `convert`,
+//! The command line: `new`, `check`, `pack`, `list`, `extract`, `explain`, `verify`, `run`, `convert`, `switch`,
 //! `add`, `lsp`, `format`, `build`, `test`, `target` and `import`. Every command that reads the game reads the chosen
 //! target's (`lumalink_core::targets`): the installed Nebula's game files and self-description when it is one the
 //! target is for, else the target's own SDK and imported game files, unless `--game` (and `--names`) name another, or
@@ -422,6 +422,23 @@ enum Command {
         #[arg(long, value_name = "DISC")]
         base: Option<PathBuf>,
     },
+    /// Make one .luma of the HD textures and cutscenes of your own copy of the Switch version, for yourself.
+    Switch {
+        /// The extracted game: its romfs folder, or the folder that holds it.
+        #[arg(value_name = "FOLDER")]
+        from: PathBuf,
+        /// The .luma to write. Default: switch-hd.luma in this folder.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Leave out the cutscenes.
+        #[arg(long)]
+        skip_movies: bool,
+        /// Keep the cutscenes as they are: quick, but they play on Windows only.
+        #[arg(long, conflicts_with = "skip_movies")]
+        windows_only: bool,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// The editor server: the Language Server Protocol over stdin and stdout for a mod's LumaScript.
     Lsp {
         #[arg(long, value_name = "FOLDER")]
@@ -767,6 +784,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
             convert(&from, &folder, game, name, authors, accept_losses, base)
         }
+        Command::Switch { from, output, skip_movies, windows_only, inputs } => switch(&from, output, skip_movies, windows_only, &inputs),
         Command::Lsp { names, sdk, no_installed } => lsp(names, sdk, no_installed),
         Command::Services { sdk, unreachable, forms } => services(sdk, unreachable, forms),
         // A target not there, an SDK or disc that is not one: refused (exit 1), with nothing changed.
@@ -1470,6 +1488,28 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
             Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
     }
+}
+
+/// `lumalink switch`: the textures and cutscenes of the player's own Switch copy as one .luma (lumalink_core::switch).
+fn switch(from: &Path, output: Option<PathBuf>, skip_movies: bool, windows_only: bool, inputs: &Inputs) -> Result<ExitCode> {
+    use lumalink_core::switch::{self, Movies};
+    let output = output.unwrap_or_else(|| PathBuf::from(format!("{}.luma", switch::ID)));
+    let movies = match (skip_movies, windows_only) {
+        (true, _) => Movies::None,
+        (_, true) => Movies::Windows,
+        _ => switch::find_ffmpeg(None).map_or(Movies::Windows, Movies::Every),
+    };
+    if movies == Movies::Windows && !windows_only {
+        println!("{}\n  {}", say!("LumaLink.Switch.NoFfmpeg"), switch::ffmpeg_hint());
+    }
+    let made = switch::make(from, &output, &movies, &inputs.resolved(), &mut |line| println!("{line}"))?;
+    println!("{}", say!("LumaLink.Switch.Done", matched = made.textures.matched, pictures = made.textures.pictures, movies = made.movies));
+    let packed = matches!(made.outcome, PackOutcome::Packed { .. });
+    let code = print_pack(&made.report, made.outcome)?;
+    if packed {
+        println!("{}", say!("LumaLink.Switch.Personal"));
+    }
+    Ok(code)
 }
 
 fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<ExitCode> {
