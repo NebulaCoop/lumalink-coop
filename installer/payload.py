@@ -166,7 +166,8 @@ def starts(programs: list):
 
 DETAILS = ("CompanyName", "FileDescription", "FileVersion", "OriginalFilename", "ProductName", "ProductVersion")
 AS_INVOKER = re.compile(rb"<requestedExecutionLevel\s[^>]*level\s*=\s*[\"']asInvoker[\"']")
-BUILT_AT = re.compile(rb"[A-Za-z]:[\\/][\x20-\x7e]{1,240}?\.(?:cpp|cxx|cc|c|h|hpp|inc|rs|asm|pdb)(?![A-Za-z0-9])")
+# A drive and a folder. "://" is an address ("https://docs.rs"), never one.
+BUILT_AT = re.compile(rb"[A-Za-z]:(?:\\|/(?!/))[\x20-\x7e]{1,240}?\.(?:cpp|cxx|cc|c|h|hpp|inc|rs|asm|pdb)(?![A-Za-z0-9])")
 
 
 def described(programs: list):
