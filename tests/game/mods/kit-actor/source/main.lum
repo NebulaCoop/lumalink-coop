@@ -134,7 +134,10 @@ task run() {
     }
     if let r = shown {
         if let a = r.get() {
-            log fact "skinned_moved" length(a.mPosition - shown_at)
+            let fell = dot(shown_at - a.mPosition, up)
+            log fact "skinned_fell" fell
+            log fact "skinned_moved" length(a.mPosition - shown_at + up * fell)
+            log fact "skinned_on_ground" on_ground(a)
             log fact "skinned_alive" not MR::isDead(a)
             a.kill()
         }

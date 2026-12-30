@@ -9,6 +9,9 @@ name: Release
 # there. A Setup the release already has with its signature is left as it is.
 # Run by hand with "dry run", it builds every Setup from the chosen branch and keeps them as the run's artifacts:
 # no tag, no release.
+# The six Setups are built side by side. The crates LumaLink uses, compiled, and the pinned LLVM (installer/pinned_llvm.py checks
+# every file of it, kept or fetched) come from main's cache: a tag's run reads it and writes none, so a dry run on main before the
+# tag makes the tag's run quick.
 on:
   push:
     tags: ['v*']
@@ -33,7 +36,7 @@ jobs:
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           ref: ${{ env.TAG }}
       - name: The release
@@ -61,28 +64,32 @@ jobs:
       matrix:
         include:
           - os: windows-2022
-            llvm: clang+llvm-{0}-x86_64-pc-windows-msvc
+            llvm: archive
           - os: windows-11-arm
-            llvm: clang+llvm-{0}-aarch64-pc-windows-msvc
+            llvm: archive
           - os: ubuntu-22.04
-            llvm: LLVM-{0}-Linux-X64
+            llvm: archive
           - os: ubuntu-22.04-arm
-            llvm: LLVM-{0}-Linux-ARM64
+            llvm: archive
           - os: macos-15
-            llvm: LLVM-{0}-macOS-ARM64
+            llvm: archive
           # LLVM publishes no Intel Mac archive: this job builds clang and lld from LLVM's source release (cached).
           - os: macos-15-intel
             llvm: source
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           ref: ${{ inputs.dry_run && github.sha || env.TAG }}
       - name: Nebula at the pinned commit
         shell: bash
         run: |
-          git clone --filter=blob:none https://github.com/NebulaCoop/nebula-coop.git nebula
-          git -C nebula checkout "$(cat nebula.commit)"
+          # That commit alone, without the history: nothing of the build reads it.
+          commit=$(tr -d '\r\n' < nebula.commit)
+          git init -q nebula
+          git -C nebula fetch -q --depth 1 https://github.com/NebulaCoop/nebula-coop.git "$commit"
+          git -C nebula checkout -q --detach FETCH_HEAD
+          [ "$(git -C nebula rev-parse HEAD)" = "$commit" ]
       # The game target LumaLink comes with: that Nebula release's mod SDK, made from its release build by
       # installer/export-target-sdk.py and published with it. installer/payload.py checks it is of the pinned tree.
       - name: The Nebula release's mod SDK
@@ -93,8 +100,12 @@ jobs:
           release=$(tr -d '\r' < nebula/CMakeLists.txt | sed -n 's/^project(Nebula VERSION \([0-9.]*\).*/\1/p')
           gh release download "v$release" --repo keepvaibin/nebula --pattern "Nebula-$release-ModSDK.zip" --dir "$RUNNER_TEMP"
           echo "TARGET_SDK=$RUNNER_TEMP/Nebula-$release-ModSDK.zip" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.12'
       - name: The pinned LLVM's version
@@ -108,18 +119,23 @@ jobs:
         with:
           version: ${{ steps.llvm.outputs.version }}
           os: ${{ matrix.os }}
+      - name: The pinned LLVM, kept from an earlier run
+        id: kept
+        if: matrix.llvm != 'source'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-${{ steps.llvm.outputs.version }}-${{ matrix.os }}-${{ hashFiles('installer/pinned_llvm.py') }}
       - name: The pinned LLVM
         if: matrix.llvm != 'source'
         shell: bash
-        run: |
-          llvm=${{ steps.llvm.outputs.version }}
-          archive=$(echo '${{ matrix.llvm }}' | sed "s/{0}/$llvm/")
-          curl -fsSL -o "$RUNNER_TEMP/llvm.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvm/$archive.tar.xz"
-          # Relative paths: Git Bash's tar reads "D:\..." as a remote host.
-          cd "$RUNNER_TEMP"
-          mkdir llvm
-          tar -xJf llvm.tar.xz -C llvm --strip-components=1
-          rm llvm.tar.xz
+        run: python -X utf8 -I installer/pinned_llvm.py get "$RUNNER_TEMP/llvm"
+      - name: Keep the pinned LLVM
+        if: matrix.llvm != 'source' && steps.kept.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.kept.outputs.cache-primary-key }}
       - name: Build the Setup (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -130,7 +146,7 @@ jobs:
         run: sh installer/build-setup.sh --llvm "$RUNNER_TEMP/llvm" --target-sdk "$TARGET_SDK" --output "$RUNNER_TEMP/dist"
       - name: Keep it (dry run)
         if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: setup-${{ matrix.os }}
           path: ${{ runner.temp }}/dist/LumaLink-*Setup*
@@ -145,6 +161,6 @@ jobs:
           for file in "$RUNNER_TEMP"/dist/LumaLink-*Setup*; do
             name=$(basename "$file")
             case $name in *.sig) continue ;; esac
-            if echo "$have" | grep -qx "$name.sig"; then echo "$name is there, signed"; continue; fi
+            if grep -qx "$name.sig" <<< "$have"; then echo "$name is there, signed"; continue; fi
             gh release upload "$TAG" "$file" --clobber --repo "$GITHUB_REPOSITORY"
           done

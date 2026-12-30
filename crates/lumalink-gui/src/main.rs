@@ -10,7 +10,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use lumalink_gui::chrome::Mark;
-use lumalink_gui::{look, sky, words};
+use lumalink_gui::{look, opening, sky, words};
 use updates::Update;
 use luma_validate::{Finding, Level, Report};
 use lumalink_core::targets::{self, Session};
@@ -24,6 +24,7 @@ mod updates;
 
 use sky::{AMBER, BLUE_INK, GREEN, INK, RED, SOFT};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -327,11 +328,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
         Job::Convert { folder, accept_losses } => {
             let given = lumalink_core::convert::Given { name: None, authors: vec![], accept_losses, base: None };
             match jobs::convert(path, &folder, &given, inputs)? {
-                Convert::Losses(losses) => {
-                    let mut lines: Vec<Line> = losses.0.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)).collect();
-                    lines.push(Line::words(losses.to_string(), RED));
-                    (lines, None)
-                }
+                Convert::Losses(losses) => (losses_lines(&losses), None),
                 Convert::NeedsGame(why) => (needs_game(&why), None),
                 Convert::Done { converted, report: r } => {
                     let mut lines: Vec<Line> = converted
@@ -343,7 +340,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
                             lumalink_core::plan::Level::Blocked => Line::words(format!("{}: {}", say!("LumaLink.Level.Error"), n.text), RED),
                         })
                         .collect();
-                    lines.extend(converted.left_out.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)));
+                    lines.extend(left_out(&converted.left_out));
                     lines.push(Line::words(lumalink_core::convert::done_line(&folder, &converted), GREEN));
                     lines.extend(report(&r, Some(&folder)));
                     (lines, Some(folder))
@@ -356,11 +353,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
             let folder = work.path().join(&stem);
             let given = lumalink_core::convert::Given { name: None, authors: vec![], accept_losses, base: None };
             match jobs::convert(path, &folder, &given, inputs)? {
-                Convert::Losses(losses) => {
-                    let mut lines: Vec<Line> = losses.0.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)).collect();
-                    lines.push(Line::words(say!("LumaLink.Window.Losses", switch = say!("LumaLink.Window.AcceptLosses")), RED));
-                    (lines, None)
-                }
+                Convert::Losses(losses) => (losses_lines(&losses), None),
                 Convert::NeedsGame(why) => (needs_game(&why), None),
                 Convert::Done { converted, .. } => {
                     let mut lines: Vec<Line> = converted
@@ -372,7 +365,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
                             _ => Line::words(format!("{}: {}", say!("LumaLink.Level.Error"), n.text), RED),
                         })
                         .collect();
-                    lines.extend(converted.left_out.iter().map(|(p, why)| Line::words(say!("LumaLink.Convert.LeftOut", path = p, why = why), AMBER)));
+                    lines.extend(left_out(&converted.left_out));
                     let (r, outcome) = jobs::pack(&folder, Some(luma.clone()), inputs)?;
                     let (packed, made) = pack_lines(&r, outcome, None);
                     lines.extend(packed);
@@ -491,6 +484,18 @@ fn mod_id(name: &str) -> String {
 /// amber, not red: nothing is wrong with the mod.
 fn needs_game(why: &lumalink_core::convert::NeedsGame) -> Vec<Line> {
     vec![Line::words(why.to_string(), AMBER), Line::words(say!("LumaLink.Window.GiveGame"), AMBER)]
+}
+
+/// The files a conversion left out, or would, in groups by their reason.
+fn left_out(files: &[(String, String)]) -> Vec<Line> {
+    lumalink_core::convert::left_out_lines(files).into_iter().map(|line| Line::words(line, AMBER)).collect()
+}
+
+/// A conversion that waits for the maker to leave files out: which and why, and the window's switch that does it.
+fn losses_lines(losses: &lumalink_core::convert::Losses) -> Vec<Line> {
+    let mut lines = left_out(&losses.0);
+    lines.push(Line::words(say!("LumaLink.Window.Losses", switch = say!("LumaLink.Window.AcceptLosses")), RED));
+    lines
 }
 
 /// A mod folder's code built (`lumalink build`, every platform) with the target's names; its lines and whether it
@@ -837,6 +842,9 @@ struct App {
 impl App {
     /// The window on a target with the installed game against it, the paths given added.
     fn with(session: Session, paths: impl Iterator<Item = PathBuf>) -> Self {
+        // A test's window finds no Nebula, whatever the computer it runs on has installed (look_again looks there).
+        #[cfg(test)]
+        lumalink_core::installed::Installed::choose(std::path::Path::new("no Nebula in a test"), None);
         let (sender, receiver) = channel();
         let mut app = App {
             items: vec![],
@@ -1054,37 +1062,43 @@ impl eframe::App for Window {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> ExitCode {
     text::set_language(words::language());
+    opening::whole("LumaLink", false, || {
+        let ended = opening::begin("LumaLink", lumalink_core::update::VERSION).map_or_else(window, Err);
+        let Err(why) = ended else { return ExitCode::SUCCESS };
+        opening::tell("LumaLink", &format!("{}\n\n{}", say!("LumaLink.Opening.Failed", why = why), opening::help()), false);
+        ExitCode::FAILURE
+    })
+}
+
+/// The window, until it is closed; why, when it did not open or did not last.
+fn window() -> Result<(), String> {
     #[cfg(debug_assertions)]
     let size = shot::size().unwrap_or([1024.0, 700.0]);
     #[cfg(not(debug_assertions))]
     let size = [1024.0, 700.0];
     let viewport = egui::ViewportBuilder::default().with_title("LumaLink").with_app_id(look::APP_ID).with_inner_size(size).with_min_inner_size([480.0, 420.0]).with_drag_and_drop(true).with_icon(look::icon());
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
-        "LumaLink",
-        options,
-        Box::new(|creation| {
-            look::setup(&creation.egui_ctx);
-            // Paths given to the program (a file dropped on its icon, "Open with") are added as dropped ones are.
-            // The chosen target, else the newest (a LUMALINK_TARGET that names none is the command line's to refuse).
-            let session = Session::find(None).unwrap_or_else(|_| Session::of(targets::all().remove(0), lumalink_core::installed::Installed::find()));
-            // The tiles of the last start first (MODQA-061), then the paths given.
-            let mut app = App::with(session, std::iter::empty());
-            if let Some(folder) = lumalink_core::update::data_folder() {
-                app.restore(folder);
-            }
-            app.open_given(std::env::args_os().skip(1).map(PathBuf::from));
-            app.add_stopped(lumalink_core::running::left_over(lumalink_core::update::data_folder().as_deref()));
-            app.update = Update::at_start();
-            Ok(Box::new(Window {
-                app,
-                #[cfg(debug_assertions)]
-                shot: shot::asked(),
-            }))
-        }),
-    )
+    opening::window("LumaLink", options, |ctx| {
+        look::setup(ctx);
+        // Paths given to the program (a file dropped on its icon, "Open with") are added as dropped ones are.
+        // The chosen target, else the newest (a LUMALINK_TARGET that names none is the command line's to refuse).
+        let session = Session::find(None).unwrap_or_else(|_| Session::of(targets::all().remove(0), lumalink_core::installed::Installed::find()));
+        // The tiles of the last start first (MODQA-061), then the paths given.
+        let mut app = App::with(session, std::iter::empty());
+        if let Some(folder) = lumalink_core::update::data_folder() {
+            app.restore(folder);
+        }
+        app.open_given(std::env::args_os().skip(1).map(PathBuf::from));
+        app.add_stopped(lumalink_core::running::left_over(lumalink_core::update::data_folder().as_deref()));
+        app.update = Update::at_start();
+        Box::new(Window {
+            app,
+            #[cfg(debug_assertions)]
+            shot: shot::asked(),
+        })
+    })
 }
 
 #[cfg(test)]

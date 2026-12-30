@@ -4,12 +4,17 @@
 
     python installer/payload.py stage-target <sdk .zip or folder> <payload folder>
     python installer/payload.py check <payload folder>
+    python installer/payload.py starts <Windows program>...
 
 stage-target puts a target SDK (installer/export-target-sdk.py) in the payload as targets/<id>/, where LumaLink finds
 the targets that come with it (crates/lumalink-core/src/targets.rs, bundled_folder). The SDK must be of the Nebula
 tree LumaLink is built from (nebula/, at nebula.commit): its release, store version and LUMA_API. check refuses a payload with no
 target, or with any part of the game in it: a program or game module of Nebula's, a shader, game files, a packaged
 game. LumaLink ships the target SDK and never the game.
+
+starts refuses a Windows program that a new PC cannot start: one that needs a DLL which Windows 10 does not bring, such
+as the Visual C++ runtime. Windows ends such a program before its first line, so it cannot say anything itself. check
+does the same with every program in the payload.
 """
 
 import json
@@ -32,6 +37,16 @@ FIELDS_2 = {"schema": int, "id": str, "display_name": str, "nebula_range": str, 
             "names_dir": str, "capabilities_file": (str, type(None))}
 
 
+# The DLLs of a new Windows 10's system folder that LumaLink's programs may need (lower case), beside its API sets: with
+# the Universal C Runtime (api-ms-win-crt-*, ucrtbase), without the Visual C++ runtime (vcruntime140, msvcp140).
+WINDOWS_DLLS = frozenset("""
+advapi32.dll bcrypt.dll bcryptprimitives.dll cfgmgr32.dll combase.dll comctl32.dll comdlg32.dll crypt32.dll dbghelp.dll
+dwmapi.dll dxgi.dll gdi32.dll imm32.dll iphlpapi.dll kernel32.dll ncrypt.dll ntdll.dll ole32.dll oleacc.dll oleaut32.dll
+opengl32.dll powrprof.dll propsys.dll psapi.dll rpcrt4.dll secur32.dll setupapi.dll shcore.dll shell32.dll shlwapi.dll
+ucrtbase.dll uiautomationcore.dll user32.dll userenv.dll uxtheme.dll version.dll winhttp.dll winmm.dll ws2_32.dll
+""".split())
+
+
 def fail(why):
     sys.exit(f"payload.py: {why}")
 
@@ -50,8 +65,9 @@ def game_files_in(folder: Path) -> list:
 
 
 def read_manifest(folder: Path) -> dict:
-    """The target's id, name, min_nebula, store_version, luma_api and names_dir, from either form of target.json, as
-    targets.rs reads them."""
+    """The target's id, name, release, store_version, luma_api and names_dir, from either form of target.json, as
+    targets.rs reads them. release is the Nebula release the SDK was made from: bundled_nebula, which the first form
+    lacks (there it is min_nebula). min_nebula is the first release of the target, 2.0.0 for every 2.0.x."""
     try:
         manifest = json.loads((folder / "target.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -62,7 +78,7 @@ def read_manifest(folder: Path) -> dict:
     if set(manifest) != set(fields) or any(not isinstance(manifest[k], t) or isinstance(manifest[k], bool) for k, t in fields.items()):
         fail(f"{folder / 'target.json'} is not a target's: it holds {sorted(manifest)}")
     if fields is FIELDS:
-        return dict(manifest, names_dir="luma")
+        return dict(manifest, release=manifest["min_nebula"], names_dir="luma")
     if manifest["schema"] != 2:
         fail(f"{folder / 'target.json'} is schema {manifest['schema']}; this LumaLink reads 2")
     api = manifest["lumacore_api"].split(".")
@@ -72,7 +88,7 @@ def read_manifest(folder: Path) -> dict:
     names = Path(manifest["names_dir"])
     if names.is_absolute() or ".." in names.parts:
         fail(f"{folder / 'target.json'} names a folder outside it: {manifest['names_dir']}")
-    return {"id": manifest["id"], "name": manifest["display_name"], "min_nebula": manifest["min_nebula"],
+    return {"id": manifest["id"], "name": manifest["display_name"], "release": manifest["bundled_nebula"],
             "store_version": store["major"], "luma_api": int(api[0]), "names_dir": manifest["names_dir"]}
 
 
@@ -87,7 +103,7 @@ def of_the_tree(manifest: dict, nebula: Path):
             fail(f"{nebula / file} does not say it")
         return hit.group(1)
     tree = {
-        "min_nebula": found("CMakeLists.txt", r"project\(Nebula VERSION (\d+\.\d+\.\d+)"),
+        "release": found("CMakeLists.txt", r"project\(Nebula VERSION (\d+\.\d+\.\d+)"),
         "store_version": int(found("runtime/include/galaxy/store_version.inc", r"^\s*(\d+)u?\s*$")),
         "luma_api": int(found("native/include/luma.h", r"#define LUMA_API (\d+)u")),
     }
@@ -128,6 +144,24 @@ def target_file(relative: Path) -> bool:
     return relative.parts[:1] == ("sdk",) or relative.name.lower().endswith((".rows", ".json", ".luma"))
 
 
+def starts(programs: list):
+    """Refuses a program that needs a DLL neither Windows 10 brings nor stands beside it. The Nebula tree's own reader of
+    a program's imports, load-time and delay-loaded, does the reading."""
+    sys.path.insert(0, str(NEBULA / "tools"))
+    from check_win7_imports import read_imports
+    missing = []
+    for program in programs:
+        needs = sorted({dll.lower() for dll, _, _ in read_imports(program.read_bytes())})
+        if not needs:
+            fail(f"{program} names no DLL at all: it was not read")
+        lacks = [d for d in needs if d not in WINDOWS_DLLS and not d.startswith("api-ms-win-") and not (program.parent / d).is_file()]
+        if lacks:
+            missing.append(f"{program.name} needs {', '.join(lacks)}")
+    if missing:
+        fail("a new Windows 10 PC cannot start it: " + "; ".join(missing))
+    print(f"{len(programs)} Windows programs start on a new Windows 10: " + ", ".join(p.name for p in programs))
+
+
 def check(payload: Path):
     targets = sorted(p for p in (payload / "targets").glob("*/target.json")) if (payload / "targets").is_dir() else []
     if not targets:
@@ -147,6 +181,9 @@ def check(payload: Path):
     links = [p for p in payload.rglob("*") if p.is_symlink()]
     if links:
         fail(f"the payload holds a link: {links[0].relative_to(payload)}")
+    programs = sorted(p for p in payload.rglob("*") if p.suffix.lower() in (".exe", ".dll"))
+    if programs:
+        starts(programs)
     files = sum(1 for p in payload.rglob("*") if p.is_file())
     print(f"payload: {files} files, targets {', '.join(t.parent.name for t in targets)}, none of the game")
 
@@ -156,6 +193,8 @@ def main():
         stage_target(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     elif len(sys.argv) == 3 and sys.argv[1] == "check":
         check(Path(sys.argv[2]).resolve())
+    elif len(sys.argv) >= 3 and sys.argv[1] == "starts":
+        starts([Path(p).resolve() for p in sys.argv[2:]])
     else:
         sys.exit(__doc__.split("\n\n")[1])
 

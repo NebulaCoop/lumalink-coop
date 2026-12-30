@@ -6,9 +6,10 @@
 //! imported game (its names table, NebulaData/TextureNames.tsv), the same way Nebula converts a pack it is given
 //! (runtime dolphin_pack.cpp).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use nebula_import::cook::texture::name_hash;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -221,9 +222,56 @@ pub fn converted_file(row: &TextureRow, arbitrary: bool, level: u8, extension: &
     out
 }
 
-/// What converting a pack into a `.luma` did.
+/// The names of the game's textures as the game looks them up: hashes, without regard to case.
+pub fn name_set(names: &[TextureRow]) -> HashSet<u64> {
+    names.iter().map(|row| name_hash(&row.name)).collect()
+}
+
+/// The name a pack's file under the game's own names stands for, as [`read_own_name`] reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnName {
+    /// The game's texture, `<model>/<texture>` or `<file>`, when it is `known`; else `<folder>/<stem>` without the
+    /// endings that came off.
+    pub name: String,
+    pub known: bool,
+    /// `_mip<n>`: a level of its own (1-31), 0 for the texture itself.
+    pub level: u8,
+    /// `_arb`: levels whose contents differ from the base's.
+    pub arbitrary: bool,
+}
+
+/// Reads a pack's file named for the game's textures (`folder`: the folders it is in, `stem`: its name without the
+/// extension), by the one rule Nebula has too (galaxy::textures::parse_pack_file; tests/texture-name-cases.tsv is run
+/// in both): the whole `<its folder>/<stem>` and then the whole `<stem>` are looked up among the game's names; only
+/// when neither is one, `_mip<n>` comes off and both are looked up again, then `_arb` and both again. The game has
+/// textures whose own names end in `_mip3`. Without names both endings come off.
+pub fn read_own_name(folder: &str, stem: &str, names: &HashSet<u64>) -> OwnName {
+    let last = folder.rsplit('/').next().filter(|f| *f != ".").unwrap_or("");
+    let named = |stem: &str| if last.is_empty() { stem.to_string() } else { format!("{last}/{stem}") };
+    let look = |stem: &str| [named(stem), stem.to_string()].into_iter().find(|n| names.contains(&name_hash(n)));
+    let (mut stem, mut level, mut arbitrary) = (stem, 0, false);
+    let mut found = look(stem);
+    if found.is_none() {
+        if let Some((base, number)) = stem.rsplit_once("_mip").and_then(|(base, n)| Some((base, decimal(n, 31).filter(|n| *n != 0)?))) {
+            (stem, level) = (base, number as u8);
+            found = look(stem);
+        }
+    }
+    if found.is_none() {
+        if let Some(base) = stem.strip_suffix("_arb").filter(|base| !base.is_empty()) {
+            (stem, arbitrary) = (base, true);
+            found = look(stem);
+        }
+    }
+    OwnName { known: found.is_some(), name: found.unwrap_or_else(|| named(stem)), level, arbitrary }
+}
+
+/// What converting a pack into a `.luma` does: planned first ([`plan_pack`]), so what the game cannot use is said
+/// before a pack of many gigabytes is copied, then written ([`Conversion::write`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conversion {
+    /// What is written: a file of the pack, and its place under `textures/`.
+    pub files: Vec<(PathBuf, String)>,
     /// Files written in all.
     pub written: usize,
     /// Dolphin files that stood for a game texture.
@@ -237,18 +285,60 @@ pub struct Conversion {
     pub kept: Vec<String>,
     /// Whether the player's game gave names to convert by.
     pub named: bool,
-    /// Files left out, with why: material maps, and pictures in a format the game does not read.
+    /// Files left out, with why: material maps, pictures in a format the game does not read, and pictures under a name
+    /// the player's game has no texture of.
     pub left_out: Vec<(String, String)>,
+    /// Pictures of the mod itself (a screenshot, a cover), not of the game: left out, and nothing is lost.
+    pub pictures: usize,
     /// Files a resource pack's file of the same name stood in for.
     pub shadowed: Vec<String>,
 }
 
-/// Copies the files that `wanted` takes from a pack's folders into `out`: Dolphin names converted to the game's
-/// (`names`), the pack's other files as they are. `roots` are the folders with the names they are shown by, the first
-/// winning: a resource pack's before the loose files. A Dolphin file standing for no texture of `names` is kept as it
-/// is, so no file is lost: Nebula tries it again on the player's own game. A material map, a material description and
-/// a picture the game does not read are left out, each with why.
-pub fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Path, wanted: impl Fn(&Path) -> bool) -> Result<Conversion> {
+impl Conversion {
+    /// Copies the planned files into `out`, the mod's `textures/`.
+    pub fn write(&self, out: &Path) -> Result<()> {
+        for (from, name) in &self.files {
+            let target = out.join(name);
+            fs::create_dir_all(target.parent().unwrap_or(out))?;
+            fs::copy(from, &target).with_context(|| crate::say!("LumaLink.CannotMake", path = target.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// The folders of a pack (relative to `root`) whose pictures under no name of the game's are pictures of the mod, a
+/// screenshot or a cover: the pack's top, and from there each folder that holds only one more, as an archive's own top
+/// folder does. A folder that holds textures (`textured`), or is where Dolphin's lie, is none.
+fn top_folders(root: &Path, textured: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut tops = BTreeSet::from([String::new()]);
+    let mut at = String::new();
+    while !textured.contains(&at) {
+        let folders: Vec<String> = fs::read_dir(root.join(&at))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let [folder] = folders.as_slice() else { break };
+        let place = ["load", "textures", NOTES_FOLDER].iter().any(|p| folder.eq_ignore_ascii_case(p)) || game_folder(folder).is_some();
+        at = if at.is_empty() { folder.clone() } else { format!("{at}/{folder}") };
+        if place || textured.contains(&at) {
+            break;
+        }
+        tops.insert(at.clone());
+    }
+    tops
+}
+
+/// What becomes of the files that `wanted` takes from a pack's folders: Dolphin names converted to the game's
+/// (`names`), files under the game's own names as they are. `roots` are the folders with the names they are shown by,
+/// the first winning: a resource pack's before the loose files. A Dolphin file standing for no texture of `names` is
+/// kept as it is, so no file is lost: Nebula tries it again on the player's own game. A material map, a material
+/// description, a picture the game does not read and one under a name that `names` does not have are left out, each
+/// with why; such a picture is the mod's own (a screenshot) at the pack's top, and anywhere when the mod is more than a
+/// texture pack (`more`). Without `names` nothing is known of a picture's name, and it is taken as it is.
+pub fn plan_pack(roots: &[(PathBuf, String)], names: &[TextureRow], more: bool, wanted: impl Fn(&Path) -> bool) -> Result<Conversion> {
     struct Source {
         path: PathBuf,
         root: usize,
@@ -257,20 +347,22 @@ pub fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Pat
         extension: String,
         name: Option<DolphinName>,
     }
+    let known = name_set(names);
     let mut conversion = Conversion { named: !names.is_empty(), ..Default::default() };
     let mut sources = Vec::new();
     let mut given = BTreeSet::new();
     for (index, (root, label)) in roots.iter().enumerate() {
-        let walk = walkdir::WalkDir::new(root).sort_by_file_name().into_iter().filter_entry(|e| !(e.file_type().is_dir() && e.file_name() == ".dolphin"));
-        for entry in walk {
-            let entry = entry?;
-            if !entry.file_type().is_file() || !wanted(entry.path()) {
+        // The folders that hold textures, and the pictures under no name of the game's.
+        let mut textured = BTreeSet::new();
+        let mut unknown = Vec::new();
+        for (relative, path) in pack_files(root)? {
+            if !wanted(&path) {
                 continue;
             }
-            let relative = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
             let shown = format!("{label}{relative}");
-            let extension = entry.path().extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
-            let stem = entry.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let extension = path.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let folder = relative.rsplit_once('/').map_or("", |(folder, _)| folder);
             if stem.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("tex1_")) {
                 if let Some(suffix) = material_suffix(&stem) {
                     conversion.left_out.push((shown, crate::say!("LumaLink.Texture.MaterialMap", suffix = format!("_{suffix}"))));
@@ -279,21 +371,33 @@ pub fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Pat
                 } else if (extension == ".png" || extension == ".dds") && parse_dolphin_name(&stem).is_none() {
                     conversion.left_out.push((shown, crate::say!("LumaLink.Texture.BadName")));
                 } else if extension == ".png" || extension == ".dds" {
-                    sources.push(Source { path: entry.path().to_path_buf(), root: index, relative, shown, extension, name: parse_dolphin_name(&stem) });
+                    textured.insert(folder.to_string());
+                    sources.push(Source { path, root: index, relative, shown, extension, name: parse_dolphin_name(&stem) });
                 } else {
                     conversion.left_out.push((shown, crate::say!("LumaLink.Texture.Format", format = format_name(&extension))));
                 }
                 continue;
             }
-            // A file of the pack's own naming: as it is, unless a folder before this one gave it.
+            if conversion.named && !read_own_name(folder, &stem, &known).known {
+                unknown.push((folder.to_string(), shown));
+                continue;
+            }
+            textured.insert(folder.to_string());
+            // A file under the game's own names: as it is, unless a folder before this one gave it.
             if !given.insert(relative.to_ascii_lowercase()) {
                 conversion.shadowed.push(shown);
                 continue;
             }
-            let target = out.join(&relative);
-            fs::create_dir_all(target.parent().unwrap_or(out))?;
-            fs::copy(entry.path(), &target)?;
+            conversion.files.push((path, relative));
             conversion.written += 1;
+        }
+        let tops = top_folders(root, &textured);
+        for (folder, shown) in unknown {
+            if more || tops.contains(&folder) {
+                conversion.pictures += 1;
+            } else {
+                conversion.left_out.push((shown, crate::say!("LumaLink.Texture.Unknown")));
+            }
         }
     }
     // The first folder's before the next's; in one, a palette named before "any palette", a DDS before a PNG, then by
@@ -330,9 +434,7 @@ pub fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Pat
                     continue;
                 }
                 given_by.insert(file.to_ascii_lowercase(), source.root);
-                let target = out.join(&file);
-                fs::create_dir_all(target.parent().unwrap_or(out))?;
-                fs::copy(&source.path, &target)?;
+                conversion.files.push((source.path.clone(), file));
                 conversion.textures += 1;
                 conversion.written += 1;
             }
@@ -347,14 +449,36 @@ pub fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Pat
                 continue;
             }
             kept_names.insert(file_name, source.root);
-            let target = out.join(&source.relative);
-            fs::create_dir_all(target.parent().unwrap_or(out))?;
-            fs::copy(&source.path, &target)?;
+            conversion.files.push((source.path.clone(), source.relative.clone()));
             conversion.kept.push(source.shown.clone());
             conversion.written += 1;
         }
     }
     Ok(conversion)
+}
+
+/// The folder beside a pack's textures in which Nebula keeps the Dolphin files it gave the game's names, and its notes
+/// (runtime dolphin_pack.cpp).
+const NOTES_FOLDER: &str = ".dolphin";
+
+/// A pack's files, (relative name, path), in name order. In a pack Nebula has converted, the Dolphin files it matched are
+/// there twice, and only the converted ones are given; those it set aside, as the game it runs has no such texture, are
+/// given at their own place.
+fn pack_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    let mut out = Vec::new();
+    let mut walk = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        if entry.file_type().is_dir() && entry.depth() != 0 && entry.file_name() == NOTES_FOLDER {
+            let folder = relative(entry.path().parent().unwrap_or(root));
+            out.extend(luma_validate::write::set_aside(entry.path(), &folder));
+            walk.skip_current_dir();
+        } else if entry.file_type().is_file() {
+            out.push((relative(entry.path()), entry.into_path()));
+        }
+    }
+    Ok(out)
 }
 
 /// A game id a folder's name means: RMGE01, RMG, or another game's.
@@ -433,6 +557,29 @@ pub fn is_resource_pack(path: &Path) -> bool {
         leaf == "manifest.json" || leaf.starts_with("tex1_")
     });
     found
+}
+
+/// A pack whose files all have the game's own names (`<model>/<texture>`), as Nebula leaves a Dolphin pack it has
+/// converted: with `names` a picture under one of them says so, without them DDS files in folders do, which nothing
+/// else a mod brings has.
+pub fn scan_own(root: &Path, names: &[TextureRow]) -> Option<PackInfo> {
+    let known = name_set(names);
+    let mut info = PackInfo { folder: root.to_path_buf(), ..Default::default() };
+    for (relative, path) in pack_files(root).ok()? {
+        let dds = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dds"));
+        if !dds && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            continue;
+        }
+        let folder = relative.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = read_own_name(folder, &stem, &known);
+        if folder.split('/').any(crate::layout::is_other_game_folder) || !if names.is_empty() { dds && !folder.is_empty() } else { name.known } {
+            continue;
+        }
+        *(if dds { &mut info.dds } else { &mut info.png }) += 1;
+        *(if name.level != 0 { &mut info.mips } else { &mut info.textures }) += 1;
+    }
+    (info.textures > 0).then_some(info)
 }
 
 pub fn scan(root: &Path) -> Option<PackInfo> {
@@ -590,6 +737,95 @@ mod tests {
         assert!(store_names(&dir.path().join("missing.pak")).is_empty());
     }
 
+    fn convert_into(roots: &[(PathBuf, String)], names: &[TextureRow], out: &Path) -> Conversion {
+        let done = plan_pack(roots, names, false, |_| true).unwrap();
+        done.write(out).unwrap();
+        done
+    }
+
+    /// The cases of `texture-name-cases.tsv`, the same file Nebula's own test runs its reader over.
+    #[test]
+    fn a_texture_name_is_read_as_the_game_reads_it() {
+        let mut ran = 0;
+        for line in include_str!("../tests/texture-name-cases.tsv").lines().filter(|l| !l.starts_with('#')).skip(1) {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let [folder, stem, names, key, level, arb, about] = cells[..] else { panic!("{line}") };
+            let names: HashSet<u64> = names.split('|').filter(|_| names != "none").map(name_hash).collect();
+            let name = read_own_name(folder, stem, &names);
+            let read = if name.known || names.is_empty() { name.name.to_lowercase() } else { "-".into() };
+            assert_eq!((read.as_str(), name.level.to_string().as_str(), if name.arbitrary { "1" } else { "0" }), (key, level, arb), "{folder}/{stem}: {about}");
+            ran += 1;
+        }
+        assert!(ran >= 29, "{ran} cases");
+    }
+
+    /// What the three SMG1 packs of 2.0.0's first days brought: textures whose own names end in `_mip3`, and pictures an
+    /// old Dolphin named, beside a screenshot of the pack.
+    #[test]
+    fn pictures_the_game_has_no_name_for_are_left_out_with_why_and_the_mods_own_are_not_textures() {
+        let row = |name: &str| TextureRow { name: name.into(), image: 1, palette: 0, width: 8, height: 8, format: 14 };
+        let names = [row("ForestHomePlanet/gras02_mip3"), row("Kuribo/KuriboBody"), row("MyTitleLogo")];
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        };
+        for name in ["HD/RMG/foresthomeplanet/gras02_mip3.dds", "HD/RMG/kuribo/KuriboBody_mip1.png", "HD/RMG/mytitlelogo.png", "HD/RMG/Unconverted/RMGE01_1c6e7cb9_1.png", "HD/RMG/other.png", "HD/screenshot.png", "cover.png"] {
+            put(name);
+        }
+        let roots = [(dir.path().to_path_buf(), String::new())];
+        let done = plan_pack(&roots, &names, false, |_| true).unwrap();
+        let files: Vec<&str> = done.files.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(files, ["HD/RMG/foresthomeplanet/gras02_mip3.dds", "HD/RMG/kuribo/KuriboBody_mip1.png", "HD/RMG/mytitlelogo.png"]);
+        let why = crate::say!("LumaLink.Texture.Unknown");
+        assert_eq!(done.left_out, [("HD/RMG/Unconverted/RMGE01_1c6e7cb9_1.png".to_string(), why.clone()), ("HD/RMG/other.png".to_string(), why)]);
+        assert_eq!((done.pictures, done.written), (2, 3), "the screenshot and the cover");
+        // In a mod that is more than a pack, a picture the game does not know is the mod's own wherever it lies.
+        let done = plan_pack(&roots, &names, true, |_| true).unwrap();
+        assert!(done.left_out.is_empty() && done.pictures == 4 && done.written == 3, "{done:?}");
+        // Without names nothing can be said of them.
+        let done = plan_pack(&roots, &[], false, |_| true).unwrap();
+        assert!(done.left_out.is_empty() && done.pictures == 0 && done.written == 7, "{done:?}");
+    }
+
+    /// A mods/<pack> folder Nebula has converted: the game's names, the matched Dolphin files in `.dolphin` (not read
+    /// again), and those the player's game had no texture for (given again, for the game of who gets the mod).
+    #[test]
+    fn a_pack_nebula_has_converted_is_a_pack() {
+        let row = |name: &str, image: u64| TextureRow { name: name.into(), image, palette: 0, width: 8, height: 8, format: 14 };
+        let names = [row("Kuribo/KuriboBody", 0xa), row("MyTitleLogo", 0xb)];
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        put("Kuribo/KuriboBody.dds", "body");
+        put("MyTitleLogo.dds", "logo");
+        put("preview.png", "shot");
+        assert!(scan(dir.path()).is_none(), "no Dolphin name");
+        for names in [&names[..], &[]] {
+            let info = scan_own(dir.path(), names).unwrap();
+            assert_eq!((info.textures, info.dds), if names.is_empty() { (1, 1) } else { (2, 2) });
+        }
+        put(".dolphin/names", "0123");
+        put(".dolphin/unmatched.txt", "# none of the game's\nRMGP01/tex1_8x8_00000000000000ff_14.png\n");
+        put(".dolphin/RMGE01/tex1_8x8_000000000000000a_14.dds", "body");
+        put(".dolphin/RMGP01/tex1_8x8_00000000000000ff_14.png", "theirs");
+        let out = dir.path().join("out");
+        let done = convert_into(&[(dir.path().to_path_buf(), String::new())], &names, &out);
+        let files: Vec<&str> = done.files.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(files, ["Kuribo/KuriboBody.dds", "MyTitleLogo.dds", "RMGP01/tex1_8x8_00000000000000ff_14.png"]);
+        assert_eq!((done.pictures, done.kept.len(), done.left_out.len()), (1, 1, 0));
+        assert_eq!(fs::read_to_string(out.join("RMGP01/tex1_8x8_00000000000000ff_14.png")).unwrap(), "theirs");
+        // Pictures alone are no pack: a folder of screenshots.
+        let shots = tempfile::tempdir().unwrap();
+        fs::create_dir_all(shots.path().join("shots")).unwrap();
+        fs::write(shots.path().join("shots/one.png"), b"x").unwrap();
+        assert!(scan_own(shots.path(), &names).is_none() && scan_own(shots.path(), &[]).is_none());
+    }
+
     #[test]
     fn a_dolphin_pack_converts_to_the_games_names_and_keeps_what_matches_nothing() {
         let row = |name: &str, image: u64, palette: u64, format: u8| TextureRow { name: name.into(), image, palette, width: 8, height: 8, format };
@@ -598,6 +834,7 @@ mod tests {
             row("KuriboMini/KuriboBody", 0xa, 0, 14),
             row("IconA", 0xb, 0x1, 9),
             row("IconB", 0xb, 0x2, 9),
+            row("Coin", 0xc, 0, 14),
         ];
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join("pack");
@@ -613,7 +850,7 @@ mod tests {
         fs::write(game.join("Coin.png"), b"native").unwrap();
         fs::write(pack.join(".dolphin/tex1_8x8_000000000000000a_14.png"), b"old").unwrap();
         let out = dir.path().join("out");
-        let done = convert_into(&[(pack.clone(), String::new())], &names, &out, |_| true).unwrap();
+        let done = convert_into(&[(pack.clone(), String::new())], &names, &out);
         let read = |p: &str| fs::read_to_string(out.join(p)).unwrap();
         assert_eq!(read("Kuribo/KuriboBody.dds"), "body dds", "a DDS first");
         assert_eq!(read("KuriboMini/KuriboBody.dds"), "body dds", "one file, every texture it stands for");
@@ -630,7 +867,7 @@ mod tests {
 
         // Without names every Dolphin file is kept as it is.
         let out = dir.path().join("raw");
-        let done = convert_into(&[(pack.clone(), String::new())], &[], &out, |_| true).unwrap();
+        let done = convert_into(&[(pack.clone(), String::new())], &[], &out);
         assert!(!done.named && done.kept.len() == 6 && done.textures == 0 && done.written == 7);
     }
 
@@ -654,7 +891,7 @@ mod tests {
         fs::write(loose.join("tex1_8x8_000000000000000c_14_mip1_arb.png"), b"levels the wrong way round").unwrap();
         let roots = [(dir.path().join("packed"), "ResourcePacks/hd.zip/".to_string()), (dir.path().join("loose"), String::new())];
         let out = dir.path().join("out");
-        let done = convert_into(&roots, &[row], &out, |_| true).unwrap();
+        let done = convert_into(&roots, &[row], &out);
         assert_eq!(fs::read_to_string(out.join("Kuribo/KuriboBody.png")).unwrap(), "packed", "the resource pack's wins");
         assert_eq!(fs::read_to_string(out.join("textures/RMGE01/tex1_8x8_00000000000000ff_14.png")).unwrap(), "packed ff");
         assert!(!out.join("Load/Textures/RMGE01/tex1_8x8_00000000000000ff_14.png").exists(), "kept once, the first folder's");

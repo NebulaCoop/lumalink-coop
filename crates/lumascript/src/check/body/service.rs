@@ -501,8 +501,10 @@ impl<'w, 'a> Walk<'w, 'a> {
         }
         // A pointer field (svc::FieldPtr: text, bytes, a list) left out is null: the service's "null: ..." default.
         let pointers: Vec<String> = self.face(&owner).and_then(|f| f.field_ptrs.get(&record)).map(|p| p.keys().cloned().collect()).unwrap_or_default();
+        // So is a field a later minor added to the struct, left out as 0: a script for the older struct still compiles.
+        let added = self.face(&owner).and_then(|f| f.added_fields.get(&record)).cloned().unwrap_or_default();
         for (n, _) in &decl {
-            if !given.contains(&n.as_str()) && !pointers.contains(n) {
+            if !given.contains(&n.as_str()) && !pointers.contains(n) && !added.contains(n) {
                 self.say(Diagnostic::new(code::FIELD_MISSING, at).with("name", Arg::Text(n.clone())).with("found", Arg::Text(shown.clone())));
             }
         }

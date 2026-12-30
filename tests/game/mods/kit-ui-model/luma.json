@@ -1,0 +1,20 @@
+{
+  "format": "1.0",
+  "id": "kit-ui-model",
+  "version": "1.0.0",
+  "name": "kit-ui-model",
+  "summary": "LumaKit 1.4.0 ui.kit: model views in a panel.",
+  "authors": [
+    "keepvaibin"
+  ],
+  "game": {
+    "id": "RMG"
+  },
+  "nebula": ">=2.0.1",
+  "needs": [
+    {
+      "id": "lumakit",
+      "version": ">=1.4.0"
+    }
+  ]
+}

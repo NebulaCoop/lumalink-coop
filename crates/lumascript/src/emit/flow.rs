@@ -792,7 +792,8 @@ impl<'a> Gen<'a> {
                         if let Some(args) = args {
                             for (sp, (f, st)) in args.iter().zip(decl.iter()) {
                                 let ft = super::service::service_sty(&service, st);
-                                let (tst, b) = self.pattern(fx, sp, &format!("{subject}.{f}"), &ft)?;
+                                let member = self.stream_member(&service, f, st);
+                                let (tst, b) = self.pattern(fx, sp, &format!("{subject}.{member}"), &ft)?;
                                 tests.push(tst);
                                 binds.extend(b);
                             }
@@ -803,7 +804,8 @@ impl<'a> Gen<'a> {
                                 let id = *id;
                                 let place = self.declare_local(fx, id, n.at).ok_or_else(lost)?;
                                 let lc = self.c_type(&self.checked.locals[id as usize].ty.clone()).unwrap_or_default();
-                                binds.push(assign_line(&place, &format!("{subject}.{}", n.name), &lc));
+                                let member = decl.iter().find(|(f, _)| *f == n.name).map_or_else(|| n.name.clone(), |(f, t)| self.stream_member(&service, f, t));
+                                binds.push(assign_line(&place, &format!("{subject}.{member}"), &lc));
                             }
                         }
                         Ok((all(tests), binds))

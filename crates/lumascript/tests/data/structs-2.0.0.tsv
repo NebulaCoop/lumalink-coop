@@ -1,0 +1,56 @@
+anim	How	rate blend loop start marks
+assets	AssetFile	path data
+assets	AssetInfo	folder archive kind from_mod entries bytes
+audio	Place	follow pos
+audio	Play	volume pitch bus loop
+audio	StreamDesc	rate channels bus volume
+audio.microphone	Desc	rate channels
+capture.camera	Desc	width height fps
+capture.camera	Frame	width height stride time_ns pixels
+content.model	PlayerPart	name joint
+draw	Rect	x y w h
+draw	Screen	point frame w h safe_x safe_y safe_w safe_h
+draw	Vec2	x y
+draw	Vec3	x y z
+draw.light	Desc	position colour candela radius flags
+draw.native	D3D11	target_format depth_format
+draw.native	D3D12	target_rtv target_format depth_format depth_dsv
+draw.native	Frame	backend point game_frame picture width height samples d3d12 vulkan d3d11 metal time contract traced
+draw.native	Mesh	vertex_count index_count
+draw.native	Metal	target_format depth_format
+draw.native	Vertex	position normal colour
+draw.native	Vulkan	queue_family target_format target_image target_view target_layout depth_format depth_image depth_view depth_layout
+draw.view	Camera	rig eye at up fov_y actor offset joint near_z
+draw.view	Eye	eye at up fov_y
+draw.view	Look	look up ahead
+draw.view	Stage	model turn zoom fov_y colour
+events	Game	value flags name_size actor name
+game	Comet	galaxy purple_coins
+game	Flag	name kind a b first second
+game	Galaxy	name map_pane open_conditions stars_to_open dome has_map_position map_position hungry_slot hungry_star_bits
+input	DeviceInfo	vendor product usage_page usage version input_bytes name path
+input	Game	buttons stick_x stick_y pointer_x pointer_y pointer_on shake device injected
+input	Look	yaw pitch on device
+input	Mouse	x y dx dy buttons over_window
+input	State	down pressed released bound value frames
+input	TextRequest	kind max_length initial
+inspect	Actor	alive handle name klass nerve pos rot scale velocity clipped sensor_radius
+inspect	Gravity	kind pos range priority sample klass
+inspect	Now	stage scenario zone_count grand_stars
+inspect	Stage	name display scenarios modded stars
+inspect	Tri	surface v normal attribute
+mods	Info	order kind state has_code id name version
+mods	Stats	order id frame_us worst_us draw_prims hooks reloads guard_faults last_reload_ms last_reload_ok
+net.internet	Header	name value
+net.internet	HttpRequest	timeout_ms method url headers flags body
+net.internet	Peer	host port
+net.local	Header	name value
+net.local	HttpRequest	timeout_ms method url headers flags body
+net.local	Peer	host port
+player	Init	input pad pos rot
+system	Display	changes width height display_width display_height scale refresh_mhz safe_left safe_top safe_right safe_bottom fullscreen focused
+system	Facts	platform arch renderer region lumacore_major lumacore_minor clipboard_images game_id language game_version locale os gpu dev_mode
+time	Now	state frame step steps step_in_frame rate holders sound_rate frame_start_ns frame_ns
+time	Wall	utc_offset_s utc_ns year month day weekday hour minute second millisecond
+ui	MenuRow	pane enabled
+ui	PanelRow	kind label value fill accent keys

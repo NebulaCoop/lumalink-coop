@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "lumalink"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "lumalink-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -2315,23 +2315,26 @@ dependencies = [
 
 [[package]]
 name = "lumalink-gui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "crc32fast",
  "eframe",
  "jiff",
+ "libc",
+ "log",
  "luma-validate",
  "lumalink-core",
  "miniz_oxide 0.8.9",
  "rfd",
  "sys-locale",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lumalink-setup"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -2352,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "lumascript"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "luma-validate",
 ]
@@ -2542,6 +2545,7 @@ dependencies = [
  "mikktspace",
  "nod",
  "png",
+ "rayon",
  "serde_json",
  "sha1 0.11.0",
  "ttf-parser",

@@ -651,6 +651,13 @@ mod tests {
         (dir, a)
     }
 
+    /// In step with the size: the sizes are eight times apart, so work in step takes about eight times the time and work
+    /// that grows with the square of the size more than sixty. The limit stands well off both: on a small or busy machine
+    /// the larger size, which no longer fits its caches, was measured at two and a half times its share.
+    fn in_step(took: [f64; 2]) -> bool {
+        took[1] < took[0] * 32.0
+    }
+
     /// The two sizes' fastest times in seconds, the sizes in turn in each round: load on the machine (the other tests
     /// beside this one, a busy CI runner) falls on both, not on the larger alone. One round is enough when it is in
     /// step; otherwise up to five are taken, so a slow spell passes and a time that truly grows too fast stays.
@@ -660,7 +667,7 @@ mod tests {
             for (k, n) in sizes.into_iter().enumerate() {
                 took[k] = took[k].min(time(n));
             }
-            if took[1] < took[0] * 8.0 {
+            if in_step(took) {
                 break;
             }
         }
@@ -669,8 +676,8 @@ mod tests {
 
     /// N-4063: a module read by the editor, and every place of a name in it, cost time in step with its size: each
     /// name's length is found on its own line, not by reading the module from its start for every name, and each
-    /// place of a name is held to its definition alone, not to every place before it. Two sizes four times apart; the
-    /// larger may take at most eight times the time (it took eighteen before).
+    /// place of a name is held to its definition alone, not to every place before it. (Before, a
+    /// module four times as long took eighteen times the time.)
     #[test]
     fn a_long_module_is_read_in_time_in_step_with_its_size() {
         let module = |lines: usize| {
@@ -681,7 +688,7 @@ mod tests {
             text.push_str("    return total\n}\n");
             text
         };
-        let took = in_turn([5_000, 20_000], |n| {
+        let took = in_turn([2_500, 20_000], |n| {
             let text = module(n);
             let start = std::time::Instant::now();
             let (_d, a) = analysis(&text);
@@ -694,12 +701,12 @@ mod tests {
             assert_eq!(places.len(), 3 * n + 2);
             seconds
         });
-        assert!(took[1] < took[0] * 8.0, "{took:?}");
+        assert!(in_step(took), "{took:?}");
     }
 
     /// N-4067: completion in a long module costs time in step with its size, and offers the locals in reach alone:
-    /// each local's scope is found in one pass, not by holding it to every scope. Two sizes four times apart; the
-    /// larger may take at most eight times the time (it took twenty before: 0.5 and 10 seconds).
+    /// each local's scope is found in one pass, not by holding it to every scope. (Before, a module four times
+    /// as long took twenty times the time: 0.5 and 10 seconds.)
     #[test]
     fn completion_in_a_long_module_takes_time_in_step_with_its_size() {
         let module = |fns: usize| {
@@ -711,7 +718,7 @@ mod tests {
             text
         };
         let game = GameView::default();
-        let read = [1_000usize, 4_000].map(|n| (n, analysis(&module(n))));
+        let read = [500usize, 4_000].map(|n| (n, analysis(&module(n))));
         let took = in_turn([0, 1], |k| {
             let (n, (_d, a)) = &read[k];
             let start = std::time::Instant::now();
@@ -722,7 +729,7 @@ mod tests {
             assert!(!has("inner") && !has("a0") && !has("b0"), "{n}: a local out of reach is offered");
             seconds
         });
-        assert!(took[1] < took[0] * 8.0, "{took:?}");
+        assert!(in_step(took), "{took:?}");
     }
 
     /// N-4064: the editor's places are the compiler's on a file saved with a byte-order mark or with lone CRs. Before,

@@ -38,6 +38,10 @@ libc = "0.2"
 [dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+# The tests read the message boxes of the programs on a desktop of their own (tests/desktop).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 crc32fast = "1.5"
 miniz_oxide = "0.8"

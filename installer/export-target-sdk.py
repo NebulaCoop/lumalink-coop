@@ -239,7 +239,7 @@ def main():
         staged = Path(work) / "sdk"
         manifest = export(args.names.resolve(), args.nebula.resolve(), staged, args.lumakit and args.lumakit.resolve(),
                           args.toolkit and args.toolkit.resolve())
-        zip_path = args.zip or (None if args.folder else Path(f"Nebula-{manifest['min_nebula']}-ModSDK.zip"))
+        zip_path = args.zip or (None if args.folder else Path(f"Nebula-{manifest['bundled_nebula']}-ModSDK.zip"))
         if args.folder:
             if args.folder.exists():
                 shutil.rmtree(args.folder)

@@ -1,0 +1,37 @@
+// Hides the game's HUD and shows its own things; the test takes it out, and they all go.
+use kit.hud
+use svc.draw
+
+var frames: u32 = 0
+var started = false
+var stood = 0
+
+on frame {
+    guard holds("player") else {
+        return
+    }
+    // The stage's start demo takes the HUD on and off: it must have stood 300 frames on end.
+    if MR::isActiveDefaultGameLayout() {
+        stood += 1
+    } else {
+        stood = 0
+    }
+    started = started or stood > 300
+    guard started else {
+        return
+    }
+    frames += 1
+    if frames == 2700 {
+        hud.hide_game()
+        var px: bytes = b"\x00\xFF\x00\xFF"
+        guard let green = draw.texture_from_pixels(1, 1, px, 1) else {
+            return
+        }
+        let p = hud.picture(hud.Corner.Right, green)
+        hud.subtitle("From the mod to be taken out", 100000)
+        log fact "held" p.id != 0
+    }
+    if frames == 2740 {
+        log fact "hidden" not MR::isActiveDefaultGameLayout()
+    }
+}

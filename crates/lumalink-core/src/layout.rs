@@ -23,7 +23,7 @@ pub const LANGUAGE_FOLDERS: &[&str] = &[
     "JpJapanese", "KrKorean", "CnSimpChinese", "TwTradChinese",
 ];
 
-const NOTE_EXTENSIONS: &[&str] = &["txt", "md", "pdf", "doc", "docx", "rtf", "png", "jpg", "jpeg", "gif", "webp", "url", "html", "htm", "nfo", "ini", "json", "xml", "csv", "bat", "sh", "exe"];
+const NOTE_EXTENSIONS: &[&str] = &["txt", "md", "pdf", "doc", "docx", "rtf", "png", "dds", "jpg", "jpeg", "gif", "webp", "url", "html", "htm", "nfo", "ini", "json", "xml", "csv", "bat", "sh", "exe"];
 
 pub fn is_disc_folder(name: &str) -> bool {
     DISC_FOLDERS.iter().any(|f| f.eq_ignore_ascii_case(name))
@@ -372,6 +372,7 @@ mod tests {
         touch(dir.path(), "Kuribo.arc");
         touch(dir.path(), "readme.txt");
         touch(dir.path(), "preview.png");
+        touch(dir.path(), "cover.dds");
         touch(dir.path(), "code/RMGE01.gct");
         touch(dir.path(), "CustomCode/CustomCode_USA.bin");
         let layout = Layout::of(dir.path());
