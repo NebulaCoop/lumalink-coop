@@ -669,9 +669,50 @@ impl Session {
         self.installed().map(|f| f.pak.clone()).or_else(|| self.target.imported_game())
     }
 
-    /// The game's self-description: the installed Nebula's when it is ready and has one, else the target's SDK's.
+    /// The game's self-description to check, build and pack with: the installed Nebula's when it is ready and has one,
+    /// else the target's SDK's. An installed Nebula older than the release the SDK comes from gives way to the SDK: a
+    /// mod can use what the newer release has before its author has updated the game.
     pub fn names(&self) -> Option<PathBuf> {
-        self.installed().and_then(crate::installed::Installed::self_description).or_else(|| self.target.self_description())
+        let own = self.target.self_description();
+        if own.is_some() && self.installed_is_older() {
+            return own;
+        }
+        self.installed_names().or(own)
+    }
+
+    /// The self-description to build with for playing on this computer: the installed Nebula's own, else [`Self::names`].
+    pub fn playing_names(&self) -> Option<PathBuf> {
+        self.installed_names().or_else(|| self.names())
+    }
+
+    fn installed_names(&self) -> Option<PathBuf> {
+        self.installed().and_then(crate::installed::Installed::self_description)
+    }
+
+    /// The version of the installed Nebula that is ready for the target, when it is one (a build's own name is not).
+    fn installed_version(&self) -> Option<Version> {
+        match &self.link {
+            crate::installed::GameLink::Ready { nebula_version: Some(v), .. } => Version::parse(v),
+            _ => None,
+        }
+    }
+
+    /// The release the target's SDK comes from.
+    fn sdk_release(&self) -> &str {
+        self.target.manifest.bundled_nebula.as_deref().unwrap_or(&self.target.manifest.min_nebula)
+    }
+
+    fn installed_is_older(&self) -> bool {
+        matches!((self.installed_version(), Version::parse(self.sdk_release())), (Some(there), Some(sdk)) if there < sdk)
+    }
+
+    /// The Nebula release a mod's `nebula` range is checked against (L803): the later of the SDK's and the installed
+    /// one, which is the one [`Self::names`] describes.
+    pub fn release(&self) -> String {
+        match (self.installed_version(), Version::parse(self.sdk_release())) {
+            (Some(there), Some(sdk)) if there > sdk => there.to_string(),
+            _ => self.sdk_release().to_string(),
+        }
     }
 
     /// The refusal for no game files: the link's words when a Nebula is there but not ready, then what to do.

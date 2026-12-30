@@ -877,7 +877,7 @@ fn install(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<ExitC
     let Some(found) = installed_or_say() else { return Ok(ExitCode::from(1)) };
     let inputs = inputs.resolved();
     if path.is_dir() && jobs::has_source(path) {
-        let names = found.self_description().or_else(|| session().names());
+        let names = session().playing_names();
         let names = names.as_deref().with_context(|| session().no_names())?;
         let built = jobs::build_mod(path, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;
         for line in &built.lines {
@@ -908,7 +908,7 @@ fn run_game(path: &Path, saves: lumalink_core::dev::Saves, no_toolkit: bool, inp
     // A mod folder with code is built first (reload.md 5).
     let coded = path.is_dir() && jobs::has_source(path);
     let dev_mode = path.is_dir() && found.dev_mode();
-    let names = found.self_description().or_else(|| session().names());
+    let names = session().playing_names();
     let build = |folder: &Path| -> Result<(Vec<jobs::BuildLine>, bool)> {
         let names = names.as_deref().with_context(|| session().no_names())?;
         let built = jobs::build_mod(folder, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;

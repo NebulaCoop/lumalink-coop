@@ -231,14 +231,14 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
             (lines, None)
         }
         Job::Build => {
-            let (mut lines, ok) = build_lines(path, session)?;
+            let (mut lines, ok) = build_lines(path, session, session.names())?;
             if ok {
                 lines.push(Line::words(say!("LumaLink.Window.Built"), GREEN));
             }
             (lines, None)
         }
         Job::Pack { to } => {
-            let (mut lines, ok) = build_if_changed(path, session)?;
+            let (mut lines, ok) = build_if_changed(path, session, session.names())?;
             if !ok {
                 return Ok((lines, None));
             }
@@ -252,7 +252,7 @@ fn run(job: Job, path: &Path, inputs: &Inputs, session: &Session, more: &dyn Fn(
             let Some(found) = session.installed() else {
                 return Ok((vec![Line::words(session.link.refusal().unwrap_or_else(|| session.no_game()), RED)], None));
             };
-            let (mut lines, ok) = build_if_changed(path, session)?;
+            let (mut lines, ok) = build_if_changed(path, session, session.playing_names())?;
             if !ok {
                 return Ok((lines, None));
             }
@@ -498,10 +498,10 @@ fn losses_lines(losses: &lumalink_core::convert::Losses) -> Vec<Line> {
     lines
 }
 
-/// A mod folder's code built (`lumalink build`, every platform) with the target's names; its lines and whether it
+/// A mod folder's code built (`lumalink build`, every platform) with `names`; its lines and whether it
 /// built.
-fn build_lines(folder: &Path, session: &Session) -> anyhow::Result<(Vec<Line>, bool)> {
-    let Some(names) = session.names() else { return Ok((vec![Line::words(session.no_names(), RED)], false)) };
+fn build_lines(folder: &Path, session: &Session, names: Option<PathBuf>) -> anyhow::Result<(Vec<Line>, bool)> {
+    let Some(names) = names else { return Ok((vec![Line::words(session.no_names(), RED)], false)) };
     let built = jobs::build_mod(folder, &names, jobs::sdk_folder(None, Some(&names)), None, None, &[], &jobs::NeedsFrom::default())?;
     let mut lines: Vec<Line> = built.lines.iter().map(|l| Line::words(l.text.trim_end().to_string(), if l.error { RED } else { SOFT })).collect();
     if let Some(jobs::BuildFailed::Platforms(why)) = &built.failed {
@@ -518,7 +518,7 @@ fn watch(path: &Path, id: &str, mods: &Path, game: jobs::Game, served: &std::col
     let Some(found) = session.installed() else { return Ok(()) };
     let mut watch = Watch::new(path, id, mods, game).serving(served);
     let mut build = |folder: &Path| -> anyhow::Result<(Vec<jobs::BuildLine>, bool)> {
-        let Some(names) = session.names() else {
+        let Some(names) = session.playing_names() else {
             return Ok((vec![jobs::BuildLine { text: session.no_names(), error: true, to_stderr: true }], false));
         };
         let built = jobs::build_mod(folder, &names, jobs::sdk_folder(None, Some(&names)), None, None, &[], &jobs::NeedsFrom::default())?;
@@ -585,18 +585,17 @@ fn watch(path: &Path, id: &str, mods: &Path, game: jobs::Game, served: &std::col
 }
 
 /// Builds a mod folder's code when its last build was made from anything else (`jobs::code_out_of_date`: its source,
-/// LumaLink, the target's self-description); nothing for a .luma or a mod without code. Its lines and whether the mod
+/// LumaLink, the self-description `names`); nothing for a .luma or a mod without code. Its lines and whether the mod
 /// can go on.
-fn build_if_changed(path: &Path, session: &Session) -> anyhow::Result<(Vec<Line>, bool)> {
+fn build_if_changed(path: &Path, session: &Session, names: Option<PathBuf>) -> anyhow::Result<(Vec<Line>, bool)> {
     if !path.is_dir() || !jobs::has_source(path) {
         return Ok((vec![], true));
     }
     // With no self-description, build_lines says so.
-    let names = session.names();
     if names.as_deref().is_some_and(|n| !jobs::code_out_of_date(path, n, jobs::sdk_folder(None, Some(n)).as_deref(), &jobs::NeedsFrom::default())) {
         return Ok((vec![], true));
     }
-    build_lines(path, session)
+    build_lines(path, session, names)
 }
 
 struct Item {

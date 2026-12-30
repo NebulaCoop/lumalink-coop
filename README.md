@@ -98,8 +98,8 @@ installed some other way (a package manager, a copy of the programs) is told abo
 | `lumalink import <disc image>` | Prepares the target's game files from your own disc, as Nebula's Setup does |
 | `lumalink update` | Installs a newer LumaLink; `--check` only says whether there is one |
 
-Every command that reads the game uses the target's files: the installed Nebula's when it is the target's release,
-else the SDK that comes with LumaLink and the game files `lumalink import` prepared. `--game <game.pak>` and
+Every command that reads the game uses the target's files: the installed Nebula's when it is the target's release and
+not older than the SDK that comes with LumaLink, else that SDK and the game files `lumalink import` prepared. `--game <game.pak>` and
 `--names <folder>` name others, and `--no-installed` leaves the installed game out. `lumalink run` and `lumalink test`
 start Nebula only when the installed Nebula is the target's release. Messages and help come in any of the game's 14 languages
 (`--language EuGerman`, `lumalink help check --language JpJapanese`).

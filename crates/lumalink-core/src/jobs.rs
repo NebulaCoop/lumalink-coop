@@ -44,8 +44,7 @@ impl Inputs {
     pub fn resolved(&self, session: &crate::targets::Session) -> Inputs {
         let mut out = self.clone();
         if out.nebula.is_none() {
-            let target = &session.target.manifest;
-            out.nebula = Some(target.bundled_nebula.as_ref().unwrap_or(&target.min_nebula).clone());
+            out.nebula = Some(session.release());
         }
         if self.no_installed || (self.game.is_some() && self.names.is_some()) {
             return out;
