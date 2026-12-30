@@ -20,6 +20,7 @@ that names a folder of the machine that built it.
 """
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -166,8 +167,17 @@ def starts(programs: list):
 
 DETAILS = ("CompanyName", "FileDescription", "FileVersion", "OriginalFilename", "ProductName", "ProductVersion")
 AS_INVOKER = re.compile(rb"<requestedExecutionLevel\s[^>]*level\s*=\s*[\"']asInvoker[\"']")
-# A drive and a folder. "://" is an address ("https://docs.rs"), never one.
-BUILT_AT = re.compile(rb"[A-Za-z]:(?:\\|/(?!/))[\x20-\x7e]{1,240}?\.(?:cpp|cxx|cc|c|h|hpp|inc|rs|asm|pdb)(?![A-Za-z0-9])")
+# A drive and a folder, up to a source's name. "://" is an address ("https://docs.rs"), never one, and a program's texts lie
+# end to end: behind one that is only a folder ("C:\Windows") can follow a source as build-setup.ps1 names it (cargo\...).
+BUILT_AT = re.compile(rb"[A-Za-z]:(?:\\|/(?!/))(?:(?!(?<![\\/.])(?:cargo|rustup|nebula|lumalink)[\\/])[\x20-\x7e]){1,240}?"
+                      rb"\.(?:cpp|cxx|cc|c|h|hpp|inc|rs|asm|pdb)(?![A-Za-z0-9])")
+
+
+def built_here():
+    """This machine's own folders a build could leave in a program: the user's, cargo's, rustup's, the target's and this tree."""
+    named = [os.environ.get(n) for n in ("USERPROFILE", "HOME", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR")]
+    folders = {str(Path(f)) for f in named if f} | {str(Path.home()), str(Path(__file__).resolve().parent.parent)}
+    return sorted({f.lower().replace("/", "\\").rstrip("\\").encode() for f in folders if len(Path(f).parts) > 1})
 
 
 def described(programs: list):
@@ -182,6 +192,10 @@ def described(programs: list):
         built = BUILT_AT.search(data)
         if built:
             fail(f"{program.name} names a folder of the machine that built it: {built.group().decode('ascii')}")
+        plain = data.lower().replace(b"/", b"\\")
+        for folder in built_here():
+            if folder + b"\\" in plain:
+                fail(f"{program.name} names a folder of the machine that built it: {folder.decode()}")
 
 
 def check(payload: Path):
