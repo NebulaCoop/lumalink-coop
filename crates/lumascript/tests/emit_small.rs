@@ -1756,6 +1756,72 @@ on start {
     .unwrap();
 }
 
+/// A stream whose kinds give structs, of plain values only (display's Touch) and with a text (its Info): the plain one is
+/// copied as it is, the other made field by field, each in a member of its own.
+#[test]
+fn a_stream_gives_structs_of_plain_values() {
+    let Some(sdk) = common::sdk() else { return };
+    let mut headers = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(&sdk).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("luma") && name.ends_with(".h") {
+            headers.insert(name, std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    let (services, errors) = lumascript::svc::Services::of_sdk(&headers);
+    assert!(errors.is_empty(), "{errors:?}");
+    if !services.faces.contains_key("display") {
+        return;
+    }
+    let native: Vec<_> = check::service_forms(&services).into_iter().filter(|(s, _, form, _)| s == "display" && form.is_none()).map(|(_, f, _, _)| f).collect();
+    assert!(native.is_empty(), "a script cannot call {native:?}");
+    let text = r#"use svc.display
+
+var x: f32 = 0.0
+var pressure: f32 = 0.0
+var name: text = ""
+
+on start {
+    display.watch(fn(e: display.Event) {
+        match e {
+            display.Event.Connected(id, info) => { name = info.name }
+            else => return
+        }
+    })
+    display.open(display.Desc { kind: display.Kind.Window, screen: 0, w: 640, h: 480, flags: 0, update: display.Update.OnDemand,
+                                resolution_scale: 1.0, clear: #000000 }, fn(e: display.Event) {
+        match e {
+            display.Event.TouchDown(d, t) => { x = t.x }
+            display.Event.PenMove(d, p) => { pressure = p.pressure }
+            else => return
+        }
+    })
+}
+"#;
+    let (module, d) = lumascript::parse_module(text);
+    assert!(d.is_empty(), "{d:?}");
+    let sources = [Source { path: "main".into(), module }];
+    let mut game = game();
+    game.services = services;
+    lumascript::on_compiler_stack(|| {
+        let checked = check::check(&sources, &[], ModFacts::of_game(&game));
+        let errors: Vec<_> = checked.diags.iter().filter(|(_, d)| !lumascript::diag::is_note(d.code)).collect();
+        assert!(errors.is_empty(), "the checker refuses: {errors:?}");
+        let out = emit::emit("small", &sources, &checked, &game).unwrap_or_else(|d| panic!("{d:?}"));
+        let main = out.files.iter().find(|(p, _)| p == "lum/main.c").map(|(_, c)| c.clone()).unwrap();
+        for want in [" = *(const LumaDisplayTouch*)ev->data;", " = *(const LumaDisplayPen*)ev->data;", "(const LumaDisplayInfo*)ev->data, file, line)"] {
+            assert!(main.contains(want), "{want} in\n{main}");
+        }
+        let mut files = out.files.clone();
+        for (name, text) in &headers {
+            files.push((format!("lum/{name}"), text.clone()));
+        }
+        compiles(&files);
+    })
+    .unwrap();
+}
+
 /// The streams and the picture the docs once listed as S0800 (services/mods.md, services/system.md), against the 2.0
 /// headers (data/svc/c8): watch_mods's FORGOTTEN gives the forgotten mod's id "as STOPPED's", so both kinds hold text
 /// and `mods.Event` has one C type; system.clipboard's take_image is a status that fills width x height x 4 bytes
