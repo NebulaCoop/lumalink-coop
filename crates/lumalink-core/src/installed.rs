@@ -516,7 +516,7 @@ mod tests {
         header.resize(64, 0);
         std::fs::write(root.join("content").join("game.pak"), &header).unwrap();
         let target = crate::targets::Target {
-            manifest: crate::targets::Manifest { store_minor: 0, bundled_nebula: Some("2.0.3".into()), names_dir: "luma".into(), ..own },
+            manifest: crate::targets::Manifest { store_minor: 0, bundled_nebula: Some("2.1.0".into()), names_dir: "luma".into(), ..own },
             folder: Some(sdk.clone()),
             origin: crate::targets::Origin::Added,
         };
@@ -527,7 +527,7 @@ mod tests {
             std::fs::write(root.join("current.json"), format!(r#"{{"version":"{version}","previous":null}}"#)).unwrap();
             (crate::targets::Session::of(target.clone(), Installed::find_in(&data, None, &root)), luma)
         };
-        for (version, sdks, release) in [("2.0.2", true, "2.0.3"), ("2.0.3-beta.1", true, "2.0.3"), ("2.0.3", false, "2.0.3"), ("2.0.4", false, "2.0.4")] {
+        for (version, sdks, release) in [("2.0.2", true, "2.1.0"), ("2.1.0-beta.1", true, "2.1.0"), ("2.1.0", false, "2.1.0"), ("2.1.1", false, "2.1.1")] {
             let (session, luma) = session(version);
             assert!(session.installed().is_some(), "{version}");
             assert_eq!(session.names(), Some(if sdks { sdk.join("luma") } else { luma.clone() }), "{version}");
@@ -535,7 +535,7 @@ mod tests {
             assert_eq!(session.release(), release, "{version}");
         }
         let none = crate::targets::Session::of(target.clone(), None);
-        assert_eq!((none.names(), none.playing_names(), none.release()), (Some(sdk.join("luma")), Some(sdk.join("luma")), "2.0.3".to_string()));
+        assert_eq!((none.names(), none.playing_names(), none.release()), (Some(sdk.join("luma")), Some(sdk.join("luma")), "2.1.0".to_string()));
         let bare = crate::targets::Session::of(crate::targets::Target { folder: None, ..target.clone() }, Installed::find_in(&data, None, &root));
         assert!(bare.names().is_some(), "a target with no SDK takes the installed game's");
     }

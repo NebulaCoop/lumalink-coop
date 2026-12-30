@@ -2433,9 +2433,9 @@ out.mkdir(parents=True)
     fn a_range_is_checked_against_the_release_the_target_comes_from() {
         let mut target = crate::targets::Target::own();
         target.manifest.min_nebula = "2.0.0".into();
-        target.manifest.bundled_nebula = Some("2.0.3".into());
+        target.manifest.bundled_nebula = Some("2.1.0".into());
         let session = crate::targets::Session::of(target, None);
-        assert_eq!(Inputs::none().resolved(&session).nebula.as_deref(), Some("2.0.3"));
+        assert_eq!(Inputs::none().resolved(&session).nebula.as_deref(), Some("2.1.0"));
         let given = Inputs { nebula: Some("2.0.1".into()), ..Inputs::none() };
         assert_eq!(given.resolved(&session).nebula.as_deref(), Some("2.0.1"), "one named is kept");
     }

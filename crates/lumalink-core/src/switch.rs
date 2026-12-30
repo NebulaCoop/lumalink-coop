@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 /// The mod's id, the folder name Nebula's own import gives it, so one replaces the other.
 pub const ID: &str = "switch-hd";
 /// The first Nebula release that takes a video at a movie's path in a .luma.
-pub const NEBULA: &str = "2.0.3";
+pub const NEBULA: &str = "2.1.0";
 
 /// The game's movies the Switch version has a video for, each the name of a file in MovieData.
 const NAMES: [&str; 9] = ["EndingA", "EndingALuigi", "EndingB", "EpilogueA", "EpilogueALuigi", "FinalBattle", "FinalBattleLuigi", "PrologueA", "PrologueB"];
