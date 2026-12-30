@@ -204,7 +204,8 @@ def export(names: Path, nebula: Path, out: Path, kit: Path | None = None, toolki
     # serves beside them when the self-description came with it (an install's capabilities.json).
     manifest = {
         "schema": 2,
-        "id": f"nebula-{major}.{minor}",
+        # The line's id, the same through its releases (luma-validate's target.rs): the game files imported for it stay in use.
+        "id": f"nebula-{major}.0",
         "display_name": f"Nebula {major}.{minor}",
         "nebula_range": f">={major}.0.0 <{major + 1}.0.0",
         "min_nebula": f"{major}.0.0",
