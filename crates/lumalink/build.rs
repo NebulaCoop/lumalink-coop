@@ -13,6 +13,9 @@ fn main() {
         icon::add_details(&mut bytes, "LumaLink command line", "lumalink.exe", env!("CARGO_PKG_VERSION"));
         std::fs::write(&res, bytes).unwrap();
         println!("cargo:rustc-link-arg-bins={}", res.display());
+        // Runs as the user who started it, never as administrator, and says so.
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='asInvoker'");
     }
     // Windows gives a program's first thread 1 MB of stack; Linux and macOS give 8. Unoptimised (the debug build the
     // tests and CI run), the command line's parser alone takes more than 1 MB, and lumalink.exe stopped with a stack

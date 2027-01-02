@@ -34,10 +34,12 @@
 // Host (a page reached through another name, DNS rebinding, gets 403). A browser's WebSocket (it sends Origin) is
 // taken only from the page's own origin ("http://" and the Host) with the page's token: a cookie the server sets on
 // every file it gives (kit_page_<port>, made when the page is served), so a page the server gave connects as it is.
-// A program that sends no Origin connects as it could fetch the page. The token is made from the time (the kit has no
-// random source), so it keeps out other origins' pages, not someone who can read this machine's clock.
+// A program that sends no Origin connects as it could fetch the page. The token is 128 bits of the system's random
+// generator (svc.system); where the system gives none, no page is served. In a test run's deterministic mode those bits
+// are the same every run.
 
 use optional svc.net.local
+use svc.system
 use svc.time
 
 // A link: its slot, 0 when it was not made. A page likewise. Their functions are also module functions
@@ -1101,38 +1103,24 @@ fn upgrade_ok(head: bytes, page: u32) -> bool {
     return false
 }
 
-// A page's token: SHA-1 of the moment it is served (the clock in nanoseconds, the frame's times), the page and its
-// port, as 32 hex digits. The kit has no random source; see the header.
-fn make_cookie(page: u32, port: u16) -> bytes {
-    let n = time.now()
-    var seed: bytes = b""
-    for k in 0..32 {
-        seed.push(0)
+// A page's token, 128 random bits as 32 hex digits, in the cookie that carries it; none when the system gave none.
+fn make_cookie(port: u16) -> bytes? {
+    guard let a = system.random(), let b = system.random() else {
+        return none
     }
-    seed.write_u64(0, time.monotonic_ns() as u64, big: false)
-    seed.write_u64(8, n.frame_ns as u64, big: false)
-    seed.write_u64(16, n.frame_start_ns as u64, big: false)
-    seed.write_u32(24, page, big: false)
-    seed.write_u32(28, port as u32, big: false)
-    let digest = sha1(join(seed, frame_seed()))
+    var raw: bytes = b""
+    for k in 0..16 {
+        raw.push(0)
+    }
+    raw.write_u64(0, a, big: false)
+    raw.write_u64(8, b, big: false)
     let digits = b"0123456789abcdef"
     var token: bytes = b""
     for k in 0..16 {
-        token.push(digits[(digest[k] >> 4) as int])
-        token.push(digits[(digest[k] & 15) as int])
+        token.push(digits[(raw[k] >> 4) as int])
+        token.push(digits[(raw[k] & 15) as int])
     }
     return join("kit_page_{port}=".bytes(), token)
-}
-
-// The frame count and the clock read again, more of the moment for the token.
-fn frame_seed() -> bytes {
-    var b: bytes = b""
-    for k in 0..16 {
-        b.push(0)
-    }
-    b.write_u64(0, frame, big: false)
-    b.write_u64(8, time.monotonic_ns() as u64, big: false)
-    return b
 }
 
 // An HTTP request's head is in: a WebSocket upgrade, a file, or 404. Plain HTTP connections close after the answer.
@@ -1344,15 +1332,22 @@ pub fn serve_page(port: u16, files: list<PageFile>) -> Page {
         log "kit.net.kit: serve_page could not listen on port {port}"
         return Page { slot: 0 }
     }
-    listeners.push(s)
-    page_owner.push(caller())
-    page_files.push(files)
-    page_fn.push(none)
     var number: u16 = 0
     if let l = s {
         number = local.port(l)
     }
-    page_cookie.push(make_cookie(page, number))
+    guard let cookie = make_cookie(number) else {
+        log "kit.net.kit: serve_page got no random bytes from the system"
+        if let l = s {
+            local.close(l)
+        }
+        return Page { slot: 0 }
+    }
+    listeners.push(s)
+    page_owner.push(caller())
+    page_files.push(files)
+    page_fn.push(none)
+    page_cookie.push(cookie)
     return Page { slot: page + 1 }
 }
 

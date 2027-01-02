@@ -17,9 +17,23 @@ eframe.workspace = true
 lumalink-core = { path = "../lumalink-core" }
 luma-validate.workspace = true
 jiff = "0.2"
+# The window's libraries say with it what a graphics driver offered and refused (opening.rs writes it down).
+log = "0.4"
 rfd.workspace = true
 sys-locale = "0.3"
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Saying what Windows stopped the program for (opening.rs).
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+# Whether the start before this one still runs (opening.rs).
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests read the message boxes of the programs on a desktop of their own (tests/desktop).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 crc32fast = "1.5"

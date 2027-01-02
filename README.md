@@ -87,6 +87,7 @@ installed some other way (a package manager, a copy of the programs) is told abo
 | `lumalink run <folder or .luma>` | Imports the mod into the installed game and starts it |
 | `lumalink install <mod or modpack>` | Imports it into the installed game without starting it |
 | `lumalink test <folder>` | Builds the mod and runs its test blocks and each `tests/**/test.json` in the game, hidden and silent |
+| `lumalink switch <romfs folder>` | Makes one `.luma` of the HD textures and cutscenes of your own copy of the Switch version, for personal use |
 | `lumalink convert <mod> <folder>` | Converts a Riivolution pack, disc-layout folder, loose files, texture pack or Gecko list to a mod folder |
 | `lumalink format <paths>` | Formats `.lum` files; `--check` writes nothing |
 | `lumalink list <.luma>` | What is inside |
@@ -102,8 +103,8 @@ installed some other way (a package manager, a copy of the programs) is told abo
 | `lumalink import <disc image>` | Prepares the target's game files from your own disc, as Nebula's Setup does |
 | `lumalink update` | Installs a newer LumaLink; `--check` only says whether there is one |
 
-Every command that reads the game uses the target's files: the installed Nebula's when it is the target's release,
-else the SDK that comes with LumaLink and the game files `lumalink import` prepared. `--game <game.pak>` and
+Every command that reads the game uses the target's files: the installed Nebula's when it is the target's release and
+not older than the SDK that comes with LumaLink, else that SDK and the game files `lumalink import` prepared. `--game <game.pak>` and
 `--names <folder>` name others, and `--no-installed` leaves the installed game out. `lumalink run` and `lumalink test`
 start Nebula only when the installed Nebula is the target's release. Messages and help come in any of the game's 14 languages
 (`--language EuGerman`, `lumalink help check --language JpJapanese`).
@@ -133,8 +134,9 @@ release workflow, which makes the release with those notes and adds each Setup a
 system finishes building it (`installer/build-setup.ps1` on Windows, `installer/build-setup.sh` on Linux and macOS).
 On the PC that holds the release key, `installer/sign-release.ps1 -Tag <tag>` signs the Setups the release has so
 far; run it again for any Setup added later.
-Run the LLVM workflow on main first when its cache is older than a week: the Setup for Intel Macs compiles LLVM
-itself, which takes over two hours.
+Before the tag, run the LLVM workflow on main when its cache is older than a week (the Setup for Intel Macs compiles LLVM
+itself, which takes over two hours), then the release workflow on main as a dry run: it builds every Setup, and it fills the
+caches the tag's run reads.
 
 ## AI disclosure
 

@@ -1,0 +1,72 @@
+{
+  "harness": 1,
+  "name": "kit-ui-model",
+  "about": "LumaKit 1.4.0 kit.ui.kit: a panel showing a red picture of the mod's own and the Kuribo and Coin models alone, turning (pictures shown and turned differ); the mod is taken out with the panel open and the panel and its views go",
+  "proves": [
+    "script.build",
+    "script.library.call",
+    "kit.ui.kit"
+  ],
+  "mods": [
+    "../../mods/lumakit",
+    "../../mods/kit-ui-model"
+  ],
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "window": [
+    1280,
+    720
+  ],
+  "steps": [
+    {
+      "after": {
+        "fact": "mod.kit-ui-model.shown",
+        "exists": true
+      },
+      "timeout": 3600,
+      "picture": "shown"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-ui-model.turned",
+        "exists": true
+      },
+      "timeout": 3600,
+      "picture": "turned"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-ui-model.turned",
+        "exists": true
+      },
+      "timeout": 3600,
+      "take_out": "kit-ui-model"
+    },
+    {
+      "at": 3000,
+      "picture": "gone"
+    },
+    {
+      "at": 3030,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "fact": "mod.kit-ui-model.open",
+      "is": true
+    },
+    {
+      "fact": "takeout.kit-ui-model",
+      "exists": true
+    },
+    {
+      "no_log": "GUARD"
+    },
+    {
+      "no_log": "not its own"
+    }
+  ]
+}

@@ -17,5 +17,8 @@ fn main() {
         icon::add_details(&mut bytes, "LumaLink", "lumalink-gui.exe", env!("CARGO_PKG_VERSION"));
         std::fs::write(&res, bytes).unwrap();
         println!("cargo:rustc-link-arg-bins={}", res.display());
+        // Runs as the user who started it, never as administrator, and says so.
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='asInvoker'");
     }
 }

@@ -12,7 +12,11 @@
 // The look: the character's model drawn with the player through content.model's attach, every joint
 // following the player's joint of its name (its own skeleton's or Mario's: LumaLink binds and scales it), and the
 // game's own body, hands and face not drawn while it shows (MarioActor::drawMarioModel skipped). The icon: a
-// draw.Texture the character carries for what shows the player (the hud, a select screen).
+// draw.Texture the character carries for what shows the player: the HUD's life counter shows it while the character
+// holds (svc.draw set_life_icon), and a select screen may draw it. current_model and second_model give the shown
+// look's content.model handle, shared so the caller may set its place, parameters, materials and textures.
+// luma_offset: where the Luma over the player sits, moved from the game's place (a character taller or shorter than
+// Mario, or with no cap).
 // A second player: an extra MarioActor from svc.player, driven by the game's second controller, playing its own
 // character (its look, clips and voice) or the game's own.
 // `voice` maps the game's sound names to the names of the sounds played instead.
@@ -34,6 +38,9 @@ pub struct Character {
     voice: map<text, text> = {}               // the game's voice name -> this character's sound
     tuning: pst.Tuning? = none
     as_luigi: bool = false                    // the game's Luigi checks answer true (MR::isPlayerLuigi)
+    // The Luma over the player, moved in the player's own axes (x right, y up, z forward; game units). none: the
+    // game's place.
+    luma_offset: vec3? = none
 }
 // A defined character: its slot + 1; 0 is the game's own Mario or Luigi.
 pub struct CharacterId {
@@ -64,6 +71,8 @@ var tuned: pst.Tuned = pst.Tuned { n: 0 }
 var look_for: int = 0
 var look_model: cm.Model? = none
 var look_shown = false
+// Whether the player's Luma follows a place of its own already (luma_offset): once a player.
+var luma_placed = false
 // The extra players made through second_player, by SecondPlayer.n - 1: the handle (none once removed), the character
 // each plays (slot + 1, 0 the game's own), its attached look (none: the game's body shows) and the mod that asked.
 var seconds: list<ref<MarioActor>?> = []
@@ -132,6 +141,8 @@ fn character_of(m: MarioActor) -> Character? {
 fn settle() {
     let n = holding()
     settle_look(n)
+    settle_icon()
+    settle_luma()
     if n == tuned_for {
         return
     }
@@ -165,7 +176,44 @@ fn settle_look(n: int) {
         if let m = c.look {
             look_model = cm.attach(p, m, cm.Follow.Skeleton, none, none)
             look_shown = look_model != none
+            if let h = look_model {
+                cm.share(h)
+            }
         }
+    }
+}
+
+// The HUD's life counter shows the icon of the character holding; with none, the game's own portrait.
+fn settle_icon() {
+    if let c = now() {
+        if let t = c.icon {
+            draw.set_life_icon(t)
+            return
+        }
+    }
+    draw.clear_life_icon()
+}
+
+// The player's Luma where the character holding wants it. A player whose character never moved it keeps the game's own
+// placing.
+fn settle_luma() {
+    var offset = vec3(0.0, 0.0, 0.0)
+    var wanted = false
+    if let c = now() {
+        if let o = c.luma_offset {
+            offset = o
+            wanted = true
+        }
+    }
+    if not wanted and not luma_placed {
+        return
+    }
+    guard let p = player_one() else { return }
+    guard let part = p.mSpinTico, let luma = as_class<PartsModel>(part) else { return }
+    // The game builds the Luma's part on the player's base matrix with no offset of its own.
+    if let at = luma.mFixedPosition {
+        at.mLocalTrans = offset
+        luma_placed = wanted
     }
 }
 
@@ -180,12 +228,14 @@ hook after MarioActor::init2(pos, rot, anim) {
     look_for = 0
     look_model = none
     look_shown = false
+    luma_placed = false
     // The old scene's extra players went with it, and their looks.
     for k in 0..seconds.len() {
         seconds[k] = none
         second_looks[k] = none
     }
     settle_look(holding())
+    settle_luma()
 }
 
 // The game's own body, hands and face are not drawn while a character's look shows (its model is drawn by
@@ -376,6 +426,39 @@ pub fn current() -> CharacterId? {
     return CharacterId { n: n }
 }
 
+// The model shown for the character holding (player 1), or none while the game's own body shows. Ask when you need
+// it: a new scene or another character gives another model. Its place, parameters, materials and textures are yours to
+// set (svc.content.model); only LumaKit detaches it.
+pub fn current_model() -> cm.Model? {
+    if look_shown {
+        return look_model
+    }
+    return none
+}
+
+// The same for a second player: none while it shows the game's body.
+pub fn second_model(p: SecondPlayer) -> cm.Model? {
+    if p.n <= 0 or p.n > second_looks.len() {
+        return none
+    }
+    return second_looks[p.n - 1]
+}
+
+// The calling mod's character `id` has the icon `icon` from now on (none: the game's own portrait); the HUD's life
+// counter changes at once when that character holds.
+pub fn set_icon(id: CharacterId, icon: draw.Texture?) {
+    guard let k = slot_of(id) else { return }
+    if owners[k] != caller() {
+        return
+    }
+    var c = characters[k]
+    c.icon = icon
+    characters[k] = c
+    if holding() == id.n {
+        settle_icon()
+    }
+}
+
 // The game's own, to switch back.
 pub fn mario() -> CharacterId {
     return CharacterId { n: 0 }
@@ -446,6 +529,9 @@ pub fn second_player(s: Second) -> SecondPlayer {
     var shown: cm.Model? = none
     if let m = look {
         shown = cm.attach(mario, m, cm.Follow.Skeleton, none, none)
+        if let h = shown {
+            cm.share(h)
+        }
     }
     seconds.push(ref(mario))
     second_chars.push(ch)

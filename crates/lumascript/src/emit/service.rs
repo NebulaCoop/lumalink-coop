@@ -61,6 +61,8 @@ enum Form {
     Count,
     /// A text of the room the comment gives, with its NUL (`mods.session_hash`): one call, the text up to its 0.
     Room(u64),
+    /// Bytes of the count the script gives (`system.random_bytes`), the argument of the next pass.
+    Asked(usize),
 }
 
 /// Where an out buffer's arguments go in the argument list, filled when the call is written (twice: once to ask the
@@ -573,8 +575,25 @@ impl Gen<'_> {
         (plain && fields.iter().any(|(_, t)| matches!(t, STy::Text | STy::Actor | STy::Bytes | STy::List(_)))).then(|| fields.clone())
     }
 
-    /// `<service>.Event`: `lm_se_<service>`, the kind's number in `kind`, then a member per field any kind lists
-    /// (a field has one type in every kind, the reader's rule; a kind's members not its own stay zero).
+    /// The member of `lm_se_<service>` that holds `field` at type `t`: the field's own name for the first type a kind
+    /// gives it, `<field>2`, `<field>3` for another (mods.Event's `data` is text for STOPPED and bytes for TOPIC).
+    pub(super) fn stream_member(&self, service: &str, field: &str, t: &STy) -> String {
+        let mut seen: Vec<&STy> = Vec::new();
+        for k in self.game.services.faces.get(service).iter().flat_map(|f| f.stream.values()) {
+            for (n, ty) in &k.fields {
+                if n == field && !seen.contains(&ty) {
+                    seen.push(ty);
+                }
+            }
+        }
+        match seen.iter().position(|x| *x == t) {
+            Some(i) if i > 0 => format!("{field}{}", i + 1),
+            _ => field.to_string(),
+        }
+    }
+
+    /// `<service>.Event`: `lm_se_<service>`, the kind's number in `kind`, then a member per field any kind lists, one
+    /// for each type it has among them (stream_member); a kind's members not its own stay zero.
     fn stream_c_type(&mut self, service: &str) -> Option<String> {
         let key = format!("stream {service}");
         if let Some(n) = self.svc_events.get(&key) {
@@ -584,10 +603,9 @@ impl Gen<'_> {
         let mut fields: Vec<(String, STy)> = Vec::new();
         for k in face.stream.values() {
             for (n, t) in &k.fields {
-                match fields.iter().find(|(f, _)| f == n) {
-                    Some((_, old)) if old != t => return None,
-                    Some(_) => {}
-                    None => fields.push((n.clone(), t.clone())),
+                let member = self.stream_member(service, n, t);
+                if !fields.iter().any(|(f, _)| *f == member) {
+                    fields.push((member, t.clone()));
                 }
             }
         }
@@ -619,6 +637,7 @@ impl Gen<'_> {
         let name = format!("lm_esf_{}", super::module_c(service));
         let mut body = String::from("    r->kind = (int32_t)ev->kind;\n    switch (ev->kind) {\n");
         for k in face.stream.values() {
+            let case_at = body.len();
             body.push_str(&format!("    case {}u: {{\n", k.number));
             let has = |f: &str| k.fields.iter().any(|(n, _)| n == f);
             if has("socket") {
@@ -690,11 +709,16 @@ impl Gen<'_> {
                 (None, true) if matches!(k.fields.iter().find(|(n, _)| n == "data"), Some((_, STy::Struct(_)))) => {
                     let Some((_, STy::Struct(dn))) = k.fields.iter().find(|(n, _)| n == "data") else { return None };
                     let dc = face.struct_c.get(dn)?.clone();
-                    let (_, make, _) = self.text_struct(service, dn)?;
                     let sized = if self.service_sized(&dc) { format!(" && ((const {dc}*)ev->data)->size >= (uint32_t)sizeof({dc})") } else { String::new() };
-                    body.push_str(&format!(
-                        "        if (ev->data != 0{sized} && {make}(&r->data, (const {dc}*)ev->data, file, line) != 0) return 0;\n"
-                    ));
+                    if self.service_struct(service, dn).is_some() {
+                        // Of plain values only (display's TOUCH_DOWN): the C struct is the script's value.
+                        body.push_str(&format!("        if (ev->data != 0{sized}) r->data = *(const {dc}*)ev->data;\n"));
+                    } else {
+                        let (_, make, _) = self.text_struct(service, dn)?;
+                        body.push_str(&format!(
+                            "        if (ev->data != 0{sized} && {make}(&r->data, (const {dc}*)ev->data, file, line) != 0) return 0;\n"
+                        ));
+                    }
                 }
                 (None, true) => {
                     let g = give("ev->data", "ev->data_size", "return 0;");
@@ -703,6 +727,11 @@ impl Gen<'_> {
                 (None, false) => {}
             }
             body.push_str("        return 1;\n    }\n");
+            if let Some((_, t)) = k.fields.iter().find(|(n, _)| n == "data") {
+                let member = format!("r->{}", self.stream_member(service, "data", t));
+                let case = body.split_off(case_at).replace("r->data", &member);
+                body.push_str(&case);
+            }
         }
         body.push_str("    default:\n        return 0;\n    }\n");
         let head = format!("uint8_t {name}({rc}* r, const LumaEvent* ev, const char* file, uint32_t line)");
@@ -1023,6 +1052,14 @@ impl Gen<'_> {
                 Gives::Request { handle, .. } | Gives::Stream { handle: Some(handle) } => Ok(handle.clone()),
                 _ => Err(lost()),
             };
+            if crate::svc::asked_bytes(&f.comment, ps, i) {
+                let ty = out_ty(&passes)?;
+                let at = passes.len() + 1;
+                passes.push(Pass::Buffer { ty, form: Form::Asked(at) });
+                passes.push(Pass::Arg(value(&mut values)?, ArgForm::Value));
+                i += 2;
+                continue;
+            }
             if let Some(room) = buffer.then(|| crate::svc::fixed_text_room(&f.comment, ps, i, &f.c.result)).flatten() {
                 let ty = out_ty(&passes)?;
                 passes.push(Pass::Buffer { ty, form: Form::Room(room) });
@@ -1247,6 +1284,10 @@ impl Gen<'_> {
                         continue;
                     }
                     match form {
+                        // A handle the script may leave out: 0 is none.
+                        ArgForm::Value if matches!(ty, STy::Opt(x) if matches!(**x, STy::Handle(_) | STy::HandleOf(..))) => {
+                            list.push(format!("({t}.some ? {t}.value : 0)"));
+                        }
                         ArgForm::Value if *ty == STy::Color => list.push(format!("lumart_color_rgba8({t})")),
                         ArgForm::Value => list.push(t),
                         ArgForm::Ref => match ty {
@@ -1454,7 +1495,11 @@ impl Gen<'_> {
             return Err(lost());
         }
         let st = if let Some((ty, form)) = buffer {
-            let (st, v) = self.buffer_call(fx, e, service, &slot, name, &args, &ty, form, r)?;
+            let asked = match form {
+                Form::Asked(at) => arg_at.iter().find(|(p, _)| *p == at).map(|(_, t)| t.clone()),
+                _ => None,
+            };
+            let (st, v) = self.buffer_call(fx, e, service, &slot, name, &args, &ty, form, r, asked.as_deref())?;
             for o in outs.iter_mut().filter(|o| o.0 == BUFFER_ARGS) {
                 o.0 = v.clone();
             }
@@ -1603,7 +1648,7 @@ impl Gen<'_> {
     ///
     /// A length that grew between the two calls (it cannot on the game thread) is cut to the room given.
     #[allow(clippy::too_many_arguments)]
-    fn buffer_call(&mut self, fx: &mut Fx, e: &Expr, service: &str, slot: &str, name: &str, args: &str, ty: &STy, form: Form, result: &CT) -> Result<(String, String), super::NotWritten> {
+    fn buffer_call(&mut self, fx: &mut Fx, e: &Expr, service: &str, slot: &str, name: &str, args: &str, ty: &STy, form: Form, result: &CT, asked: Option<&str>) -> Result<(String, String), super::NotWritten> {
         let call = |buf: &str| format!("{slot}->{name}({})", args.replace(BUFFER_ARGS, buf));
         let (file, line) = (c_string(&fx.file), e.at.line);
         if form == Form::Count {
@@ -1670,6 +1715,19 @@ impl Gen<'_> {
             fx.emit("}".into());
             return Ok((st, l));
         }
+        if let Form::Asked(_) = form {
+            let n = asked.ok_or_else(lost)?;
+            if *ty != STy::Bytes || !(result.base == "int32_t" && result.ptrs == 0) {
+                return Err(lost());
+            }
+            // A count past any the service takes gets no room: it refuses before it writes.
+            let b = fx.fresh("lumart_bytes");
+            let room = format!("((uint32_t){n} <= 0x100000u ? (uint32_t){n} : 0u)");
+            fx.fail_if(&format!("lumart_list_own(&{b}, &lumart_u8, {room}, {file}, {line}u) != 0"));
+            let st = fx.temp("int32_t", &call(&format!("(uint8_t*)lumart_bytes_p({b})")));
+            fx.emit(format!("if ({st} == LUMA_OK) {b}->len = {room};"));
+            return Ok((st, b));
+        }
         if let Form::Room(room) = form {
             if *ty != STy::Text || !(result.base == "int32_t" && result.ptrs == 0) {
                 return Err(lost());
@@ -1686,7 +1744,7 @@ impl Gen<'_> {
         let (length, nul, narrow) = match form {
             Form::Result { nul } => (false, nul, false),
             Form::LengthOut { narrow, nul } => (true, nul, narrow),
-            Form::Count | Form::Room(_) => return Err(lost()),
+            Form::Count | Form::Room(_) | Form::Asked(_) => return Err(lost()),
         };
         let b = fx.fresh("lumart_bytes");
         let width = if narrow { "uint32_t" } else { "uint64_t" };
@@ -1805,7 +1863,7 @@ impl Gen<'_> {
             STy::Shared(c) => self.service_struct(SHARED_SERVICE, c.strip_prefix("Luma").unwrap_or(c)).is_some(),
             STy::Opt(x) => match &**x {
                 STy::Text | STy::Actor | STy::ContentName(_) => true,
-                inner @ (STy::Struct(_) | STy::Shared(_)) => self.service_ty_written(service, inner),
+                inner @ (STy::Struct(_) | STy::Shared(_) | STy::Handle(_) | STy::HandleOf(..)) => self.service_ty_written(service, inner),
                 _ => false,
             },
             _ => false,

@@ -170,3 +170,67 @@ fn a_form_names_its_closure_by_its_record_and_gives_the_handle() {
     let wait = forms.iter().find(|(a, b, _, _)| a == "fs" && b == "read").and_then(|(_, _, _, w)| w.clone());
     assert_eq!(wait.as_deref(), Some("wait fs.read(path: text) -> bytes?"));
 }
+
+/// Every script function Nebula 2.0.0 had (`lumalink services --forms` of its headers) is still there, gives what it
+/// gave and takes what it took: a parameter may be optional now, and one more at the end only when it may be left out.
+/// A word in a header's comment can change a form, so a script of a mod that built then builds now.
+#[test]
+fn the_forms_of_2_0_0_still_hold() {
+    let Some(services) = services() else { return };
+    let forms = check::service_forms(&services);
+    let parts = |form: &str| {
+        let (head, result) = form.split_once(") -> ").unwrap_or((form.trim_end_matches(')'), ""));
+        let (name, params) = head.split_once('(').unwrap();
+        (name.to_string(), split(params), result.to_string())
+    };
+    let mut broken = Vec::new();
+    let mut counted = 0;
+    for line in include_str!("data/forms-2.0.0.tsv").lines() {
+        let row: Vec<&str> = line.split('\t').collect();
+        let (kind, service, function, was) = (row[0], row[1], row[2], row[3]);
+        counted += 1;
+        let now = forms.iter().find(|(s, f, _, _)| s == service && f == function).and_then(|(_, _, form, wait)| if kind == "form" { form.clone() } else { wait.clone() });
+        let Some(now) = now else {
+            broken.push(format!("gone: {was}"));
+            continue;
+        };
+        let (a, b) = (parts(&was.replace("wait ", "")), parts(&now.replace("wait ", "")));
+        let takes = b.1.len() >= a.1.len() && a.1.iter().zip(&b.1).all(|(x, y)| x == y || *y == format!("{x}?")) && b.1[a.1.len().min(b.1.len())..].iter().all(|x| x.ends_with('?') || x.contains('='));
+        if a.0 != b.0 || a.2 != b.2 || !takes {
+            broken.push(format!("{was}\n    now {now}"));
+        }
+    }
+    assert!(counted == 271, "only {counted} forms read");
+    assert!(broken.is_empty(), "{} of {counted} forms changed for scripts written before:\n{}", broken.len(), broken.join("\n"));
+}
+
+/// Every struct of a service in Nebula 2.0.0 (its fields as a script names them) still has those fields, and a field it
+/// has gained since may be left out of a literal: a script that writes the struct as it was then builds now.
+#[test]
+fn the_structs_of_2_0_0_still_hold() {
+    let Some(services) = services() else { return };
+    let mut broken = Vec::new();
+    let mut counted = 0;
+    for line in include_str!("data/structs-2.0.0.tsv").lines() {
+        let row: Vec<&str> = line.split('\t').collect();
+        let (service, name, was) = (row[0], row[1], row[2].split(' ').collect::<Vec<_>>());
+        counted += 1;
+        let Some((face, now)) = services.faces.get(service).and_then(|f| f.structs.get(name).map(|s| (f, s))) else {
+            broken.push(format!("gone: {service}.{name}"));
+            continue;
+        };
+        for field in &was {
+            if !now.iter().any(|(n, _)| n == field) {
+                broken.push(format!("{service}.{name} lost {field}"));
+            }
+        }
+        for (field, _) in now.iter().filter(|(n, _)| !was.contains(&n.as_str())) {
+            let may_be_left_out = face.added_fields.get(name).is_some_and(|a| a.contains(field)) || face.field_ptrs.get(name).is_some_and(|p| p.contains_key(field));
+            if !may_be_left_out {
+                broken.push(format!("{service}.{name} gained {field}, which a literal must give (write it under a `/* 1.N. ... */` comment)"));
+            }
+        }
+    }
+    assert!(counted == 56, "only {counted} structs read");
+    assert!(broken.is_empty(), "{} breaks in {counted} structs:\n{}", broken.len(), broken.join("\n"));
+}

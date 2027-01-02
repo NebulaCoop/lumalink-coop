@@ -33,7 +33,9 @@ pub struct FolderFile {
 
 /// Every file under `folder`, named as it will be in the `.luma` (`/` separators), in the order written: `luma.json`
 /// first, then by the name's bytes. A link, or a name that is not UTF-8, is an error naming it: the validator would
-/// refuse the `.luma`, and a folder walk that skipped them would hide the reason.
+/// refuse the `.luma`, and a folder walk that skipped them would hide the reason. The game's notes in a mod it has
+/// installed (`layers/<layer>/textures/.dolphin`) are no part of the mod; the textures it set aside there go back to
+/// their own place (luma_validate::write::set_aside).
 pub fn folder_files(folder: &Path) -> Result<Vec<FolderFile>> {
     let mut out = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
@@ -50,6 +52,9 @@ pub fn folder_files(folder: &Path) -> Result<Vec<FolderFile>> {
             let name = name.replace('\\', "/");
             if kind.is_symlink() {
                 bail!(say!("LumaLink.IsLink", name = name));
+            } else if kind.is_dir() && luma_validate::is_the_games_notes(&name) {
+                let textures = name.rsplit_once('/').map_or("", |(textures, _)| textures);
+                out.extend(luma_validate::write::set_aside(&path, textures).into_iter().map(|(name, path)| FolderFile { name, path }));
             } else if kind.is_dir() {
                 stack.push(path);
             } else if kind.is_file() {
@@ -492,6 +497,25 @@ mod tests {
         let dir = folder(&[("layers/base/files/a.txt", b"a"), ("luma.json", b"{}"), ("layers/base/files/Z.txt", b"Z"), ("media/a.png", b"p")]);
         let names: Vec<String> = folder_files(dir.path()).unwrap().into_iter().map(|f| f.name).collect();
         assert_eq!(names, ["luma.json", "layers/base/files/Z.txt", "layers/base/files/a.txt", "media/a.png"]);
+    }
+
+    /// A mod taken out of the game's mods folder: the game's notes beside its textures stay behind, and the texture the
+    /// game set aside is back in its place.
+    #[test]
+    fn the_games_notes_are_not_packed() {
+        let textures = "layers/base/textures";
+        let dir = folder(&[
+            ("luma.json", b"{}"),
+            ("layers/base/textures/kuribo/KuriboBody.png", b"body"),
+            ("layers/base/textures/.dolphin/names", b"0123"),
+            ("layers/base/textures/.dolphin/unmatched.txt", b"# none of the game's\nRMGP01/tex1_8x8_00000000000000ff_14.png\n"),
+            ("layers/base/textures/.dolphin/RMGP01/tex1_8x8_00000000000000ff_14.png", b"theirs"),
+            ("layers/base/textures/.dolphin/RMGE01/tex1_8x8_000000000000000a_14.png", b"body"),
+        ]);
+        let files = folder_files(dir.path()).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["luma.json", &format!("{textures}/RMGP01/tex1_8x8_00000000000000ff_14.png"), &format!("{textures}/kuribo/KuriboBody.png")]);
+        assert_eq!(fs::read(&files[1].path).unwrap(), b"theirs");
     }
 
     #[test]

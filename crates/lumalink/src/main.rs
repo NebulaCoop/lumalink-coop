@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
-//! The command line: `new`, `check`, `pack`, `list`, `extract`, `explain`, `verify`, `run`, `convert`,
+//! The command line: `new`, `check`, `pack`, `list`, `extract`, `explain`, `verify`, `run`, `convert`, `switch`,
 //! `add`, `lsp`, `format`, `build`, `test`, `target` and `import`. Every command that reads the game reads the chosen
 //! target's (`lumalink_core::targets`): the installed Nebula's game files and self-description when it is one the
 //! target is for, else the target's own SDK and imported game files, unless `--game` (and `--names`) name another, or
@@ -422,6 +422,23 @@ enum Command {
         #[arg(long, value_name = "DISC")]
         base: Option<PathBuf>,
     },
+    /// Make one .luma of the HD textures and cutscenes of your own copy of the Switch version, for yourself.
+    Switch {
+        /// The extracted game: its romfs folder, or the folder that holds it.
+        #[arg(value_name = "FOLDER")]
+        from: PathBuf,
+        /// The .luma to write. Default: switch-hd.luma in this folder.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Leave out the cutscenes.
+        #[arg(long)]
+        skip_movies: bool,
+        /// Keep the cutscenes as they are: quick, but they play on Windows only.
+        #[arg(long, conflicts_with = "skip_movies")]
+        windows_only: bool,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// The editor server: the Language Server Protocol over stdin and stdout for a mod's LumaScript.
     Lsp {
         #[arg(long, value_name = "FOLDER")]
@@ -541,6 +558,36 @@ struct AddArgs {
     /// option text: the most characters.
     #[arg(long, value_name = "COUNT")]
     max_length: Option<u64>,
+    /// option (format 1.2): the heading it stands under in the mod's Settings.
+    #[arg(long, value_name = "TEXT")]
+    section: Option<String>,
+    /// option (format 1.2): a line that says what it does.
+    #[arg(long = "help-line", value_name = "TEXT")]
+    help_line: Option<String>,
+    /// option (format 1.2): usable only when this rule holds, as JSON.
+    #[arg(long, value_name = "TEXT")]
+    enabled_when: Option<String>,
+    /// option (format 1.2): shown only when this rule holds, as JSON.
+    #[arg(long, value_name = "TEXT")]
+    visible_when: Option<String>,
+    /// option (format 1.2): why it can't be used, shown when --enabled-when does not hold.
+    #[arg(long, value_name = "TEXT")]
+    disabled_reason: Option<String>,
+    /// option color: the value has opacity too (#RRGGBBAA).
+    #[arg(long)]
+    alpha: bool,
+    /// option number: slider.
+    #[arg(long, value_name = "MODE")]
+    display: Option<String>,
+    /// option number: what follows the number, as % or x.
+    #[arg(long, value_name = "TEXT")]
+    unit: Option<String>,
+    /// option choice: value=picture file, shown on the value's card (repeat for each).
+    #[arg(long = "value-image", value_name = "VALUE=FILE")]
+    value_images: Vec<String>,
+    /// option choice: the mii option whose face the cards show.
+    #[arg(long, value_name = "ID")]
+    preview_mii: Option<String>,
     /// layer: it applies when the option has the value (repeat; a key twice: any of its values).
     #[arg(long = "when-option", value_name = "SETTING")]
     when_options: Vec<String>,
@@ -737,6 +784,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
             convert(&from, &folder, game, name, authors, accept_losses, base)
         }
+        Command::Switch { from, output, skip_movies, windows_only, inputs } => switch(&from, output, skip_movies, windows_only, &inputs),
         Command::Lsp { names, sdk, no_installed } => lsp(names, sdk, no_installed),
         Command::Services { sdk, unreachable, forms } => services(sdk, unreachable, forms),
         // A target not there, an SDK or disc that is not one: refused (exit 1), with nothing changed.
@@ -829,7 +877,7 @@ fn install(path: &Path, inputs: &Inputs, game_args: &[OsString]) -> Result<ExitC
     let Some(found) = installed_or_say() else { return Ok(ExitCode::from(1)) };
     let inputs = inputs.resolved();
     if path.is_dir() && jobs::has_source(path) {
-        let names = found.self_description().or_else(|| session().names());
+        let names = session().playing_names();
         let names = names.as_deref().with_context(|| session().no_names())?;
         let built = jobs::build_mod(path, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;
         for line in &built.lines {
@@ -860,7 +908,7 @@ fn run_game(path: &Path, saves: lumalink_core::dev::Saves, no_toolkit: bool, inp
     // A mod folder with code is built first (reload.md 5).
     let coded = path.is_dir() && jobs::has_source(path);
     let dev_mode = path.is_dir() && found.dev_mode();
-    let names = found.self_description().or_else(|| session().names());
+    let names = session().playing_names();
     let build = |folder: &Path| -> Result<(Vec<jobs::BuildLine>, bool)> {
         let names = names.as_deref().with_context(|| session().no_names())?;
         let built = jobs::build_mod(folder, names, jobs::sdk_folder(None, Some(names)), None, None, &[], &jobs::NeedsFrom::from(&inputs))?;
@@ -988,12 +1036,13 @@ fn add(args: AddArgs) -> Result<ExitCode> {
     use lumalink_core::add::{self, Added, LayerPart, OptionPart, Part};
     let AddArgs {
         what, value, folder, replaces, as_asset, joints, version, why, hosts, roots, kind, default, name, summary, min, max, step, values,
-        max_length, when_options, when_regions, when_languages, when_platforms, when_code, at, layer, region, inputs,
+        max_length, section, help_line, enabled_when, visible_when, disabled_reason, alpha, display, unit, value_images, preview_mii,
+        when_options, when_regions, when_languages, when_platforms, when_code, at, layer, region, inputs,
     } = args;
     if !add::Part::WORDS.contains(&what.as_str()) {
         bail!(say!("LumaLink.Add.What", value = what, list = add::Part::WORDS.join(", ")));
     }
-    let given: [(&str, bool); 24] = [
+    let given: [(&str, bool); 34] = [
         ("--replaces", replaces.is_some()),
         ("--as", as_asset.is_some()),
         ("--joint", !joints.is_empty()),
@@ -1010,6 +1059,16 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         ("--step", step.is_some()),
         ("--value", !values.is_empty()),
         ("--max-length", max_length.is_some()),
+        ("--section", section.is_some()),
+        ("--help-line", help_line.is_some()),
+        ("--enabled-when", enabled_when.is_some()),
+        ("--visible-when", visible_when.is_some()),
+        ("--disabled-reason", disabled_reason.is_some()),
+        ("--alpha", alpha),
+        ("--display", display.is_some()),
+        ("--unit", unit.is_some()),
+        ("--value-image", !value_images.is_empty()),
+        ("--preview-mii", preview_mii.is_some()),
         ("--when-option", !when_options.is_empty()),
         ("--when-region", !when_regions.is_empty()),
         ("--when-language", !when_languages.is_empty()),
@@ -1026,7 +1085,11 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         "conflict" => (&["--why"], &["--why"]),
         "text" => (&["--name", "--summary"], &[]),
         "permission" => (&["--why", "--host", "--root"], &["--why"]),
-        "option" => (&["--kind", "--default", "--name", "--min", "--max", "--step", "--value", "--max-length"], &["--kind", "--default", "--name"]),
+        "option" => (
+            &["--kind", "--default", "--name", "--min", "--max", "--step", "--value", "--max-length", "--section", "--help-line", "--enabled-when", "--visible-when", "--disabled-reason", "--alpha", "--display", "--unit", "--value-image", "--preview-mii"],
+            // A button has no value and a Mii's default is no Mii: neither needs --default.
+            if matches!(kind.as_deref(), Some("button" | "mii")) { &["--kind", "--name"] } else { &["--kind", "--default", "--name"] },
+        ),
         "layer" => (&["--when-option", "--when-region", "--when-language", "--when-platform", "--when-code"], &[]),
         "file" => (&["--at", "--layer"], &["--at"]),
         "asset" | "texture" => (&["--at", "--layer"], &[]),
@@ -1073,7 +1136,7 @@ fn add(args: AddArgs) -> Result<ExitCode> {
         "author" => Part::Author { name: value },
         "text" => Part::Text { language: value, name, summary },
         "permission" => Part::Permission { name: value, why: text(why), hosts, roots },
-        "option" => Part::Option(OptionPart { key: value, kind: text(kind), default: text(default), name: text(name), min, max, step, values, max_length }),
+        "option" => Part::Option(OptionPart { key: value, kind: text(kind), default: text(default), name: text(name), min, max, step, values, max_length, section, help: help_line, enabled_when, visible_when, disabled_reason, alpha, display, unit, value_images, preview_mii }),
         "layer" => Part::Layer(LayerPart { name: value, options: when_options, regions: when_regions, languages: when_languages, platforms: when_platforms, code: when_code }),
         "file" => Part::File { from, at: text(at), layer },
         "asset" => {
@@ -1397,8 +1460,8 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
     let check = Inputs { names: None, platforms: vec![], game, no_installed: false, mods: None }.resolved();
     match jobs::convert(from, folder, &Given { name, authors, accept_losses, base }, &check)? {
         jobs::Convert::Losses(losses) => {
-            for (path, why) in &losses.0 {
-                println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            for line in lumalink_core::convert::left_out_lines(&losses.0) {
+                println!("  {line}");
             }
             println!("{losses}");
             Ok(ExitCode::from(1))
@@ -1414,8 +1477,8 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
                 };
                 println!("  {level}: {}", note.text);
             }
-            for (path, why) in &converted.left_out {
-                println!("  {}", say!("LumaLink.Convert.LeftOut", path = path, why = why));
+            for line in lumalink_core::convert::left_out_lines(&converted.left_out) {
+                println!("  {line}");
             }
             println!("{}", lumalink_core::convert::done_line(folder, &converted));
             let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
@@ -1425,6 +1488,28 @@ fn convert(from: &Path, folder: &Path, game: Option<PathBuf>, name: Option<Strin
             Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
     }
+}
+
+/// `lumalink switch`: the textures and cutscenes of the player's own Switch copy as one .luma (lumalink_core::switch).
+fn switch(from: &Path, output: Option<PathBuf>, skip_movies: bool, windows_only: bool, inputs: &Inputs) -> Result<ExitCode> {
+    use lumalink_core::switch::{self, Movies};
+    let output = output.unwrap_or_else(|| PathBuf::from(format!("{}.luma", switch::ID)));
+    let movies = match (skip_movies, windows_only) {
+        (true, _) => Movies::None,
+        (_, true) => Movies::Windows,
+        _ => switch::find_ffmpeg(None).map_or(Movies::Windows, Movies::Every),
+    };
+    if movies == Movies::Windows && !windows_only {
+        println!("{}\n  {}", say!("LumaLink.Switch.NoFfmpeg"), switch::ffmpeg_hint());
+    }
+    let made = switch::make(from, &output, &movies, &inputs.resolved(), &mut |line| println!("{line}"))?;
+    println!("{}", say!("LumaLink.Switch.Done", matched = made.textures.matched, pictures = made.textures.pictures, movies = made.movies));
+    let packed = matches!(made.outcome, PackOutcome::Packed { .. });
+    let code = print_pack(&made.report, made.outcome)?;
+    if packed {
+        println!("{}", say!("LumaLink.Switch.Personal"));
+    }
+    Ok(code)
 }
 
 fn pack(folder: &Path, output: Option<PathBuf>, inputs: &Inputs) -> Result<ExitCode> {

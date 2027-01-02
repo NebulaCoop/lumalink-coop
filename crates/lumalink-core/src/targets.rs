@@ -46,9 +46,9 @@ pub const LUMA_API: u32 = 1;
 /// the first form, with no `schema` (LumaLink 1.0's SDKs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
-    /// `nebula-<major>.<minor>`: 3 to 64 of a-z, 0-9, '-' and '.', starting with a letter.
+    /// The line of releases it is for (`nebula-2.0`, also for Nebula 2.1): 3 to 64 of a-z, 0-9, '-' and '.', starting with a letter.
     pub id: String,
-    /// As people read it: `Nebula 2.0` (schema 2's `display_name`).
+    /// As people read it, the release the SDK is of: `Nebula 2.1` (schema 2's `display_name`).
     pub name: String,
     /// The Nebula versions it is for, as a range (`>=2.0.0 <3.0.0`; schema 2's `nebula_range`).
     pub nebula: String,
@@ -281,15 +281,17 @@ pub struct Target {
 }
 
 impl Target {
-    /// This LumaLink's own target: the Nebula release its validator and cooker come from ([`RELEASE`], the linked
-    /// tree's) and the store version its cooker writes, with no SDK folder.
+    /// This LumaLink's own target: the line of Nebula releases its validator and cooker come from ([`RELEASE`], the
+    /// linked tree's) and the store version its cooker writes, with no SDK folder. Its id and range are the line's,
+    /// as the validator writes an SDK's target.json (luma-validate's target.rs): 2.1 is for the same mods and game files
+    /// as 2.0, so a mod starts at 2.0.0 and the game files a player imported stay in use.
     pub fn own() -> Target {
         let release = Version::parse(RELEASE).expect("the linked tree's release is a version");
         let manifest = Manifest {
-            id: format!("nebula-{}.{}", release.major, release.minor),
+            id: format!("nebula-{}.0", release.major),
             name: format!("Nebula {}.{}", release.major, release.minor),
-            nebula: format!(">={}.{}.0 <{}.0.0", release.major, release.minor, release.major + 1),
-            min_nebula: format!("{}.{}.0", release.major, release.minor),
+            nebula: format!(">={}.0.0 <{}.0.0", release.major, release.major + 1),
+            min_nebula: format!("{}.0.0", release.major),
             store_version: nebula_import::cook::store::VERSION,
             store_minor: nebula_import::cook::store::MINOR,
             luma_api: LUMA_API,
@@ -669,9 +671,50 @@ impl Session {
         self.installed().map(|f| f.pak.clone()).or_else(|| self.target.imported_game())
     }
 
-    /// The game's self-description: the installed Nebula's when it is ready and has one, else the target's SDK's.
+    /// The game's self-description to check, build and pack with: the installed Nebula's when it is ready and has one,
+    /// else the target's SDK's. An installed Nebula older than the release the SDK comes from gives way to the SDK: a
+    /// mod can use what the newer release has before its author has updated the game.
     pub fn names(&self) -> Option<PathBuf> {
-        self.installed().and_then(crate::installed::Installed::self_description).or_else(|| self.target.self_description())
+        let own = self.target.self_description();
+        if own.is_some() && self.installed_is_older() {
+            return own;
+        }
+        self.installed_names().or(own)
+    }
+
+    /// The self-description to build with for playing on this computer: the installed Nebula's own, else [`Self::names`].
+    pub fn playing_names(&self) -> Option<PathBuf> {
+        self.installed_names().or_else(|| self.names())
+    }
+
+    fn installed_names(&self) -> Option<PathBuf> {
+        self.installed().and_then(crate::installed::Installed::self_description)
+    }
+
+    /// The version of the installed Nebula that is ready for the target, when it is one (a build's own name is not).
+    fn installed_version(&self) -> Option<Version> {
+        match &self.link {
+            crate::installed::GameLink::Ready { nebula_version: Some(v), .. } => Version::parse(v),
+            _ => None,
+        }
+    }
+
+    /// The release the target's SDK comes from.
+    fn sdk_release(&self) -> &str {
+        self.target.manifest.bundled_nebula.as_deref().unwrap_or(&self.target.manifest.min_nebula)
+    }
+
+    fn installed_is_older(&self) -> bool {
+        matches!((self.installed_version(), Version::parse(self.sdk_release())), (Some(there), Some(sdk)) if there < sdk)
+    }
+
+    /// The Nebula release a mod's `nebula` range is checked against (L803): the later of the SDK's and the installed
+    /// one, which is the one [`Self::names`] describes.
+    pub fn release(&self) -> String {
+        match (self.installed_version(), Version::parse(self.sdk_release())) {
+            (Some(there), Some(sdk)) if there > sdk => there.to_string(),
+            _ => self.sdk_release().to_string(),
+        }
     }
 
     /// The refusal for no game files: the link's words when a Nebula is there but not ready, then what to do.
@@ -902,7 +945,7 @@ mod tests {
     fn the_own_target_is_this_lumalinks_release() {
         let own = Target::own();
         assert_eq!(own.id(), "nebula-2.0");
-        assert_eq!(own.name(), "Nebula 2.0");
+        assert_eq!(own.name(), "Nebula 2.1");
         assert_eq!(own.manifest.store_version, nebula_import::cook::store::VERSION);
         assert!(own.manifest.holds("2.0.0") && own.manifest.holds("2.4.1") && !own.manifest.holds("2.0.0-beta.1") && !own.manifest.holds("3.0.0"));
         assert!(own.manifest.older_than("3.0.0") && !own.manifest.older_than("2.0.0-beta.1"));
@@ -1192,7 +1235,7 @@ mod tests {
         let pak = dir.path().join("t").join("game.pak");
         let other = Target { manifest: Manifest { store_version: nebula_import::cook::store::VERSION + 1, ..Target::own().manifest }, folder: None, origin: Origin::Added };
         let why = import_disc_to(&other, dir.path(), &pak, &mut |_, _| true).unwrap_err().to_string();
-        assert!(why.contains("Nebula 2.0"), "{why}");
+        assert!(why.contains(Target::own().name()), "{why}");
         let not_a_disc = dir.path().join("x.iso");
         std::fs::write(&not_a_disc, b"not a disc").unwrap();
         assert!(import_disc_to(&Target::own(), &not_a_disc, &pak, &mut |_, _| true).is_err());

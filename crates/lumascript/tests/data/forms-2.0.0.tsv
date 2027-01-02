@@ -1,0 +1,271 @@
+form	anim	play	anim.play(actor: LiveActor, clip: text, how: anim.How, fn(e: anim.Event)?) -> anim.Play?
+form	anim	play_on_model	anim.play_on_model(model: model.Model, clip: text, how: anim.How, fn(e: anim.Event)?) -> anim.Play?
+form	anim	stop	anim.stop(play: anim.Play)
+form	anim	frame	anim.frame(play: anim.Play) -> (f32, f32)
+form	assets	find	assets.find(path: text, flags: u32) -> assets.AssetInfo?
+form	assets	bytes	assets.bytes(path: text, flags: u32) -> bytes?
+form	assets	entry	assets.entry(path: text, flags: u32, index: u32) -> (text, assets.AssetInfo)?
+form	assets	provide	assets.provide(path: text, files: list<assets.AssetFile>) -> bool
+form	assets	withdraw	assets.withdraw(path: text) -> bool
+form	assets	cook	assets.cook(path: text, data: bytes, fn(e: assets.CookedEvent)) -> assets.Request?
+wait	assets	cook	wait assets.cook(path: text, data: bytes) -> bytes?
+form	audio	play	audio.play(name: text, how: audio.Play?, fn(e: audio.Event)?) -> audio.Request?
+form	audio	voice_set	audio.voice_set(voice: audio.Request, volume: f32, pitch: f32)
+form	audio	voice_stop	audio.voice_stop(voice: audio.Request, fade_ms: u32)
+form	audio	bus_volume	audio.bus_volume(bus: u32, volume: f32)
+form	audio	stream_open	audio.stream_open(desc: audio.StreamDesc, fn(e: audio.Event)) -> audio.Request?
+form	audio	stream_push	audio.stream_push(stream: audio.Request, samples: list<f32>) -> i64
+form	audio	stream_close	audio.stream_close(stream: audio.Request, drain: u32)
+form	audio	music	audio.music(name: text, fade_ms: u32)
+form	audio	music_restore	audio.music_restore(fade_ms: u32)
+form	audio	tap_open	audio.tap_open(source: u32, fn(e: audio.Event)) -> audio.Request?
+form	audio	tap_close	audio.tap_close(tap: audio.Request)
+form	audio	play_at	audio.play_at(name: text, how: audio.Play?, at: audio.Place?, fn(e: audio.Event)?) -> audio.Request?
+form	audio	voice_place	audio.voice_place(voice: audio.Request, at: audio.Place)
+form	audio	game_play	audio.game_play(name: text, at: audio.Place) -> audio.Request?
+form	audio	game_place	audio.game_place(sound: audio.Request, at: audio.Place)
+form	audio	game_stop	audio.game_stop(sound: audio.Request, fade_ms: u32)
+form	audio	stream_channels	audio.stream_channels(stream: audio.Request) -> u32
+form	audio.microphone	open	microphone.open(desc: microphone.Desc, fn(e: microphone.Event)) -> microphone.Request?
+form	audio.microphone	close	microphone.close(microphone: microphone.Request)
+form	capture.camera	open	camera.open(desc: camera.Desc, fn(e: camera.Event)) -> camera.Request?
+form	capture.camera	close	camera.close(camera: camera.Request)
+form	content.fx	start	fx.start(actor: LiveActor, name: effect, joint: text?, place: fx.Place?, follow: bool) -> fx.Effect
+form	content.fx	start_on_model	fx.start_on_model(model: model.Model, name: effect, socket: text?, place: fx.Place?, follow: bool) -> fx.Effect
+form	content.fx	stop	fx.stop(effect: fx.Effect, now: bool)
+form	content.fx	tint	fx.tint(effect: fx.Effect, scale: f32, rgba: color)
+form	content.model	attach	model.attach(actor: LiveActor, model: model, follow: model.Follow, joint: text?, place: model.Place?) -> model.Model
+form	content.model	detach	model.detach(model: model.Model)
+form	content.model	show	model.show(model: model.Model, on: bool)
+form	content.model	player_parts	model.player_parts() -> list<model.PlayerPart>
+form	content.model	set_param	model.set_param(model: model.Model, material: text, param: text, rgba: vec4) -> bool
+form	draw	at	draw.at(point: draw.Point, fn: fn(draw.Screen))
+form	draw	screen	draw.screen() -> draw.Screen
+form	draw	rect	draw.rect(rect: draw.Rect, colour: color) -> bool
+form	draw	rect_outline	draw.rect_outline(rect: draw.Rect, thickness: f32, colour: color) -> bool
+form	draw	line	draw.line(a: draw.Vec2, b: draw.Vec2, thickness: f32, colour: color) -> bool
+form	draw	tri	draw.tri(points: (draw.Vec2, draw.Vec2, draw.Vec2), colours: (color, color, color)) -> bool
+form	draw	image	draw.image(texture: draw.Texture, dst: draw.Rect, src: draw.Rect?, colour: color) -> bool
+form	draw	text	draw.text(font: draw.Font, text: text, x: f32, y: f32, size: f32, colour: color, align: draw.Align, wrap: f32) -> f32?
+form	draw	text_measure	draw.text_measure(font: draw.Font, text: text, size: f32, wrap: f32) -> draw.Vec2?
+form	draw	clip_push	draw.clip_push(rect: draw.Rect) -> bool
+form	draw	clip_pop	draw.clip_pop() -> bool
+form	draw	transform_push	draw.transform_push(m: (f32, f32, f32, f32, f32, f32)) -> bool
+form	draw	transform_pop	draw.transform_pop() -> bool
+form	draw	font	draw.font(name: text) -> draw.Font?
+form	draw	texture	draw.texture(name: text) -> draw.Texture?
+form	draw	texture_from_pixels	draw.texture_from_pixels(w: u32, h: u32, rgba8: bytes, flags: u32) -> draw.Texture?
+form	draw	texture_update	draw.texture_update(texture: draw.Texture, x: u32, y: u32, w: u32, h: u32, rgba8: bytes, stride: u32)
+form	draw	texture_size	draw.texture_size(texture: draw.Texture) -> (u32, u32)
+form	draw	texture_free	draw.texture_free(texture: draw.Texture)
+form	draw	line3	draw.line3(a: draw.Vec3, b: draw.Vec3, thickness: f32, colour: color) -> bool
+form	draw	tri3	draw.tri3(points: (draw.Vec3, draw.Vec3, draw.Vec3), colours: (color, color, color)) -> bool
+form	draw	mesh	draw.mesh(model: text, matrix: (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32), colour: color) -> bool
+form	draw	billboard	draw.billboard(texture: draw.Texture, pos: draw.Vec3, w: f32, h: f32, colour: color) -> bool
+form	draw.inst	of	inst.of(actor: LiveActor) -> inst.Inst
+form	draw.inst	set_colour	inst.set_colour(inst: inst.Inst, colour: color)
+form	draw.inst	set_material_param	inst.set_material_param(inst: inst.Inst, material: text?, name: text, value: vec4) -> bool
+form	draw.inst	set_texture	inst.set_texture(inst: inst.Inst, material: text, map: u32, texture: draw.Texture) -> bool
+form	draw.inst	set_visible	inst.set_visible(inst: inst.Inst, part: text, on: i32) -> bool
+form	draw.inst	set_scale	inst.set_scale(inst: inst.Inst, scale: vec3)
+form	draw.inst	release	inst.release(inst: inst.Inst)
+form	draw.light	add	light.add(desc: light.Desc) -> light.Light
+form	draw.light	move	light.move(light: light.Light, position: vec3)
+form	draw.light	set	light.set(light: light.Light, desc: light.Desc)
+form	draw.light	remove	light.remove(light: light.Light)
+form	draw.post	program	post.program(name: text) -> post.Program?
+form	draw.post	set	post.set(stage: post.Stage, program: post.Program)
+form	draw.post	params	post.params(stage: post.Stage, values: list<f32>) -> bool
+form	draw.post	program_free	post.program_free(program: post.Program)
+form	draw.view	create	view.create(w: u32, h: u32, clear: color) -> view.Region
+form	draw.view	camera	view.camera(view: view.Region, eye: draw.Vec3, at: draw.Vec3, up: draw.Vec3, fov_y: f32)
+form	draw.view	follow	view.follow(view: view.Region, actor: LiveActor, offset: draw.Vec3, fov_y: f32)
+form	draw.view	texture	view.texture(view: view.Region) -> draw.Texture
+form	draw.view	set_on	view.set_on(view: view.Region, on: i32)
+form	draw.view	release	view.release(view: view.Region)
+form	draw.view	rig	view.rig(view: view.Region, camera: view.Camera)
+form	draw.view	eye_of	view.eye_of(camera: view.Camera) -> view.Eye?
+form	draw.view	main_eye	view.main_eye(eye: view.Eye?)
+form	draw.view	main_rig	view.main_rig(camera: view.Camera?, look: view.Look?)
+form	draw.view	main_cut	view.main_cut() -> bool
+form	draw.view	stage	view.stage(view: view.Region, stage: view.Stage) -> bool
+form	events	watch	events.watch(kinds: u32, fn(e: events.Event)?) -> bool
+form	fs	read	fs.read(path: text, fn(e: fs.ReadEvent)) -> fs.Request?
+wait	fs	read	wait fs.read(path: text) -> bytes?
+form	fs	read_package	fs.read_package(path: text, fn(e: fs.ReadEvent)) -> fs.Request?
+wait	fs	read_package	wait fs.read_package(path: text) -> bytes?
+form	fs	write	fs.write(path: text, data: bytes, fn(e: fs.WriteEvent)) -> fs.Request?
+wait	fs	write	wait fs.write(path: text, data: bytes) -> u64?
+form	fs	remove	fs.remove(path: text, fn(e: fs.RemoveEvent)) -> fs.Request?
+wait	fs	remove	wait fs.remove(path: text) -> u64?
+form	fs	move	fs.move(from: text, to: text, fn(e: fs.MoveEvent)) -> fs.Request?
+wait	fs	move	wait fs.move(from: text, to: text) -> u64?
+form	fs	list	fs.list(path: text, recursive: u32, fn(e: fs.ListEvent)) -> fs.Request?
+wait	fs	list	wait fs.list(path: text, recursive: u32) -> text?
+form	fs	list_package	fs.list_package(path: text, recursive: u32, fn(e: fs.ListEvent)) -> fs.Request?
+wait	fs	list_package	wait fs.list_package(path: text, recursive: u32) -> text?
+form	fs	cancel	fs.cancel(request: fs.Request)
+form	fs.exchange	read	exchange.read(path: text, fn(e: exchange.ReadEvent)) -> exchange.Request?
+wait	fs.exchange	read	wait exchange.read(path: text) -> bytes?
+form	fs.exchange	write	exchange.write(path: text, data: bytes, fn(e: exchange.WriteEvent)) -> exchange.Request?
+wait	fs.exchange	write	wait exchange.write(path: text, data: bytes) -> u64?
+form	fs.exchange	remove	exchange.remove(path: text, fn(e: exchange.RemoveEvent)) -> exchange.Request?
+wait	fs.exchange	remove	wait exchange.remove(path: text) -> u64?
+form	fs.exchange	move	exchange.move(from: text, to: text, fn(e: exchange.MoveEvent)) -> exchange.Request?
+wait	fs.exchange	move	wait exchange.move(from: text, to: text) -> u64?
+form	fs.exchange	list	exchange.list(path: text, recursive: u32, fn(e: exchange.ListEvent)) -> exchange.Request?
+wait	fs.exchange	list	wait exchange.list(path: text, recursive: u32) -> text?
+form	fs.exchange	cancel	exchange.cancel(request: exchange.Request)
+form	game	add_galaxy	game.add_galaxy(galaxy: game.Galaxy) -> bool
+form	game	set_event_flag	game.set_event_flag(flag: game.Flag) -> bool
+form	game	set_object_change	game.set_object_change(where: u32, object: text, becomes: text) -> bool
+form	game	set_comet_schedule	game.set_comet_schedule(dome: u32, comets: list<game.Comet>) -> bool
+form	game	set_comet_time_limit	game.set_comet_time_limit(galaxy: text, mission: u32, seconds: u32)
+form	game	set_player_constant	game.set_player_constant(character: u32, name: text, index: u32, value: f32) -> bool
+form	game	player_constant	game.player_constant(character: u32, name: text, index: u32) -> f32?
+form	input	action	input.action(id: text) -> input.Action?
+form	input	read	input.read(action: input.Action) -> input.State
+form	input	game	input.game(player: u32) -> input.Game?
+form	input	game_raw	input.game_raw(player: u32) -> input.Game?
+form	input	device	input.device(player: u32) -> u32
+form	input	watch_device	input.watch_device(fn(e: input.Event)?)
+form	input	text_request	input.text_request(request: input.TextRequest, fn(e: input.TextEvent)) -> input.Request?
+wait	input	text_request	wait input.text_request(request: input.TextRequest) -> text?
+form	input	text_peek	input.text_peek(request: input.Request) -> (text, u32)
+form	input	text_cancel	input.text_cancel(request: input.Request)
+form	input	rumble	input.rumble(player: u32, strength: f32, seconds: f32) -> bool
+form	input	pointer_source	input.pointer_source(pad: input.Pad, kind: input.PointerSource, sensitivity: f32) -> bool
+form	input	user_action	input.user_action(of: u64, id: text) -> input.Action?
+form	input	look_mode	input.look_mode(pad: input.Pad, on: i32, scale: f32) -> bool
+form	input	look	input.look(pad: input.Pad) -> input.Look
+form	input	mouse_wheel	input.mouse_wheel() -> f32
+form	input	mouse_state	input.mouse_state() -> input.Mouse?
+form	input	capture_game_input	input.capture_game_input(on: i32)
+form	input.dev	list	dev.list() -> list<input.DeviceInfo>?
+form	input.dev	open	dev.open(path: text, fn(e: dev.Event)) -> dev.Request?
+form	input.dev	write	dev.write(device: dev.Request, data: bytes) -> bool
+form	input.dev	close	dev.close(device: dev.Request)
+form	input.inject	begin	inject.begin(player: u32) -> inject.Inject?
+form	input.inject	set	inject.set(injection: inject.Inject, state: input.Game)
+form	input.inject	end	inject.end(injection: inject.Inject)
+form	inspect	stage_list	inspect.stage_list() -> list<inspect.Stage>
+form	inspect	stage_current	inspect.stage_current() -> inspect.Now?
+form	inspect	stage_reload	inspect.stage_reload() -> bool
+form	inspect	grand_stars	inspect.grand_stars() -> u32
+form	inspect	set_grand_stars	inspect.set_grand_stars(count: u32) -> bool
+form	inspect	scene_actors	inspect.scene_actors() -> list<inspect.Actor>?
+form	inspect	pick_actor	inspect.pick_actor(origin: vec3, dir: vec3, max_dist: f32) -> inspect.Actor?
+form	inspect	collision_near	inspect.collision_near(center: vec3, radius: f32) -> list<inspect.Tri>?
+form	inspect	gravity_fields	inspect.gravity_fields(center: vec3, radius: f32) -> list<inspect.Gravity>?
+form	mods	count	mods.count() -> u32
+form	mods	at	mods.at(index: u32) -> mods.Info?
+form	mods	find	mods.find(id: text) -> mods.Info?
+form	mods	option	mods.option(key: text) -> text?
+form	mods	watch_options	mods.watch_options(fn(e: mods.Event)?)
+form	mods	watch_mods	mods.watch_mods(fn(e: mods.Event)?)
+form	mods	kit_names	mods.kit_names(of: u64, module: text) -> list<text>?
+form	mods	kit_read	mods.kit_read(of: u64, module: text, name: text) -> bytes?
+form	mods	needing	mods.needing() -> list<u64>
+form	mods	of_mod	mods.of_mod(which: u64) -> mods.Info?
+form	mods	stats	mods.stats() -> list<mods.Stats>
+form	mods	session_hash	mods.session_hash() -> text
+form	mods	watch_reload	mods.watch_reload(fn(e: mods.Event)?)
+form	mods.ids	get	ids.get(space: text, name: text) -> u32
+form	mods.ids	of	ids.of(space: text, mod_id: text, name: text) -> u32?
+form	mods.install	request	install.request(path: text, fn(e: install.DoneEvent)) -> install.Request?
+wait	mods.install	request	wait install.request(path: text) -> u64?
+form	mods.install	cancel	install.cancel(handle: install.Request)
+form	movie	play	movie.play(name: text, fn(e: movie.Event)?) -> movie.Movie?
+form	movie	stop	movie.stop(movie: movie.Movie)
+form	movie	position	movie.position(movie: movie.Movie) -> (i32, i32)
+form	net.internet	tcp_connect	internet.tcp_connect(host: text, port: u16, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	tcp_listen	internet.tcp_listen(port: u16, local_network: u32, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	port	internet.port(listener: internet.Request) -> u16
+form	net.internet	send	internet.send(socket: internet.Request, data: bytes) -> bool
+form	net.internet	close	internet.close(handle: internet.Request)
+form	net.internet	udp_open	internet.udp_open(port: u16, local_network: u32, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	udp_connect	internet.udp_connect(host: text, port: u16, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	send_to	internet.send_to(socket: internet.Request, host: text, port: u16, data: bytes) -> bool
+form	net.internet	ipc_connect	internet.ipc_connect(name: text, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	ipc_listen	internet.ipc_listen(name: text, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	tls_connect	internet.tls_connect(host: text, port: u16, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	tls_listen	internet.tls_listen(port: u16, local_network: u32, certificate: text, key: text, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	http	internet.http(request: internet.HttpRequest, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	ws_connect	internet.ws_connect(url: text, protocol: text?, fn(e: internet.Event)) -> internet.Request?
+form	net.internet	ws_send	internet.ws_send(socket: internet.Request, data: bytes, binary: u32) -> bool
+form	net.local	tcp_connect	local.tcp_connect(host: text, port: u16, fn(e: local.Event)) -> local.Request?
+form	net.local	tcp_listen	local.tcp_listen(port: u16, local_network: u32, fn(e: local.Event)) -> local.Request?
+form	net.local	port	local.port(listener: local.Request) -> u16
+form	net.local	send	local.send(socket: local.Request, data: bytes) -> bool
+form	net.local	close	local.close(handle: local.Request)
+form	net.local	udp_open	local.udp_open(port: u16, local_network: u32, fn(e: local.Event)) -> local.Request?
+form	net.local	udp_connect	local.udp_connect(host: text, port: u16, fn(e: local.Event)) -> local.Request?
+form	net.local	send_to	local.send_to(socket: local.Request, host: text, port: u16, data: bytes) -> bool
+form	net.local	ipc_connect	local.ipc_connect(name: text, fn(e: local.Event)) -> local.Request?
+form	net.local	ipc_listen	local.ipc_listen(name: text, fn(e: local.Event)) -> local.Request?
+form	net.local	tls_connect	local.tls_connect(host: text, port: u16, fn(e: local.Event)) -> local.Request?
+form	net.local	tls_listen	local.tls_listen(port: u16, local_network: u32, certificate: text, key: text, fn(e: local.Event)) -> local.Request?
+form	net.local	http	local.http(request: local.HttpRequest, fn(e: local.Event)) -> local.Request?
+form	net.local	ws_connect	local.ws_connect(url: text, protocol: text?, fn(e: local.Event)) -> local.Request?
+form	net.local	ws_send	local.ws_send(socket: local.Request, data: bytes, binary: u32) -> bool
+form	net.local	address	local.address() -> text?
+form	player	make	player.make(init: player.Init) -> LiveActor?
+form	player	remove	player.remove(player: LiveActor)
+form	player	set_drawn	player.set_drawn(player: LiveActor, parts: u32)
+form	save	get	save.get(key: text) -> bytes?
+form	save	set	save.set(key: text, value: bytes) -> bool
+form	save	remove	save.remove(key: text) -> bool
+form	save	file	save.file() -> (u32, save.Character)?
+form	save.game	export_file	game.export_file(file: u32, fn(e: game.ExportEvent)) -> game.Request?
+wait	save.game	export_file	wait game.export_file(file: u32) -> bytes?
+form	save.game	offer	game.offer(path: text, fn(e: game.OfferEvent)) -> game.Request?
+wait	save.game	offer	wait game.offer(path: text) -> u64?
+form	save.game	cancel	game.cancel(handle: game.Request)
+form	save.global	get	global.get(key: text) -> bytes?
+form	save.global	set	global.set(key: text, value: bytes) -> bool
+form	save.global	remove	global.remove(key: text) -> bool
+form	system	facts	system.facts() -> system.Facts
+form	system	display	system.display() -> system.Display
+form	system	set_live_pause	system.set_live_pause(on: u32) -> bool
+form	system.clipboard	get_text	clipboard.get_text(fn(e: clipboard.TextEvent)) -> clipboard.Request?
+wait	system.clipboard	get_text	wait clipboard.get_text() -> text?
+form	system.clipboard	get_image	clipboard.get_image(fn(e: clipboard.ImageEvent)) -> clipboard.Request?
+wait	system.clipboard	get_image	wait clipboard.get_image() -> bytes?
+form	system.clipboard	set_text	clipboard.set_text(text: text, fn(e: clipboard.SetEvent)) -> clipboard.Request?
+wait	system.clipboard	set_text	wait clipboard.set_text(text: text) -> u64?
+form	system.clipboard	set_image	clipboard.set_image(rgba: bytes, width: u32, height: u32, fn(e: clipboard.SetEvent)) -> clipboard.Request?
+wait	system.clipboard	set_image	wait clipboard.set_image(rgba: bytes, width: u32, height: u32) -> u64?
+form	system.clipboard	cancel	clipboard.cancel(request: clipboard.Request)
+form	system.links	open	links.open(url: text, fn(e: links.LinkEvent)) -> links.Request?
+wait	system.links	open	wait links.open(url: text) -> u64?
+form	system.links	cancel	links.cancel(request: links.Request)
+form	time	now	time.now() -> time.Now
+form	time	monotonic_ns	time.monotonic_ns() -> i64
+form	time	wall	time.wall() -> time.Wall
+form	time	set_rate	time.set_rate(rate: u32)
+form	time	hold	time.hold()
+form	time	release	time.release()
+form	time	step	time.step(count: u32) -> bool
+form	time	timer	time.timer(clock: time.Clock, after: u64, every: u64, fn(e: time.TimerEvent)) -> time.Timer?
+form	time	cancel	time.cancel(timer: time.Timer)
+form	ui	open	ui.open(layout: text, layer: ui.Layer) -> ui.Screen?
+form	ui	pane	ui.pane(screen: ui.Screen, name: text) -> ui.Pane?
+form	ui	set_text	ui.set_text(pane: ui.Pane, text: text)
+form	ui	set_visible	ui.set_visible(pane: ui.Pane, on: bool)
+form	ui	show	ui.show(screen: ui.Screen, on: bool)
+form	ui	close	ui.close(screen: ui.Screen)
+form	ui	play	ui.play(screen: ui.Screen, animation: text, loop: bool, fn(e: ui.Event)?) -> bool
+form	ui	stop	ui.stop(screen: ui.Screen)
+form	ui	alive	ui.alive(screen: ui.Screen) -> bool
+form	ui	set_scale	ui.set_scale(pane: ui.Pane, x: f32, y: f32)
+form	ui	menu_rows	ui.menu_rows(screen: ui.Screen, rows: list<ui.MenuRow>)
+form	ui	menu_chosen	ui.menu_chosen(screen: ui.Screen) -> i32
+form	ui	set_position	ui.set_position(pane: ui.Pane, x: f32, y: f32)
+form	ui	share_rows	ui.share_rows(rows: list<ui.MenuRow>)
+form	ui	shared_focus	ui.shared_focus() -> (ui.Pane, ui.Pane)
+form	ui	play_pane	ui.play_pane(screen: ui.Screen, pane: ui.Pane, animation: text, loop: bool, fn(e: ui.Event)?) -> bool
+form	ui	panel_open	ui.panel_open(corner: ui.Corner) -> ui.Panel
+form	ui	panel_rows	ui.panel_rows(panel: ui.Panel, rows: list<ui.PanelRow>)
+form	ui	panel_visible	ui.panel_visible(panel: ui.Panel, on: bool)
+form	ui	panel_close	ui.panel_close(panel: ui.Panel)
+form	ui	set_title_badge	ui.set_title_badge(suffix: text, colour: color)

@@ -6,7 +6,7 @@ exclude = ["nebula"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["keepvaibin"]
@@ -42,3 +42,8 @@ rfd = "0.15"
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
+
+# lumalink-setup's build script packs the Setup's files with Zstandard 19. Cargo builds what a build script uses without
+# optimization, and most of a Setup's ten minutes there on GitHub went into it. The packed bytes are the same.
+[profile.release.package.zstd-sys]
+opt-level = 3

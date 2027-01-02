@@ -421,9 +421,11 @@ fn every_sdk_header_reads() {
         assert!(matches!(&assets.function("cook").unwrap().shape, Shape::Callable { gives: Gives::Request { kind, .. }, .. } if kind == "cooked"), "{:?}", assets.function("cook").unwrap().shape);
     }
     assert!(errors.is_empty(), "{}", errors.iter().map(|e| e.0.clone()).collect::<Vec<_>>().join("\n"));
-    // 36 with player (luma_player.h), events (luma_events.h), inspect (luma_inspect.h) and game (luma_game.h).
-    assert_eq!(s.faces.len(), 36, "{:?}", s.faces.keys().collect::<Vec<_>>());
-    assert!(["player", "events", "inspect"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
+    // 44: with player, events, inspect, game and mii, and from Nebula 2.0.1 presence (luma_presence.h), save.session
+    // (luma_save.h), achievements (luma_achievements.h), state (luma_state.h), viewport (luma_viewport.h) and xr (luma_xr.h);
+    // from 2.1.0 display (luma_display.h).
+    assert_eq!(s.faces.len(), 44, "{:?}", s.faces.keys().collect::<Vec<_>>());
+    assert!(["player", "events", "inspect", "game", "mii", "state", "viewport", "xr", "display"].iter().all(|f| s.faces.contains_key(*f)), "{:?}", s.faces.keys().collect::<Vec<_>>());
     // Each table grows only at its end, and each member names the minor that added it (`1.<minor>.`, none for 1.0):
     // a mod is imported at the minor of the newest function it calls (M-116), never above the header's own.
     for (name, face) in &s.faces {
@@ -485,4 +487,36 @@ fn a_prefix_ends_at_a_word() {
     assert!(s.faces["input"].handles.contains(&"Injection".to_string()), "{:?}", s.faces["input"].handles);
     assert_eq!(s.faces["input.inject"].handles, vec!["Step".to_string()]);
     assert_eq!(s.faces["input.inject"].foreign_structs["LumaInputGame"], ("input".to_string(), "Game".to_string()));
+}
+
+/// Nebula 2.0.1's net 1.5 and presence 1.0: every new member is callable from a script, and both join events give
+/// their data as the one struct (a kind's `data` has one type across a service, or the stream cannot be built).
+#[test]
+fn net_1_5_and_presence_are_callable() {
+    let Some(sdk) = common::sdk() else {
+        eprintln!("the SDK's headers are not read: LUMA_SDK is not set");
+        return;
+    };
+    let headers: std::collections::BTreeMap<String, String> = std::fs::read_dir(&sdk)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("luma") && p.extension().is_some_and(|x| x == "h"))
+        .map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read_to_string(&p).unwrap()))
+        .collect();
+    let (s, _) = Services::of_sdk(&headers);
+    let callable = |service: &str, name: &str| {
+        let f = s.faces[service].function(name).unwrap_or_else(|| panic!("{service}.{name}"));
+        assert!(matches!(f.shape, Shape::Callable { .. }), "{service}.{name}: {:?}", f.shape);
+    };
+    for name in ["udp_open", "send_to", "port", "ws_connect_with", "request_host"] {
+        callable("net.internet", name);
+    }
+    callable("net.local", "udp_join");
+    for name in ["set", "clear", "watch", "reply", "status"] {
+        callable("presence", name);
+    }
+    for kind in ["join", "join_request"] {
+        let data = s.faces["presence"].stream[kind].fields.iter().find(|(n, _)| n == "data").map(|(_, t)| t.clone());
+        assert_eq!(data, Some(STy::Struct("Join".into())), "{kind}");
+    }
 }

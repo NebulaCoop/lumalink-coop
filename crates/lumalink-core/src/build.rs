@@ -287,6 +287,9 @@ fn option_spec(o: &serde_json::Value) -> Option<OptionSpec> {
         "text" => OptionKind::Text,
         "choice" => OptionKind::Choice,
         "key" => OptionKind::Key,
+        // Format 1.2: read as the text `mods.option` gives; a button has no value, only its `on option`.
+        "color" | "mii" => OptionKind::Text,
+        "button" => OptionKind::Key,
         _ => return None,
     };
     Some(OptionSpec { key, kind })
@@ -1275,6 +1278,16 @@ mod tests {
             ("say", OptionKind::Text),
             ("jump", OptionKind::Key),
         ]);
+    }
+
+    /// Every kind luma.json can have is one a script can name with `on option`: a kind new to the validator and unknown
+    /// here would make a script's `on option` say that luma.json has no such option.
+    #[test]
+    fn a_script_knows_every_kind_of_option() {
+        for kind in luma_validate::options::KINDS {
+            let spec = option_spec(&serde_json::json!({"key": "it", "kind": kind, "default": 1}));
+            assert_eq!(spec.map(|s| s.key).as_deref(), Some("it"), "{kind}");
+        }
     }
 
     /// The SDK's LumaModInfo has the runtime layout field only when a field (not a comment) names it.

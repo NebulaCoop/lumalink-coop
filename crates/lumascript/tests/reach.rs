@@ -126,6 +126,7 @@ const SERVICE_HOST: &str = r#"#include <windows.h>
 #include "luma_audio.h"
 #include "luma_assets.h"
 #include "luma_capture.h"
+#include "luma_player.h"
 static int live;
 static void* alloc(const LumaMod* m, uint64_t s, uint64_t al) { (void)m; live++; return _aligned_malloc((size_t)s, (size_t)(al < 16 ? 16 : al)); }
 static void release(const LumaMod* m, void* p) { (void)m; if (p != 0) live--; _aligned_free(p); }
@@ -179,12 +180,24 @@ static int32_t camera_open(const LumaMod* m, const LumaCaptureCameraDesc* d, Lum
     *out = 9;
     return LUMA_OK;
 }
+#if LUMA_PLAYER_MINOR >= 2
+static int32_t make(const LumaMod* m, const LumaPlayerInit* init, LumaActor* out) { (void)m; (void)init; *out = (LumaActor)&any; return LUMA_OK; }
+static int32_t set_tuning(const LumaMod* m, LumaActor actor, const LumaPlayerTuning* t) {
+    (void)m;
+    printf("set_tuning %d %u %u", actor == (LumaActor)&any, t->size, t->count);
+    for (uint32_t i = 0; i < t->count; i++) printf(" %s[%u]=%g", t->constants[i].name, t->constants[i].index, t->constants[i].value);
+    printf("\n");
+    return LUMA_OK;
+}
+#endif
+static LumaPlayerService player;
 static LumaAudioService audio;
 static LumaAssetsService assets;
 static LumaCaptureCameraService camera;
 static const void* service(const LumaMod* m, const char* name, uint32_t major, uint32_t minor) {
     (void)m; (void)major; (void)minor;
     if (strcmp(name, LUMA_AUDIO_NAME) == 0) return &audio;
+    if (strcmp(name, LUMA_PLAYER_NAME) == 0) return &player;
     if (strcmp(name, LUMA_ASSETS_NAME) == 0) return &assets;
     if (strcmp(name, LUMA_CAPTURE_CAMERA_NAME) == 0) return &camera;
     return 0;
@@ -209,6 +222,10 @@ int main(int argc, char** argv) {
     audio.stream_push = stream_push;
     assets.bytes = bytes;
     camera.open = camera_open;
+#if LUMA_PLAYER_MINOR >= 2
+    player.make = make;
+    player.set_tuning = set_tuning;
+#endif
     HMODULE dll = LoadLibraryA(argv[1]);
     if (dll == 0) { printf("no library\n"); return 3; }
     const LumaModInfo* info = (const LumaModInfo*)(void*)GetProcAddress(dll, "luma_mod");
@@ -467,4 +484,29 @@ fn what_stays_unreachable_is_listed() {
     let names: Vec<String> = services.unreachable().into_iter().map(|(n, _)| n).filter(|n| !n.starts_with("draw.native.")).collect();
     assert_eq!(names, Vec::<String>::new());
     assert!(services.unreachable().iter().any(|(n, _)| n == "draw.native.at"));
+}
+
+/// player.set_tuning (player 1.2): a list of the player's numbers, each with its name, arrives as the script wrote it.
+#[test]
+fn a_tuning_s_names_and_values_arrive() {
+    let Some((sdk, services)) = services() else { return };
+    if !std::fs::read_to_string(sdk.join("luma_player.h")).unwrap().contains("set_tuning") {
+        eprintln!("skipped: the SDK's player is before 1.2");
+        return;
+    }
+    let text = "use svc.player
+
+on start {
+    let numbers = [player.Constant { name: \"mJumpHeight\", index: 0, value: 30.5 }, player.Constant { name: \"mGravityAirWalk\", index: 2, value: -1.25 }]
+    if let p = player.make(player.Init { input: player.Input.None, pad: 0, pos: vec3(0.0, 0.0, 0.0), rot: vec3(0.0, 0.0, 0.0) }) {
+        log \"{player.set_tuning(p, player.Tuning { constants: numbers })}\"
+        player.set_tuning(p, player.Tuning { constants: [] })
+    }
+}
+";
+    let lines = run(&sdk, &services, text);
+    assert_eq!(
+        lines,
+        ["set_tuning 1 24 2 mJumpHeight[0]=30.5 mGravityAirWalk[2]=-1.25", "log true", "set_tuning 1 24 0", "start 0", "held 0"]
+    );
 }

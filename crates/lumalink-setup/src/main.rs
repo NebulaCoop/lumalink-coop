@@ -16,9 +16,12 @@
 //! 1: failed, 2: a wrong command line). `--no-start-menu` is `--no-menu`'s Windows name. LumaLink's updates run the
 //! new Setup with `--update --wait <process> [--open]`: it waits for that LumaLink to end, installs with the last
 //! choices showing only its progress (with no display, as `--silent`), and opens the LumaLink window again when asked.
+//!
+//! On a PC whose graphics driver gives the window no OpenGL, Setup says so and installs without it (plain.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod install;
+mod plain;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Id, Key, Rect, Vec2};
 use install::{Choices, Found, Progress};
@@ -26,13 +29,14 @@ use lumalink_core::update::VERSION;
 use lumalink_core::{say, text};
 use lumalink_gui::chrome::{self, End, Mark};
 use lumalink_gui::sky::{self, BLUE_INK, INK, RED, SOFT};
-use lumalink_gui::{look, words};
+use lumalink_gui::{look, opening, words};
 use std::cmp::Ordering as Order;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// The version this Setup installs, written into its bytes as LumaLink's updates read it (update::setup_version):
 /// checked against the release's version once the signature has passed. `--version` prints it from here, which also
@@ -81,6 +85,10 @@ impl Args {
                 "--no-menu" | "--no-start-menu" => args.no_menu = true,
                 "--desktop-shortcut" => args.desktop = true,
                 "--no-update-check" => args.no_update_check = true,
+                // Setup starts itself again with it when Windows stopped it; opening::begin gives the reason.
+                opening::STOPPED => {
+                    it.next();
+                }
                 "--wait" => args.wait = Some(it.next().and_then(|p| p.parse().ok()).ok_or_else(|| bad(arg))?),
                 "--folder" => {
                     let folder = PathBuf::from(it.next().ok_or_else(|| bad(arg))?);
@@ -99,6 +107,11 @@ impl Args {
         Ok(args)
     }
 
+    /// Whether this start updates the LumaLink there, with no question.
+    fn updates(&self) -> bool {
+        self.update && install::installed().is_some()
+    }
+
     /// The choices for a silent install: the last ones, then what the command line says.
     fn choices(&self) -> Choices {
         let mut choices = Choices::last();
@@ -113,13 +126,16 @@ impl Args {
     }
 }
 
-/// Output for a run from a terminal: on Windows the Setup has no console of its own.
-fn attach_console() {
+/// Output for a run from a terminal: on Windows the Setup has no console of its own. Whether anything reads it: a
+/// Setup opened from its icon has no terminal.
+fn attach_console() -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE};
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 || !GetStdHandle(STD_ERROR_HANDLE).is_null() }
     }
+    #[cfg(not(windows))]
+    true
 }
 
 /// Waits (at most a minute) for the process `pid` to end: the LumaLink an update replaces.
@@ -188,11 +204,20 @@ fn has_display() -> bool {
 fn main() -> ExitCode {
     text::set_language(words::language());
     let list: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = match Args::read(&list) {
+    let silent = Args::read(&list).is_ok_and(|args| args.silent);
+    opening::whole(&say!("LumaLink.Setup.Title"), silent, || run(&list))
+}
+
+fn run(list: &[String]) -> ExitCode {
+    let mut args = match Args::read(list) {
         Ok(args) => args,
         Err(why) => {
-            attach_console();
-            eprintln!("{why}");
+            // A file dropped on Setup's icon is a wrong command line too, and nobody has a terminal there.
+            if attach_console() || list.iter().any(|a| a == "--silent") {
+                eprintln!("{why}");
+            } else {
+                opening::tell(&say!("LumaLink.Setup.Title"), &why, false);
+            }
             return ExitCode::from(2);
         }
     };
@@ -241,13 +266,15 @@ fn install(args: &Args) -> ExitCode {
         }
         return finished(result);
     }
-    let mut app = App::new(args.choices());
-    if args.update && install::installed().is_some() {
-        app.passive = true;
-        app.open_after = args.open;
-        app.start_install();
-    }
-    window(app)
+    window(args, || {
+        let mut app = App::new(args.choices());
+        if args.updates() {
+            app.passive = true;
+            app.open_after = args.open;
+            app.start_install();
+        }
+        app
+    })
 }
 
 fn uninstall(args: &Args) -> ExitCode {
@@ -291,15 +318,22 @@ fn uninstall(args: &Args) -> ExitCode {
         }
         return finished(result);
     }
-    let mut app = App::new(Choices::last());
-    app.page = match found {
-        Some(found) => Page::ConfirmRemove(found, AskedFrom::Uninstall),
-        None => Page::Failed { why: say!("LumaLink.Setup.NotInstalled"), retry: Retry::None },
-    };
-    window(app)
+    window(args, || {
+        let mut app = App::new(Choices::last());
+        app.page = match found {
+            Some(found) => Page::ConfirmRemove(found, AskedFrom::Uninstall),
+            None => Page::Failed { why: say!("LumaLink.Setup.NotInstalled"), retry: Retry::None },
+        };
+        app
+    })
 }
 
-fn window(app: App) -> ExitCode {
+/// The window, with the App made (and an update begun) only once it is open. Where it does not open, or does not last,
+/// Setup goes on without it.
+fn window(args: &Args, app: impl FnOnce() -> App) -> ExitCode {
+    if let Some(why) = opening::begin("LumaLink-Setup", VERSION) {
+        return plain::run(args, &why);
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title(say!("LumaLink.Setup.Title"))
         .with_app_id(format!("{}.setup", look::APP_ID))
@@ -308,15 +342,28 @@ fn window(app: App) -> ExitCode {
         .with_maximize_button(false)
         .with_icon(look::icon());
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    let result = eframe::run_native(
-        "LumaLink Setup",
-        options,
-        Box::new(|creation| {
-            look::setup(&creation.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    );
-    if result.is_err() { ExitCode::from(1) } else { ExitCode::SUCCESS }
+    let ended = opening::window("LumaLink Setup", options, |ctx| {
+        look::setup(ctx);
+        Box::new(app())
+    });
+    let Err(why) = ended else { return ExitCode::SUCCESS };
+    // An install or uninstall the window had begun is not cut off, nor run into.
+    let begun = WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(work) = begun {
+        let _ = work.join();
+    }
+    plain::run(args, &why)
+}
+
+/// The install or uninstall a window has begun.
+static WORK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn begin_work(work: impl FnOnce() + Send + 'static) {
+    *WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::spawn(work));
+}
+
+fn open_lumalink(folder: &Path) {
+    let _ = std::process::Command::new(folder.join(install::GUI)).current_dir(folder).spawn();
 }
 
 /// An install's progress, shared with the window.
@@ -441,7 +488,7 @@ impl App {
         let meter = Arc::new(Meter::default());
         let (sender, done) = channel();
         let (choices, m) = (self.choices.clone(), meter.clone());
-        std::thread::spawn(move || {
+        begin_work(move || {
             let _ = sender.send(install::install(&choices, m.as_ref()).map_err(|e| format!("{e:#}")));
         });
         self.page = Page::Working { title, meter, done, removing: false };
@@ -449,14 +496,14 @@ impl App {
 
     fn start_remove(&mut self, found: Found) {
         let (sender, done) = channel();
-        std::thread::spawn(move || {
+        begin_work(move || {
             let _ = sender.send(install::uninstall(&found).map_err(|e| format!("{e:#}")));
         });
         self.page = Page::Working { title: say!("LumaLink.Setup.Removing"), meter: Arc::new(Meter::default()), done, removing: true };
     }
 
     fn open_lumalink(&self) {
-        let _ = std::process::Command::new(self.choices.folder.join(install::GUI)).current_dir(&self.choices.folder).spawn();
+        open_lumalink(&self.choices.folder);
     }
 
     /// The header: LumaLink's badge, its name and what it is for.
@@ -899,6 +946,7 @@ mod tests {
         assert_eq!(read(&["/S"]).is_ok_and(|a| a.silent), cfg!(windows), "the usual installer switch, on Windows");
         assert!(read(&["--folder", "relative"]).is_err());
         assert!(read(&["--wait"]).is_err());
+        assert!(read(&["--update", opening::STOPPED, "0xC0000005, driver.dll"]).unwrap().update);
         let wrong = read(&["--frobnicate"]).err().unwrap();
         assert!(wrong.contains("--frobnicate") && wrong.contains("--silent"), "{wrong}");
     }

@@ -1,0 +1,151 @@
+{
+  "harness": 1,
+  "name": "kit-hud-more",
+  "about": "LumaKit 1.4.0 kit.hud: two pictures of the mod's own stacked in the left corner column (a fourth refused), drawn by lumakit (red, blue), 'HERE' standing over the player, a subtitle (picture shown); hide_game takes the game's HUD off (picture hidden) and gives it back; kit-hud-gone hides it again with a picture and a subtitle up, and is taken out: the HUD is back and they are gone (picture after)",
+  "proves": [
+    "script.build",
+    "script.library.call",
+    "kit.hud"
+  ],
+  "mods": [
+    "../../mods/lumakit",
+    "../../mods/kit-hud-more",
+    "../../mods/kit-hud-gone"
+  ],
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "window": [
+    1280,
+    720
+  ],
+  "steps": [
+    {
+      "after": {
+        "fact": "mod.kit-hud-more.hud_shown",
+        "exists": true
+      },
+      "timeout": 3600,
+      "picture": "shown"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-hud-more.hud_hidden",
+        "exists": true
+      },
+      "timeout": 3600,
+      "picture": "hidden"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-hud-gone.hidden",
+        "exists": true
+      },
+      "timeout": 3600,
+      "picture": "gone_up"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-hud-gone.hidden",
+        "exists": true
+      },
+      "timeout": 3600,
+      "take_out": "kit-hud-gone"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-hud-more.after",
+        "at_least": 3240
+      },
+      "timeout": 3600,
+      "picture": "after"
+    },
+    {
+      "after": {
+        "fact": "mod.kit-hud-more.after",
+        "at_least": 3300
+      },
+      "timeout": 3600,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "fact": "mod.kit-hud-more.setup",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.three",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.fourth",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.hud_shown",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.hud_hidden",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.hud_back",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-more.hud_after",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-gone.held",
+      "is": true
+    },
+    {
+      "fact": "mod.kit-hud-gone.hidden",
+      "is": true
+    },
+    {
+      "fact": "takeout.kit-hud-gone",
+      "exists": true
+    },
+    {
+      "no_log": "GUARD"
+    },
+    {
+      "no_log": "not its own"
+    },
+    {
+      "picture": "shown",
+      "box": [
+        200,
+        320,
+        80,
+        80
+      ],
+      "within": 8,
+      "mean_rgb": [
+        255,
+        0,
+        0
+      ]
+    },
+    {
+      "picture": "shown",
+      "box": [
+        310,
+        320,
+        80,
+        80
+      ],
+      "within": 8,
+      "mean_rgb": [
+        0,
+        0,
+        255
+      ]
+    }
+  ]
+}
